@@ -10,6 +10,7 @@ from newrl.commands import with_used_observations
 from newrl.configs import EnvironmentConfig
 from newrl.env import StatefulEnvironment
 from newrl.mdp.episode_ends import Timeout
+from newrl.mdp.hiking import HikingMDP
 from newrl.sensors.contact import ContactSensorConfig
 from newrl.utils.config import load
 from newrl.utils.wandb import resolve_checkpoint
@@ -26,6 +27,7 @@ class PlaybackConfig:
     deterministic: bool = True
     algo: LearnerConfig | None = field(default=None, metadata={"preset_group": "algo"})
     discard_unused_obs: bool = False
+    randomize_hiking_spawns: bool = False
 
     def __post_init__(self) -> None:
         if self.episode_steps < 1:
@@ -66,6 +68,11 @@ def build_playback(
         raise ValueError("Specify task=<preset> or checkpoint=<path>")
     if num_envs is not None:
         task = replace(task, num_envs=num_envs)
+    if (
+        isinstance(task.mdp, HikingMDP) and task.mdp.spawn_index is None
+        and not cfg.randomize_hiking_spawns
+    ):
+        task = replace(task, mdp=replace(task.mdp, spawn_index=0))
     prepare_task = getattr(algo, "prepare_task", None)
     if prepare_task is not None:
         task = prepare_task(task)

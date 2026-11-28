@@ -208,6 +208,48 @@ path suppresses artificial contacts at coplanar internal features.
 Predominantly noncoplanar meshes use the generic convex query. Both paths
 reuse cached BVH candidates.
 
+### Hiking tracks
+
+```sh
+newrl play task=AnymalHikingTrack task.num_envs=1
+newrl play task=AnymalHikingTrack task.num_envs=1 task.terrain.first_flight_uphill=false
+```
+
+`AnymalHikingTrack` starts on a flat landing and follows a 40-meter winding
+trail with a cliff wall, a drop, and a fork that rejoins around a raised island.
+The trail has grade, cross-slope, and rough patches. Stair flights vary in
+rise and tread depth, with skewed risers and uneven treads. Convex rocks and
+partially buried roots sit along the trail edges. Successive stair flights
+alternate between ascent and descent.
+
+A sharp corner on a landing leads into the first downhill flight, or the
+uphill flight on a single-ascent course. That flight has eroded tread pockets
+and exits onto a narrowed ledge banked toward the drop. Set
+`task.terrain.sharp_turn_degrees` to change the turn angle. Negative values
+turn the opposite way and zero disables the corner. Set
+`task.terrain.featured_flight=0` to put these features on the first flight.
+
+The task observes a local lookahead goal and the forward height scan. Training
+samples spawn points along the course and on both branches at reset. Each
+spawn uses the heading and ground height at that point. A spawn on a branch
+follows that branch. Worlds reset on the shared trail alternate their branch
+assignment.
+The task rewards signed distance along that route and ends at the finish,
+on excessive tilt, on leaving the assigned trail, or if a downward ray
+shows insufficient ground clearance under the base.
+
+Each world shares the same static terrain. Set `task.terrain.seed` to vary
+the layout, `task.terrain.fork_length=0` for a single path, or
+`task.terrain.rock_count=0 task.terrain.root_count=0` to clear the obstacles.
+Set `task.terrain.spawn_spacing` to change the nominal distance between
+spawn candidates. The generator checks ground support and avoids obstacles,
+sharp corners, and risers. Explicit `task.terrain.spawn_locations` replace
+the generated points. Playback starts at the first point by default. Set
+`randomize_hiking_spawns=true` to sample as in training, or
+`task.mdp.spawn_index=N` to select a fixed point.
+The `hiking_track` terrain preset also works independently of the task.
+Playback without a checkpoint applies zero actions.
+
 ### Wheel collision follow-ups
 
 On the flat and rough triangle meshes tested, the analytic wheel with

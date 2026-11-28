@@ -4,7 +4,7 @@ import { uniform } from "three/tsl";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { GaussianSplatRenderer, SplatMesh } from "gaussian-splat-lite";
 import { Axis3d, Camera, createIcons, Layers3 } from "lucide";
-import { buildGhost, buildMeshBatches, instanceUpdater } from "./batches.js";
+import { buildGhost, buildMeshBatches, buildTerrainWireframes, instanceUpdater } from "./batches.js";
 import { setupCameraPreview } from "./camera-preview.js";
 import { setupRecording } from "./recording.js";
 import { setupTimeline } from "./timeline.js";
@@ -36,9 +36,28 @@ async function latest(url, onHeaders) {
   if (!response.ok) throw new Error(`HTTP ${response.status} for ${url}`);
   onHeaders?.(response.headers);
   if (response.status === 204) return null;
-  return response.json();
+  try {
+    return await response.json();
+  } catch (cause) {
+    throw new Error(`Invalid JSON from ${url}: ${cause.message}`, {cause});
+  }
 }
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function loadTexture({url, width, height}) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`HTTP ${response.status} for ${url}`);
+  const pixels = new Uint8Array(await response.arrayBuffer());
+  if (pixels.length !== width * height * 4) throw new Error(`Incomplete texture from ${url}`);
+  const map = new THREE.DataTexture(pixels, width, height);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.wrapS = map.wrapT = THREE.RepeatWrapping;
+  map.magFilter = THREE.LinearFilter;
+  map.minFilter = THREE.LinearMipmapLinearFilter;
+  map.generateMipmaps = true;
+  map.needsUpdate = true;
+  return map;
+}
 
 function cameraFrustum({fovY, aspect, mount}, material) {
   // Both sensor types provide an OpenGL mount with -Z forward and +Y up.
@@ -227,31 +246,27 @@ async function main() {
     document.querySelector("#scene-transfer").textContent =
       `${(sceneTiming.encodedBodySize / 1048576).toFixed(2)} MiB / ${(sceneTiming.duration / 1000).toFixed(2)} s`;
   }
-  if (manifest.protocol !== 4) {
+  if (manifest.protocol !== 6) {
     throw new Error("Viewer protocol mismatch. Rebuild the viewer on the simulation host and reload.");
   }
   recordingActive = setupRecording(renderer.domElement, resize);
   const geometries = new Map();
-  for (const [name, mesh] of Object.entries(manifest.meshes)) {
+  const textures = new Map();
+  await Promise.all(Object.entries(manifest.meshes).map(async ([name, mesh]) => {
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(Uint8Array.fromBase64(mesh.points).buffer), 3));
     geometry.setIndex(new THREE.BufferAttribute(new Uint32Array(Uint8Array.fromBase64(mesh.indices).buffer), 1));
     if (mesh.normals) geometry.setAttribute("normal", new THREE.BufferAttribute(new Float32Array(Uint8Array.fromBase64(mesh.normals).buffer), 3));
     else geometry.computeVertexNormals();
     if (mesh.texture) {
-      const {rgba, width, height, hasAlpha} = mesh.texture;
+      const {url, hasAlpha} = mesh.texture;
       geometry.setAttribute("uv", new THREE.BufferAttribute(new Float32Array(Uint8Array.fromBase64(mesh.uvs).buffer), 2));
-      const map = new THREE.DataTexture(Uint8Array.fromBase64(rgba), width, height);
-      map.colorSpace = THREE.SRGBColorSpace;
-      map.wrapS = map.wrapT = THREE.RepeatWrapping;
-      map.magFilter = THREE.LinearFilter;
-      map.minFilter = THREE.LinearMipmapLinearFilter;
-      map.generateMipmaps = true;
-      map.needsUpdate = true;
+      if (!textures.has(url)) textures.set(url, loadTexture(mesh.texture));
+      const map = await textures.get(url);
       geometry.userData.baseColor = {map, hasAlpha};
     }
     geometries.set(name, geometry);
-  }
+  }));
   const layers = new Map();
   for (const batch of Object.values(manifest.instances)) {
     for (const name of batch.layers.flat()) layers.set(name, null);
@@ -263,6 +278,10 @@ async function main() {
   const gridInput = visibilityControl("1 m grid", true).input;
   const gridEnabled = uniform(Number(gridInput.checked));
   gridInput.addEventListener("change", () => { gridEnabled.value = Number(gridInput.checked); });
+  const hasTerrainMesh = Object.values(manifest.instances).some(batch =>
+    batch.meshGeometry && batch.layers.some(categories => categories.includes("Ground")));
+  const tessellation = hasTerrainMesh ? visibilityControl("Terrain triangles", false).input : null;
+  let terrainWireframes;
   const batches = buildMeshBatches(scene, manifest.instances, geometries, layers, gridEnabled);
   const offsets = [];
   for (const target of manifest.targets) {
@@ -587,6 +606,18 @@ async function main() {
     if (poseFrame) {
       const {from, to, alpha} = poseFrame;
       updateInstances(camera, batches, ghosts, from, to, alpha);
+      const showTriangles = tessellation?.checked && layers.get("Ground").checked;
+      if (showTriangles && !terrainWireframes) {
+        terrainWireframes = buildTerrainWireframes(manifest.instances, geometries, to.poses);
+        scene.add(terrainWireframes);
+      }
+      if (terrainWireframes) {
+        terrainWireframes.visible = showTriangles;
+        if (showTriangles) {
+          // Keep edge depth slightly in front of the surface on slopes and vertical faces.
+          camera.getWorldDirection(terrainWireframes.position).multiplyScalar(-0.002);
+        }
+      }
     }
     renderer.render(scene, camera);
     renderCount++;

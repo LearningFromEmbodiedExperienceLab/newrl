@@ -18,6 +18,7 @@ from .mdp.observations import (
     BodyLinearVelocity,
     ContactObservation,
     EntityField,
+    HeightMapObservation,
     ProjectedGravity,
     previous_action,
     velocity_command,
@@ -35,6 +36,7 @@ from .mdp.rewards import (
     BodyLinearVelocity2,
 )
 from .mdp.velocity import VelocityMDP
+from .mdp.hiking import HikingFailure, HikingFinish, HikingGoal, HikingMDP, HikingProgress
 from .mdp.motion_tracking import MotionTrackingMDP
 from .mdp.episode_ends import ClipEnd, TrackingDeviation
 from .mdp.observations import ReferenceMotion
@@ -45,12 +47,13 @@ from .assets.robots import (
     assetx_m20s, assetx_spot, newton_anymal_c,
     assetx_g1,
 )
-from .sensors import SensorConfig, ContactSensorConfig
+from .sensors import SensorConfig, ContactSensorConfig, HeightMapConfig
 from .solver_adapters import MujocoSimConfig, SteelSimConfig
 from .terrains import (
     BorderConfig,
     FlatTileConfig,
     GeneratedTerrainConfig,
+    HikingTrackTerrainConfig,
     PlaneTerrainConfig,
     PyramidSlopeTileConfig,
     RandomGridTileConfig,
@@ -260,6 +263,39 @@ def AnymalLocomotion(
     )
 
 
+def AnymalHikingTrack(**overrides: Any) -> EnvironmentConfig:
+    """Follow a narrow trail with a forward terrain scan and a lookahead goal."""
+    mdp = locomotion_mdp(HikingMDP)
+    mdp.actions = {"position": JointPosition(scale=0.5)}
+    mdp.observations["command"] = ObservationGroup({
+        "goal": HikingGoal(),
+        "height_map": HeightMapObservation("trail_scan"),
+    })
+    mdp.rewards = {"tracking": RewardGroup({
+        "progress": HikingProgress(weight=5.0),
+        "action_rate": ActionRate(weight=0.01),
+    })}
+    mdp.terminations = {
+        "fall_or_off_trail": HikingFailure(),
+        "tilt": TiltTermination(ProjectedGravity("robot", "base")),
+        "finish": HikingFinish(),
+    }
+    mdp.truncations["timeout"] = Timeout(2000)
+    options = dict(
+        name="AnymalHikingTrack", num_envs=4096, robots={"robot": newton_anymal_c}, mdp=mdp,
+        terrain=HikingTrackTerrainConfig(),
+        sensors={
+            "trail_scan": HeightMapConfig(
+                body="base", rows=15, cols=17, spacing=0.12, forward_offset=0.6,
+                ray_start_height=1.2, ray_length=4.0,
+            ),
+            "trail_clearance": HeightMapConfig(body="base", rows=1, cols=1, forward_offset=0.0),
+        },
+    )
+    options.update(overrides)
+    return EnvironmentConfig(**options)
+
+
 def SpotLocomotion(
     *,
     contact_observation: bool = False,
@@ -437,6 +473,7 @@ cs.store("wall", BorderConfig(), group="terrain.border")
 cs.store("apron", BorderConfig(kind="apron", width=5.0), group="terrain.border")
 cs.store("plane", PlaneTerrainConfig(), group="terrain")
 cs.store("recon", ReconstructedTerrainConfig, group="terrain")
+cs.store("hiking_track", HikingTrackTerrainConfig(), group="terrain")
 cs.store(
     "flat_tiles",
     GeneratedTerrainConfig(tiles={"flat": FlatTileConfig()}),
@@ -491,6 +528,7 @@ cs.store(
 
 for name, factory in (
     ("AnymalLocoFlat", AnymalLocomotion),
+    ("AnymalHikingTrack", AnymalHikingTrack),
     ("SpotLocoFlat", SpotLocomotion),
     ("AS2LocoFlat", AS2Locomotion),
     ("AS2WLocoFlat", AS2WLocomotion),

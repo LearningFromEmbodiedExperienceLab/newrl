@@ -19,12 +19,14 @@ from .core import (
     TerrainTile,
     flat_ground_mesh,
 )
+from .hiking import HikingTrackTerrainConfig
 
 __all__ = [
     "BorderConfig",
     "FlatMeshTerrainConfig",
     "FlatTileConfig",
     "GeneratedTerrainConfig",
+    "HikingTrackTerrainConfig",
     "MeshTerrainConfig",
     "PlaneTerrainConfig",
     "PyramidSlopeTileConfig",

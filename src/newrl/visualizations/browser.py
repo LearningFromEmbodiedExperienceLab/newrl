@@ -2,6 +2,7 @@
 
 import base64
 import gzip
+import hashlib
 import json
 import re
 import shutil
@@ -97,13 +98,14 @@ class BrowserViewer(newton.viewer.ViewerNull):
                 "Build the browser viewer with npm --prefix viewer ci and npm --prefix viewer run build"
             )
         protocol = assets / "protocol.txt"
-        if not protocol.is_file() or protocol.read_text().strip() != "4":
+        if not protocol.is_file() or protocol.read_text().strip() != "6":
             raise RuntimeError(
                 "Browser viewer assets are out of date. "
                 "Run npm --prefix viewer run build in the NewRL checkout."
             )
         super().__init__()
         self.meshes = {}
+        self._textures: dict[str, tuple[bytes, bytes]] = {}
         self.instances = {}
         self.poses = {}
         self.manifest = None
@@ -243,6 +245,20 @@ class BrowserViewer(newton.viewer.ViewerNull):
 
             def do_GET(self):
                 route = urlsplit(self.path).path
+                if route.startswith("/textures/"):
+                    texture = viewer._textures.get(route)
+                    if texture is None:
+                        self.send_error(404, "Texture unavailable")
+                        return
+                    raw, compressed = texture
+                    headers = {}
+                    if self._accepts_gzip():
+                        headers["Content-Encoding"] = "gzip"
+                    self._send_payload(
+                        compressed if headers else raw,
+                        content_type="application/octet-stream", headers=headers,
+                    )
+                    return
                 if route.startswith("/camera/"):
                     try:
                         _, camera, world, field = route.lstrip("/").split("/")
@@ -271,7 +287,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
                         self.wfile.write(payload)
                     return
                 if timeline is not None and route == "/timeline.json":
-                    self._send_json(json.dumps(timeline.index()).encode())
+                    self._send_payload(json.dumps(timeline.index()).encode())
                     return
                 if timeline is not None and route.startswith("/timeline/frame/"):
                     try:
@@ -279,7 +295,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
                     except (ValueError, KeyError):
                         self.send_error(404, "Timeline frame is no longer available")
                         return
-                    self._send_json(frame.poses, headers={
+                    self._send_payload(frame.poses, headers={
                         "X-Timeline-Branchable": str(int(frame.checkpoint is not None)),
                     })
                     return
@@ -293,7 +309,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
                     if route == "/scene.json" and payload is not None and self._accepts_gzip():
                         payload = viewer.manifest_gzip
                         headers["Content-Encoding"] = "gzip"
-                    self._send_json(payload, headers=headers)
+                    self._send_payload(payload, headers=headers)
                     return
                 path = viewer.cloud_paths.get(route)
                 if route == "/":
@@ -341,11 +357,11 @@ class BrowserViewer(newton.viewer.ViewerNull):
                             return False
                 return False
 
-            def _send_json(self, payload, *, headers=()):
+            def _send_payload(self, payload, *, content_type="application/json", headers=()):
                 self.send_response(200 if payload is not None else 204)
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Vary", "Accept-Encoding")
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(payload or b"")))
                 for name, value in dict(headers).items():
                     self.send_header(name, value)
@@ -521,12 +537,18 @@ class BrowserViewer(newton.viewer.ViewerNull):
                 has_alpha = channels == 4 and bool(np.any(image[..., 3] < 255))
                 if channels == 3:
                     image = np.pad(image, ((0, 0), (0, 0), (0, 1)), constant_values=255)
+                # Newton UVs start at the bottom of the image.
+                rgba = image[::-1].tobytes()
+                digest = hashlib.sha256(f"{width}x{height}:".encode())
+                digest.update(rgba)
+                url = f"/textures/{digest.hexdigest()}.rgba"
+                if url not in self._textures:
+                    self._textures[url] = (rgba, gzip.compress(rgba, compresslevel=1))
                 mesh["uvs"] = _pack(uvs.numpy(), "<f4")
                 mesh["texture"] = {
                     "width": width,
                     "height": height,
-                    # Newton UVs start at the bottom of the image.
-                    "rgba": _pack(image[::-1], "u1"),
+                    "url": url,
                     "hasAlpha": has_alpha,
                 }
         self.meshes[name] = mesh
@@ -546,10 +568,14 @@ class BrowserViewer(newton.viewer.ViewerNull):
             return
         self.poses[name] = _pack(xforms.numpy(), "<f4")
         if self.manifest is None:
+            batch = self._batches_by_name.get(name)
             self.instances[name] = {
                 "mesh": mesh,
                 "count": len(xforms),
                 "layers": self._instance_layers(name, len(xforms)),
+                "meshGeometry": batch is not None and batch.geo_type in (
+                    newton.GeoType.MESH, newton.GeoType.CONVEX_MESH,
+                ),
                 "scales": scales.numpy().tolist() if scales is not None else None,
                 "colors": colors.numpy().tolist() if colors is not None else None,
                 "opacities": opacities.numpy().tolist()
@@ -591,7 +617,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
         if self.manifest is None:
             manifest = json.dumps(
                 {
-                    "protocol": 4,
+                    "protocol": 6,
                     "meshes": self.meshes,
                     "instances": self.instances,
                     "clouds": self.clouds,

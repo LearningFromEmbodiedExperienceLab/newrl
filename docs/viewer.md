@@ -66,6 +66,8 @@ when playback skips camera observations.
 a Gaussian cloud is visible. Only robot geometry in view casts shadows.
 **1 m grid** is on by default. Toggle it under **Scene** to hide or show the
 world-aligned grid. Fine lines fade smoothly with distance.
+On mesh terrain, enable **Terrain triangles** under **Scene** to inspect
+the triangle edges. The viewer builds the overlay the first time it is enabled.
 Gaussian clouds load the first time they are enabled. Pass
 `viewer.splat_path=/path/to/scene.ply` (or `.spz`) to add a cloud already aligned to
 simulation coordinates.

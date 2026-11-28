@@ -130,6 +130,30 @@ export function buildGhost(scene, spec, geometries, offsets) {
   return {spec, offsets, shapes, bodies};
 }
 
+export function buildTerrainWireframes(specifications, geometries, poses) {
+  const group = new THREE.Group();
+  const edges = new Map();
+  const material = new THREE.LineBasicMaterial({
+    color: 0xfff6db, opacity: 0.72, transparent: true, depthWrite: false,
+  });
+  for (const [name, spec] of Object.entries(specifications)) {
+    const transforms = poses[name];
+    if (!spec.meshGeometry || !transforms) continue;
+    for (let i = 0; i < spec.count; i++) {
+      if (!spec.layers[i].includes("Ground")) continue;
+      if (!edges.has(spec.mesh)) {
+        edges.set(spec.mesh, new THREE.WireframeGeometry(geometries.get(spec.mesh)));
+      }
+      const wireframe = new THREE.LineSegments(edges.get(spec.mesh), material);
+      wireframe.position.fromArray(transforms, i * 7);
+      wireframe.quaternion.fromArray(transforms, i * 7 + 3);
+      if (spec.scales) wireframe.scale.fromArray(spec.scales[i]);
+      group.add(wireframe);
+    }
+  }
+  return group;
+}
+
 export function instanceUpdater(interpolatePose) {
   const transform = new THREE.Object3D();
   const frustum = new THREE.Frustum();
