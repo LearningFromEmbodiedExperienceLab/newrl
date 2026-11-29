@@ -50,6 +50,39 @@ Set `algo.capture_critic_update=true` and `algo.capture_actor_update=true`
 to capture the corresponding CUDA optimizer updates after warmup. Replay
 sampling and prior diagnostics run outside the captured graphs.
 
+Select Q-guided flow exploration with `algo=qflex`:
+
+```sh
+newrl train task=AS2WLocoFlat algo=qflex
+```
+
+Qflex trains a reference Gaussian, twin scalar critics with one head per reward
+group, and a flow exploration policy. The critics use joint current/successor
+batch renormalization and one-step returns. The reference Gaussian maximizes Q
+without an entropy bonus; the flow fits actions improved by Q-gradient ascent.
+Rewards use `algo.reward_scale` (default 1), without SAC's `1 - gamma` scaling.
+`algo.grad_step_num` and `algo.grad_step_size` control ascent; `algo.flow_steps`
+controls Euler sampling. As in the reference, ascent and integration are
+unbounded; Euler velocity components are capped at the number of integration
+steps, and only actions sent to the environment are clipped to `[-1, 1]`.
+Replay stores those clipped actions. Warmup collects uniform random actions.
+Deterministic playback uses zero Gaussian noise followed by flow integration,
+rather than the reference implementation's fixed random sample.
+
+`algo.update_every * algo.utd_ratio` complete updates run per collection block.
+Each update trains all three networks on the same minibatch. Set
+`algo.capture_updates=true` to capture the critic, reference, and flow update
+stages separately; replay sampling and random input generation stay outside the
+graphs. The normalization warmup counters remain GPU tensors during replay.
+Qflex supports the same `prior_data`, `prior_data_ratio`, `prior_fraction`, and
+`prior_fraction_seed` options below. Prior returns are prepared by the shared
+replay buffer but are not used in Qflex's loss. Multi-GPU normalization/capture
+and learning convergence have not been validated.
+
+The Torch implementation is adapted from LNSGroup/Qflex; see
+[its license](../third_party/Qflex-LICENSE). It uses Torch network initialization
+and fresh normalization statistics rather than Haiku's dummy-input initialization.
+
 Collect prior data from a checkpoint and mix it into SAC replay with:
 
 ```sh
