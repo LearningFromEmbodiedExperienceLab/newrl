@@ -10,6 +10,7 @@ import newton
 from newrl.configs import AS2Locomotion, G1Locomotion, SpotLocomotion
 from newrl.mdp.actions import ActionLayout
 from newrl.assets.robots import ActuatorGroup, RobotConfig, assetx_as2, assetx_g1, assetx_spot, scalar_joints
+from newrl.utils.symmetry import SymmetryTransform
 
 
 class ActuatorSpecTests(unittest.TestCase):
@@ -90,6 +91,13 @@ class ActuatorSpecTests(unittest.TestCase):
                 self.assertAlmostEqual(builder.joint_q[builder.joint_q_start[joint]], 0.669)
         # Root placement must come from RobotConfig, without adding the XML height.
         self.assertAlmostEqual(builder.joint_q[2], 0.76, places=5)
+        short = [label.rsplit("/", 1)[-1] for label in labels]
+        self.assertEqual(set(short), set(config.joint_mirror))
+        transform = SymmetryTransform.from_names(short, config.joint_mirror)
+        self.assertEqual(len(transform.indices), 29)
+        bodies = [label.rsplit("/", 1)[-1] for label in builder.body_label]
+        self.assertTrue(set(bodies) <= set(config.body_mirror))
+        SymmetryTransform.from_names(bodies, config.body_mirror)
 
     def test_spot_and_as2_cover_their_joints(self):
         for factory, task, hip_stiffness, calf_armature, scale in (

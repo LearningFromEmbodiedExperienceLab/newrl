@@ -20,8 +20,8 @@ if TYPE_CHECKING:
 @dataclass
 class VelocityMDP(MDP):
     entity: str = "robot"
-    vx: tuple[float, float] = (-0.5, 1.0)
-    vy: tuple[float, float] = (-0.5, 0.5)
+    vx: tuple[float, float] = (-1.0, 1.0)
+    vy: tuple[float, float] = (-0.8, 0.8)
     yaw_rate: tuple[float, float] = (-1.0, 1.0)
     hold_steps: int = 250
     seed: int = 0
