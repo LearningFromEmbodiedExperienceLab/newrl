@@ -4,8 +4,6 @@ import copy
 import math
 from time import perf_counter
 from newrl.algos.rollout import collect_rollout
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -15,7 +13,7 @@ from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 from tensordict import TensorDict
 
 from newrl.algos.common.batch import aggregate_reward, group_width, stack_groups
-from newrl.algos.common.modules import MLP, Value
+from newrl.algos.common.modules import MLP, Value, hold_out_net
 from newrl.algos.common.normalization import EmpiricalNormalization, ReturnNormalization
 from newrl.algos.common.optimizer import build_optimizer
 from newrl.algos.common.capture import CapturedUpdate
@@ -23,7 +21,7 @@ from newrl.mdp.base import ObservationGroup, MDP
 from newrl.mdp.motion_tracking import MotionTrackingMDP
 from newrl.mdp.observations import BodyPosition
 from newrl.utils.config import cs
-from .replay import ReplayBuffer
+from ..common.replay import ReplayBuffer
 from .world_models import ExplicitWorldModel
 
 from .representations import (
@@ -213,18 +211,6 @@ class SuperMimicConfig:
 
 
 cs.store(SuperMimicConfig.algo_id, SuperMimicConfig(), group='algo')
-
-
-@contextmanager
-def _frozen(*modules: nn.Module) -> Iterator[None]:
-    parameters = [(parameter, parameter.requires_grad) for module in modules for parameter in module.parameters()]
-    try:
-        for parameter, _ in parameters:
-            parameter.requires_grad_(False)
-        yield
-    finally:
-        for parameter, requires_grad in parameters:
-            parameter.requires_grad_(requires_grad)
 
 
 def lambda_returns(
@@ -502,7 +488,7 @@ class SuperMimic(nn.Module):
         self.opt_wm.zero_grad(set_to_none=True)
         self.opt_critic.zero_grad(set_to_none=True)
         scale = self.return_norm.scale().reciprocal() if cfg.normalize_reward else state['root_pose'].new_ones(())
-        with _frozen(self.wm, self.critics):
+        with hold_out_net(self.wm, self.critics):
             imagined = self.imagine(state, memory)
             reward, continuation = imagined['reward'] * scale, imagined['continuation']
             alive = torch.ones_like(reward[:,0])

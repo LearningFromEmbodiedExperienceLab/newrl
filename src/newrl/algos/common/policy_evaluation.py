@@ -6,6 +6,31 @@ Inputs have shape ``[N, T, 1]``. Reward scaling stays with the algorithm.
 import torch
 
 
+def n_step_return(
+    reward: torch.Tensor,
+    terminated: torch.Tensor,
+    done: torch.Tensor,
+    valid: torch.Tensor,
+    *,
+    gamma: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return discounted rewards, bootstrap discount, and final transition indices.
+
+    Inputs have shape [batch, time, features], with boolean flags of shape
+    [batch, time, 1]. Windows start with a valid transition. A truncation
+    stops the window while retaining the bootstrap from its true successor.
+    """
+    prefix = torch.cat((torch.ones_like(done[:, :1]), ~done[:, :-1]), dim=1)
+    mask = valid.bool() & prefix.to(torch.int32).cumprod(dim=1).bool()
+    lengths = mask.sum(dim=1).long().squeeze(-1)
+    index = lengths - 1
+    powers = gamma ** torch.arange(reward.shape[1], device=reward.device)
+    total = (reward * mask * powers[None, :, None]).sum(dim=1)
+    final_terminated = terminated[torch.arange(reward.shape[0], device=reward.device), index]
+    discount = (gamma ** lengths).unsqueeze(-1) * (~final_terminated.bool())
+    return total, discount, index
+
+
 def generalized_advantage(
     reward: torch.Tensor,
     terminated: torch.Tensor,

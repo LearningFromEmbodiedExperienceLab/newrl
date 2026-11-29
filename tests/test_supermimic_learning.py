@@ -9,7 +9,7 @@ from tensordict import TensorDict
 
 import test_supermimic as fixtures
 from newrl.algos.supermimic import SuperMimicConfig
-from newrl.algos.supermimic.replay import ReplayBuffer
+from newrl.algos.common.replay import ReplayBuffer
 from newrl.algos.supermimic.supermimic import RewardNormalization, lambda_returns
 from newrl.configs import EnvironmentConfig
 from newrl.mdp.base import MDP, ObservationGroup, RewardGroup

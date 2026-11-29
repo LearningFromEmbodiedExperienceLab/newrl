@@ -38,6 +38,30 @@ Select Gaussian PPO with `algo=ppo` or the GenPO++ flow policy with
 `algo=genpo`. GenPO adapts the actor learning rate toward `algo.desired_kl`
 using augmented KL.
 
+Select online SAC with `algo=sac`. Set `algo.critic=scalar`, `c51`, or
+`classification` to choose the critic loss. SAC maintains an ensemble with
+one value head per reward group, and scales rewards by `1 - gamma` before
+computing targets. Configure the categorical support with `algo.v_range`
+and `algo.num_atoms`. Replay stores `algo.buffer_steps` control
+steps per world and samples windows of `algo.n_steps` transitions.
+Set `algo.muon=true` to use Muon for hidden weight matrices in both the actor
+and critic, with AdamW for input/output weights, biases, and normalization.
+
+Collect prior data from a checkpoint and mix it into SAC replay with:
+
+```sh
+python scripts/rollout.py checkpoint=/path/to/checkpoint.pt output=prior.pt steps=1000
+newrl train task=AS2WLocoFlat algo=sac algo.prior_data=prior.pt
+```
+
+The prior archive contains chronological transitions for each world. Set
+`algo.prior_fraction` and `algo.prior_fraction_seed` to select a reproducible
+subset of worlds, and `algo.prior_data_ratio` to set their fraction in each
+training minibatch. SAC computes discounted returns to each recorded episode
+ending. Returns at the end of an unfinished archive are marked incomplete and
+excluded from the prior advantage statistics. A truncated episode's recorded
+return ends at the truncation without an estimated continuation value.
+
 For multi-GPU training with PPO, PPO SymAug, or GenPO, use one torchrun worker per GPU:
 
 ```sh

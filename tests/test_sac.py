@@ -1,0 +1,160 @@
+"""SAC critic and environment regression tests."""
+
+import unittest
+import tempfile
+from dataclasses import replace
+from pathlib import Path
+
+import torch
+from tensordict import TensorDict
+
+from newrl.algos.sac import Critic, SAC, SACConfig
+from newrl.algos.common.policy_evaluation import n_step_return
+from newrl.algos.common.modules import hold_out_net
+from newrl.algos.common.optimizer import MuonAdamW
+from newrl.configs import AS2WLocomotion
+from newrl.env import StatefulEnvironment
+from newrl.algos.common.replay import ReplayBuffer, sample_replay_mix
+
+
+class SACCriticTests(unittest.TestCase):
+    def test_muon_partition_and_checkpoint(self):
+        cfg = SACConfig(muon=True, critic="scalar", actor_hidden=(8, 8), critic_hidden=(8, 8))
+        learner = SAC(cfg, 3, 3, 2, ("reward",), 1)
+        for module, optimizer in ((learner.actor, learner.actor_optimizer),
+                                  (learner.critic, learner.critic_optimizer)):
+            self.assertIsInstance(optimizer, MuonAdamW)
+            muon = {id(p) for group in optimizer.muon.param_groups for p in group["params"]}
+            expected = {id(p) for p in module.parameters()
+                        if p.ndim == 2 and not getattr(p, "_non_muon", False)}
+            self.assertEqual(muon, expected)
+            self.assertTrue(muon)
+            sum(p.square().sum() for p in module.parameters()).backward()
+            optimizer.step()
+        restored = SAC(cfg, 3, 3, 2, ("reward",), 1)
+        restored.load_training_state_dict(learner.training_state_dict())
+        self.assertTrue(restored.actor_optimizer.muon.state)
+        self.assertTrue(restored.critic_optimizer.muon.state)
+        for expected, actual in zip(learner.parameters(), restored.parameters(), strict=True):
+            torch.testing.assert_close(expected, actual)
+
+    def test_hold_out_restores_flags_and_preserves_input_gradients(self):
+        module = torch.nn.Linear(2, 1)
+        module.bias.requires_grad_(False)
+        value = torch.ones(1, 2, requires_grad=True)
+        with self.assertRaisesRegex(RuntimeError, "sentinel"):
+            with hold_out_net(module, module):
+                module(value).sum().backward()
+                self.assertIsNone(module.weight.grad)
+                self.assertIsNotNone(value.grad)
+                raise RuntimeError("sentinel")
+        self.assertTrue(module.weight.requires_grad)
+        self.assertFalse(module.bias.requires_grad)
+
+    def test_n_step_truncation_and_termination(self):
+        reward = torch.tensor([[[1.], [2.], [100.]], [[1.], [2.], [100.]]])
+        done = torch.tensor([[[False], [True], [False]], [[False], [True], [False]]])
+        terminated = torch.tensor([[[False], [False], [False]], [[False], [True], [False]]])
+        total, discount, index = n_step_return(
+            reward, terminated, done, torch.ones_like(done), gamma=0.5,
+        )
+        torch.testing.assert_close(total, torch.tensor([[2.], [2.]]))
+        torch.testing.assert_close(discount, torch.tensor([[0.25], [0.]]))
+        self.assertEqual(index.tolist(), [1, 1])
+
+    def test_prior_loading_returns_and_sampling(self):
+        cfg = SACConfig(critic="scalar", actor_hidden=(8,), critic_hidden=(8,),
+                        policy_obs_keys=("obs",), critic_obs_keys=("obs",),
+                        gamma=0.5, prior_fraction=0.5, prior_fraction_seed=4,
+                        prior_data_ratio=0.5, batch_size=4, n_steps=2)
+        worlds, steps = 4, 3
+        obs = torch.arange(worlds).float().reshape(worlds, 1, 1).expand(-1, steps, -1)
+        done = torch.tensor([False, True, False]).reshape(1, steps, 1).expand(worlds, -1, -1)
+        sample = TensorDict({
+            "observation": {"obs": obs},
+            "mdp_state": {"episode_step": torch.tensor([0, 1, 0]).reshape(1, steps, 1).expand(worlds, -1, -1)},
+            "action": torch.zeros(worlds, steps, 1),
+            "next": {"observation": {"obs": obs}, "reward": {"reward": torch.ones(worlds, steps, 1)},
+                     "terminated": done, "done": done, "truncated": torch.zeros_like(done)},
+        }, batch_size=[worlds, steps])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "prior.pt"
+            torch.save({"version": 1, "transitions": sample.to_dict()}, path)
+            learner = SAC(cfg, 1, 1, 1, ("reward",), 1)
+            learner.prior = ReplayBuffer.from_rollout(path)
+            learner.prior.subsample_envs(cfg.prior_fraction, cfg.prior_fraction_seed)
+            learner.prior.compute_return(cfg.gamma, lambda rewards: rewards["reward"])
+            self.assertEqual(learner.prior.storage.batch_size, torch.Size([3, 2]))
+            torch.testing.assert_close(learner.prior.storage["return_to_go"][:, 0, 0], torch.tensor([1.5, 1., 1.]))
+            self.assertEqual(learner.prior.storage["return_complete"][:, 0, 0].tolist(), [True, True, False])
+            learner.replay = ReplayBuffer(3, 1, "cpu")
+            for row in range(steps):
+                learner.replay.add(sample[:1, row].select(
+                    "observation", "action", ("mdp_state", "episode_step"),
+                    ("next", "observation"), ("next", "reward"),
+                    ("next", "done"), ("next", "terminated"),
+                ))
+            mixed, online = sample_replay_mix(learner.replay, learner.prior, 4, 0.5, 2)
+            self.assertEqual(online, 2)
+            self.assertEqual(mixed.batch_size, torch.Size([4, 2]))
+            self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in learner.train_op(sample).values()))
+
+    def test_replay_window_stops_at_episode_boundary(self):
+        replay = ReplayBuffer(3, 1, "cpu")
+        for step, done in ((0, False), (1, True), (0, False)):
+            replay.add(TensorDict({
+                "mdp_state": {"episode_step": torch.tensor([[step]])},
+                "next": {"done": torch.tensor([[done]])},
+            }, batch_size=[1]))
+        sample = replay.sample_windows(1, 3)
+        self.assertEqual(sample["valid"].flatten().tolist(), [True, True, False])
+
+    def test_group_targets_and_losses(self):
+        for kind in ("scalar", "c51", "classification"):
+            with self.subTest(kind=kind):
+                cfg = SACConfig(critic=kind, num_atoms=11, v_range=(-1, 1),
+                                critic_hidden=(16,), actor_hidden=(16,))
+                critic = Critic(cfg, 3, 2, 2)
+                obs, action = torch.randn(7, 3), torch.randn(7, 2)
+                predictions = critic(obs, action)
+                reward = torch.tensor([[0.2, -0.4]]).expand(7, -1)
+                target = critic.target(predictions, reward, torch.zeros(7, 1))
+                if kind == "scalar":
+                    torch.testing.assert_close(target, reward)
+                else:
+                    torch.testing.assert_close(target.sum(-1), torch.ones(7, 2))
+                    expected = (target * critic.support).sum(-1)
+                    torch.testing.assert_close(expected, reward, atol=0.02, rtol=0)
+                loss = critic.loss(predictions, target.detach())
+                loss.backward()
+                self.assertTrue(torch.isfinite(loss))
+                self.assertTrue(all(p.grad is not None for p in critic.parameters()))
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+class SACEnvironmentTests(unittest.TestCase):
+    def test_rollout_update_and_checkpoint(self):
+        for kind in ("scalar", "c51", "classification"):
+            with self.subTest(kind=kind):
+                cfg = SACConfig(critic=kind, warmup_steps=4, buffer_steps=12,
+                                batch_size=8, n_steps=3, update_every=1, utd_ratio=1,
+                                num_atoms=11, actor_hidden=(32,), critic_hidden=(32,))
+                env = StatefulEnvironment(AS2WLocomotion(num_envs=2, substeps=3, graph_capture=True))
+                learner = cfg.build(env)
+                carry = env.reset()
+                batch, carry = learner.warmup(env, carry)
+                self.assertEqual(batch.batch_size, torch.Size([2, 4]))
+                metrics = learner.train_op(batch)
+                self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in metrics.values()))
+                checkpoint = learner.training_state_dict()
+                other = replace(cfg).build(env)
+                other.load_training_state_dict(checkpoint)
+                a = learner.eval().act(carry.clone(), deterministic=True)["action"]
+                b = other.eval().act(carry.clone(), deterministic=True)["action"]
+                torch.testing.assert_close(a, b)
+                batch, _ = learner.collect(env, 2, carry)
+                self.assertEqual(batch.batch_size, torch.Size([2, 2]))
+
+
+if __name__ == "__main__":
+    unittest.main()

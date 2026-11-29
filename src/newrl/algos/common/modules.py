@@ -5,9 +5,25 @@ mean are marked ``_non_muon`` so a later Muon optimizer can leave them on AdamW.
 """
 
 import math
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import torch
 import torch.nn as nn
+
+
+@contextmanager
+def hold_out_net(*modules: nn.Module) -> Iterator[None]:
+    """Temporarily freeze parameters while preserving gradients through inputs."""
+    parameters = {id(p): p for module in modules for p in module.parameters()}
+    states = [(parameter, parameter.requires_grad) for parameter in parameters.values()]
+    try:
+        for parameter, _ in states:
+            parameter.requires_grad_(False)
+        yield
+    finally:
+        for parameter, requires_grad in states:
+            parameter.requires_grad_(requires_grad)
 
 
 class MLP(nn.Module):
