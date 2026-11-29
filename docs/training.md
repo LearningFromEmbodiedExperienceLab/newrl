@@ -46,6 +46,9 @@ and `algo.num_atoms`. Replay stores `algo.buffer_steps` control
 steps per world and samples windows of `algo.n_steps` transitions.
 Set `algo.muon=true` to use Muon for hidden weight matrices in both the actor
 and critic, with AdamW for input/output weights, biases, and normalization.
+Set `algo.capture_critic_update=true` and `algo.capture_actor_update=true`
+to capture the corresponding CUDA optimizer updates after warmup. Replay
+sampling and prior diagnostics run outside the captured graphs.
 
 Collect prior data from a checkpoint and mix it into SAC replay with:
 

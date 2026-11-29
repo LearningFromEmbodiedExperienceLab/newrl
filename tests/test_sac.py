@@ -133,6 +133,48 @@ class SACCriticTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class SACEnvironmentTests(unittest.TestCase):
+    def test_capture_matches_eager_and_resets_after_restore(self):
+        for muon in (False, True):
+            for kind in ("scalar", "c51", "classification"):
+                with self.subTest(muon=muon, critic=kind):
+                    cfg = SACConfig(
+                        critic=kind, muon=muon, warmup_steps=4, buffer_steps=12,
+                        batch_size=8, n_steps=3, update_every=1, utd_ratio=1,
+                        num_atoms=11, actor_hidden=(16, 16), critic_hidden=(16, 16),
+                        capture_actor_update=True, capture_critic_update=True,
+                    )
+                    env = StatefulEnvironment(AS2WLocomotion(num_envs=2, graph_capture=False))
+                    captured = cfg.build(env)
+                    eager = replace(cfg, capture_actor_update=False, capture_critic_update=False).build(env)
+                    captured.warmup(env, env.reset())
+                    eager.load_state_dict(captured.state_dict())
+                    critic_batch = captured.replay.sample_windows(cfg.batch_size, cfg.n_steps)
+                    actor_batch = captured.replay.sample_windows(cfg.batch_size, 1)[:, 0]
+                    for iteration in range(6):
+                        critic_batch["target_action_noise"] = torch.randn_like(critic_batch["action"])
+                        critic_batch["target_smoothing_noise"] = torch.randn_like(critic_batch["action"])
+                        actor_batch["policy_noise"] = torch.randn_like(actor_batch["action"])
+                        critic_captured = captured._critic_update(critic_batch)
+                        critic_eager = eager._critic_update(critic_batch)
+                        torch.testing.assert_close(critic_captured, critic_eager, atol=1e-5, rtol=1e-5)
+                        actor_captured = captured._actor_update(actor_batch)
+                        actor_eager = eager._actor_update(actor_batch)
+                        torch.testing.assert_close(actor_captured, actor_eager, atol=1e-5, rtol=1e-5)
+                        for expected, actual in zip(eager.parameters(), captured.parameters(), strict=True):
+                            torch.testing.assert_close(expected, actual, atol=2e-5, rtol=2e-5)
+                    self.assertIsNotNone(captured._critic_update.graph)
+                    self.assertIsNotNone(captured._actor_update.graph)
+                    captured.load_training_state_dict(captured.training_state_dict())
+                    self.assertIsNone(captured._critic_update.graph)
+                    self.assertIsNone(captured._actor_update.graph)
+                    self.assertEqual(captured._critic_update.warmup, 3)
+                    self.assertEqual(captured._actor_update.warmup, 3)
+                    for _ in range(4):
+                        captured._critic_update(critic_batch)
+                        captured._actor_update(actor_batch)
+                    self.assertIsNotNone(captured._critic_update.graph)
+                    self.assertIsNotNone(captured._actor_update.graph)
+
     def test_rollout_update_and_checkpoint(self):
         for kind in ("scalar", "c51", "classification"):
             with self.subTest(kind=kind):
