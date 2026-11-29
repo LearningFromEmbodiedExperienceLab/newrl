@@ -9,6 +9,10 @@ import torch
 from tensordict import TensorDict
 
 from newrl.algos.sac import Critic, SAC, SACConfig
+from newrl.algos.common.batch import stack_groups
+from newrl.algos.common.normalization import step_reward_bound
+from newrl.mdp.base import RewardGroup
+from newrl.mdp.rewards import Survival
 from newrl.algos.common.policy_evaluation import n_step_return
 from newrl.algos.common.modules import hold_out_net
 from newrl.algos.common.optimizer import MuonAdamW
@@ -18,6 +22,31 @@ from newrl.algos.common.replay import ReplayBuffer, sample_replay_mix
 
 
 class SACCriticTests(unittest.TestCase):
+    def test_reward_normalization_uses_mdp_bound_and_scales_targets(self):
+        self.assertTrue(SACConfig().normalize_reward)
+        self.assertEqual(step_reward_bound(RewardGroup({"survival": Survival(1.5)})), 1.5)
+        cfg = SACConfig(critic="scalar", actor_hidden=(8,), critic_hidden=(8,),
+                        policy_obs_keys=("obs",), critic_obs_keys=("obs",),
+                        batch_size=4, n_steps=1, num_critics=1, gamma=0.5)
+        learner = SAC(cfg, 1, 1, 1, ("reward",), 1, reward_bounds=(2.0,))
+        learner.return_norm[0].update(torch.full((2, 16, 1), 4.0), torch.zeros(2, 16, 1, dtype=torch.bool))
+        scale = learner.return_norm[0].scale()
+        self.assertGreater(float(scale), 1.0)
+        obs = torch.zeros(4, 1, 1)
+        batch = TensorDict({
+            "observation": {"obs": obs},
+            "action": torch.zeros(4, 1, 1),
+            "valid": torch.ones(4, 1, 1, dtype=torch.bool),
+            "next": {"observation": {"obs": obs},
+                     "reward": {"reward": torch.ones(4, 1, 1)},
+                     "terminated": torch.zeros(4, 1, 1, dtype=torch.bool),
+                     "done": torch.zeros(4, 1, 1, dtype=torch.bool)},
+            "target_action_noise": torch.zeros(4, 1, 1),
+            "target_smoothing_noise": torch.zeros(4, 1, 1),
+        }, batch_size=[4, 1])
+        metrics = learner._update_critic_batch(batch)
+        torch.testing.assert_close(metrics["reward/scale"], scale)
+
     def test_muon_partition_and_checkpoint(self):
         cfg = SACConfig(muon=True, critic="scalar", actor_hidden=(8, 8), critic_hidden=(8, 8))
         learner = SAC(cfg, 3, 3, 2, ("reward",), 1)
@@ -98,6 +127,34 @@ class SACCriticTests(unittest.TestCase):
             self.assertEqual(online, 2)
             self.assertEqual(mixed.batch_size, torch.Size([4, 2]))
             self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in learner.train_op(sample).values()))
+
+    def test_critic_value_terminated_uses_first_step_mask(self):
+        cfg = SACConfig(critic="scalar", actor_hidden=(8,), critic_hidden=(8,),
+                        policy_obs_keys=("obs",), critic_obs_keys=("obs",),
+                        batch_size=4, n_steps=1, num_critics=1)
+        learner = SAC(cfg, 1, 1, 1, ("reward",), 1)
+        terminated = torch.tensor([False, True, False, True]).reshape(4, 1, 1)
+        obs = torch.linspace(0, 3, 4).reshape(4, 1, 1)
+        batch = TensorDict({
+            "observation": {"obs": obs},
+            "action": torch.zeros(4, 1, 1),
+            "valid": torch.ones(4, 1, 1, dtype=torch.bool),
+            "next": {"observation": {"obs": obs},
+                     "reward": {"reward": torch.ones(4, 1, 1)},
+                     "terminated": terminated,
+                     "done": terminated},
+            "target_action_noise": torch.zeros(4, 1, 1),
+            "target_smoothing_noise": torch.zeros(4, 1, 1),
+        }, batch_size=[4, 1])
+        obs0 = learner.critic_norm.normalize(stack_groups(batch["observation"][:, 0], cfg.critic_obs_keys))
+        with torch.no_grad():
+            value = learner.critic.values(learner.critic(obs0, batch["action"][:, 0])).sum(-1)
+            mask = terminated[:, 0].to(dtype=value.dtype)
+            expected_terminated = (value * mask).sum() / mask.sum()
+        metrics = learner._update_critic_batch(batch)
+        torch.testing.assert_close(metrics["critic/value_mean"], value.mean())
+        torch.testing.assert_close(metrics["critic/value_terminated"], expected_terminated)
+        self.assertFalse(torch.allclose(metrics["critic/value_terminated"], metrics["critic/value_mean"]))
 
     def test_replay_window_stops_at_episode_boundary(self):
         replay = ReplayBuffer(3, 1, "cpu")
@@ -188,6 +245,10 @@ class SACEnvironmentTests(unittest.TestCase):
                 self.assertEqual(batch.batch_size, torch.Size([2, 4]))
                 metrics = learner.train_op(batch)
                 self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in metrics.values()))
+                self.assertTrue({
+                    "actor/entropy", "actor/grad_norm", "critic/grad_norm",
+                    "critic/value_mean", "critic/value_terminated", "reward/scale",
+                }.issubset(metrics))
                 checkpoint = learner.training_state_dict()
                 other = replace(cfg).build(env)
                 other.load_training_state_dict(checkpoint)

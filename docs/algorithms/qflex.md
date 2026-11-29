@@ -1,6 +1,6 @@
 # Qflex: paper, official implementation, and NewRL port
 
-Last reviewed: 2026-11-29. This is a comparison of observed behavior, not a
+Last reviewed: 2026-11-30. This is a comparison of observed behavior, not a
 claim of numerical or learning-performance equivalence. Update this note when
 changing the port, its defaults, or the reference revision.
 
@@ -17,7 +17,7 @@ changing the port, its defaults, or the reference revision.
   features.
 - **NewRL:** [qflex.py](../../src/newrl/algos/qflex.py), initially reviewed at commit
   `911001fedd780e4e16ece061fd6bac60fca5d165`; the current defaults below include
-  the subsequent alignment to three hidden layers.
+  the subsequent alignment to three hidden layers and unbounded action mode.
   See [tests](../../tests/test_qflex.py) and [training usage](../training.md).
 
 Official source references:
@@ -31,6 +31,34 @@ Official source references:
   [environment wrapper](https://github.com/LNSGroup/Qflex/blob/a028cfa76525a62bfb90d76c6f1535f697121383/relax/env/__init__.py), and
   [experience schema](https://github.com/LNSGroup/Qflex/blob/a028cfa76525a62bfb90d76c6f1535f697121383/relax/utils/experience.py).
 
+## Action modes
+
+The default is now `algo.action_mode=unbounded`, an intentional departure from
+the official action handling. NewRL action scales are target-conversion scales,
+not declared action limits. For example, restricting AS2W/M20S to `[-1,1]`
+restricts nominal position offsets to ±0.4 rad and wheel targets to ±10 rad/s,
+whereas our PPO policies can command beyond those values.
+
+| Setting | `unbounded` (default) | `official` |
+| --- | --- | --- |
+| Reference samples, including Bellman targets | `mean + std * noise` | `tanh(mean + std * noise)` |
+| Applied action | No clipping | Clip to `[-1,1]` |
+| Per-ascent-step displacement cap | `algo.max_action_update_norm`, default 2.0 | `2*sqrt(action_dim)` |
+| Warmup | Zero-mean Gaussian, `algo.warmup_std`, default 1.0 | Uniform `[-1,1]` |
+
+The norm cap is measured across all action channels in policy-action units; it
+limits each gradient-ascent displacement, not action magnitude. The value 2.0
+is an initial numerical guard, not a tuned exploration scale or task limit.
+Both modes retain the official per-coordinate Euler velocity cap `[-N,N]`.
+That cap limits each integration increment to ±1; it does not bound the final
+action when the initializer is unbounded. Learned Gaussian log-std limits remain
+`[-20,2]`; `warmup_std` applies only to initial random collection.
+
+Use `algo.action_mode=official` for the original bounded action path. Its
+`max_action_update_norm` and `warmup_std` settings are ignored. This switch does
+not eliminate the other port differences below. The mode is part of the learner
+configuration saved with checkpoints; restore that config for playback.
+
 ## Algorithm comparison
 
 | Detail | Paper | Official execution path | NewRL port / status |
@@ -39,8 +67,8 @@ Official source references:
 | Critic target | No target Q-network, §5.2. | Bellman targets use online critics on concatenated current/successor batches. Separate parameter snapshots still serve Gaussian improvement and action ascent. | Same distinction; `critic_target` is a policy-improvement snapshot, not a Bellman target network. |
 | Update ordering | Critic, Gaussian, flow; Algorithm 1. | Improve Gaussian/flow using previous-update critic parameters and newly updated critic statistics. Copy parameters at update end; default `tau=1`. | Preserved. Configurable `tau<1` changes this behavior to smoothed snapshots. |
 | Flow fitting states | Current state notation, Algorithm 1. | Construct endpoints and fit flow at replay `next_obs`; Gaussian loss uses `obs`. | Preserved, including asymmetric policy/critic observation selection. |
-| Source actions | Learned Gaussian, §5.2. | Sample `tanh(mean + std * noise)`; clamp log standard deviation to `[-20, 2]`. | Preserved. |
-| Action ascent | Diameter-capped displacement, Eq. 14. | Step size `min(eta, 2*sqrt(action_dim)/(gradient_norm + 1e-6))`; no projection. | Preserved by explicit user choice. Endpoints can leave `[-1, 1]`. |
+| Source actions | Learned Gaussian, §5.2. | Sample `tanh(mean + std * noise)`; clamp log standard deviation to `[-20, 2]`. | Unsquashed Gaussian by default, including Bellman and flow initializer samples. Log-std limits retained. `action_mode=official` restores tanh. |
+| Action ascent | Diameter-capped displacement, Eq. 14. | Step size `min(eta, 2*sqrt(action_dim)/(gradient_norm + 1e-6))`; no projection. | Default uses configurable `max_action_update_norm=2.0` in place of the diameter; official mode retains the diameter. Neither projects endpoints. |
 | Flow fitting | Straight interpolation, Eqs. 15–17. | Detached endpoint; uniform interpolation time; squared displacement regression averaged across samples and action coordinates. | Preserved. No second-order differentiation through ascent. |
 | Sampling | Twenty Euler steps, §6. | Evaluate times `1/N,...,1`, clipping velocity components to `[-N,N]`; no action projection during integration. | Preserved, including the right-endpoint time grid. |
 | Normalization | Critic batch normalization, §5.2. | Batch **renormalization**, also in reference and flow networks, at inputs and after hidden activations. | Same placement and correction formula; initialization differs below. |
@@ -69,10 +97,10 @@ maximum-entropy RL or Langevin exploration. NewRL does neither.
 
 | Detail | Official repository | NewRL |
 | --- | --- | --- |
-| Applied action | `RelaxWrapper.step` clips to `[-1,1]`, then rescales if the environment uses different bounds. | `act` clips to `[-1,1]`; existing MDP action components perform their configured target mapping. No extra Gym bounds rescaling. |
-| Replay action | Trainer stores the proposed action; wrapper clipping operates on a new array. Proposed and applied normalized actions can differ. | Stores the clipped action actually passed to `env.step`. Intentional difference. |
+| Applied action | `RelaxWrapper.step` clips to `[-1,1]`, then rescales if the environment uses different bounds. | Unbounded by default; official mode clips to `[-1,1]`. MDP action mappings and scales are unchanged. No extra Gym bounds rescaling. |
+| Replay action | Trainer stores the proposed action; wrapper clipping operates on a new array. Proposed and applied normalized actions can differ. | Stores the action actually passed to `env.step`: unchanged in unbounded mode, clipped in official mode. |
 | Episode endings | `Experience.done` is assigned **terminated**, not terminated-or-truncated. | Bootstraps through truncation, masks on `terminated`; retains separate `done` for collection/reset. Same bootstrap semantics. |
-| Flow activation | `exp_prob=0` initially, then `1` after the first update. | `updates>0` selects flow; uniform random actions during warmup. No learned exploration-mixture probability. |
+| Flow activation | `exp_prob=0` initially, then `1` after the first update. | `updates>0` selects flow; Gaussian warmup by default, uniform in official mode. No learned exploration-mixture probability. |
 | Deterministic evaluation | `FlowNet.get_deterministic_action` integrates a fixed-key random sample. The separate `FlowExp.get_deterministic_action` method contains `jnp.random.key` and calls the stochastic function; these paths must not be conflated. | Zero latent noise, then flow integration after training begins. Batch-independent for identical observations/statistics. Intentional change. |
 | Nonfinite inputs | Update replaces NaN/Inf observations, actions, and rewards with zero. | No such replacement. Invalid inputs can propagate to losses. |
 | RNG | JAX keys, including reused reference key within an update. | Torch RNG; one fresh Gaussian noise tensor reused across the three update stages and fresh uniform flow times. No cross-framework seed equivalence. |
@@ -132,6 +160,12 @@ warmup. The full suite passed 176 tests; a short CLI run captured/replayed all
 three updates. These checks do not establish JAX/Torch numerical equivalence or
 paper-result reproduction. Multi-GPU normalization/capture remains unvalidated.
 
+The unbounded-mode revision passed all nine Qflex tests, including both modes'
+reference samples and warmup distributions, unbounded execution, independent
+ascent norm limiting, checkpoint continuation, an environment/prior smoke test,
+and eager/captured parity in both modes. The broader 176-test result above is
+from the initial port, not a rerun for this revision.
+
 Priority follow-ups:
 
 1. Compare on a shared task with matched observations, action mapping, rewards,
@@ -140,8 +174,8 @@ Priority follow-ups:
    ascent endpoints; endpoint Q gain alone does not validate flow sampling.
 3. If differences matter, isolate replay-action clipping, initialization,
    deterministic evaluation, and grouped-Q aggregation one at a time.
-4. Keep any projection/bounded-flow experiment separate from the current
-   user-selected official action handling.
+4. Compare unbounded and official modes, including action magnitudes per
+   component, before tuning warmup standard deviation or ascent displacement cap.
 
-The depth alignment changes the default architecture only; the remaining
-algorithm differences listed above are unchanged.
+The unbounded mode is a deliberate task adaptation, not a claim of improved
+performance or a paper reproduction. Keep it distinguished in experiment logs.

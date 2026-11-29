@@ -2,11 +2,13 @@
 
 from collections.abc import Iterator
 
+import math
 from typing import Any
 
 from contextlib import contextmanager
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from newrl.utils.distributed import reduce_sum, world_size
 
@@ -160,3 +162,57 @@ class ReturnNormalization(nn.Module):
             carried = torch.where(done[:, step], torch.zeros_like(carried), carried)
         self.returns = carried
         return torch.stack(steps, dim=1)
+
+
+class RewardNormalization(ReturnNormalization):
+    """Reference return-STD scaling with a maximum-return safeguard.
+
+    Statistics use raw real rewards; the bound comes from positive reward-term
+    bounds, without timestep scaling. A nonpositive or non-finite task bound
+    falls back to one.
+    """
+
+    def __init__(self, gamma: float, max_step_reward: float) -> None:
+        super().__init__(gamma)
+        if not math.isfinite(max_step_reward) or max_step_reward <= 0:
+            raise ValueError("Reward normalization requires a finite positive reward bound")
+        self.max_return_bound = max_step_reward / (1 - gamma)
+        self.register_buffer("sum", torch.zeros(()))
+        self.register_buffer("max_return", torch.zeros(()))
+
+    @torch.no_grad()
+    def update(self, reward: torch.Tensor, done: torch.Tensor, *, distributed: bool = False) -> None:
+        previous = self.returns
+        values = self._advance(reward, done)
+        # Capture reads stable module storage across real collection calls.
+        if previous.shape == self.returns.shape and previous.device == self.returns.device:
+            previous.copy_(self.returns)
+            self.returns = previous
+        peak = values.abs().max()
+        if distributed and world_size() > 1:
+            moments = torch.stack((
+                values.sum(), values.square().sum(), self.count.new_tensor(values.numel()),
+            ))
+            reduce_sum(moments)
+            self.sum.add_(moments[0])
+            self.square_sum.add_(moments[1])
+            self.count.add_(moments[2])
+            dist.all_reduce(peak, op=dist.ReduceOp.MAX)
+        else:
+            self.sum.add_(values.sum())
+            self.square_sum.add_(values.square().sum())
+            self.count.add_(values.numel())
+        self.max_return.copy_(torch.maximum(self.max_return, peak))
+
+    def scale(self) -> torch.Tensor:
+        count = self.count.clamp_min(1)
+        variance = (self.square_sum / count - (self.sum / count).square()).clamp_min(0)
+        return torch.maximum(
+            (variance + self.eps).sqrt(), self.max_return / self.max_return_bound
+        ).clamp_min(self.eps).detach()
+
+
+def step_reward_bound(group: Any) -> float:
+    """Positive per-step upper bound for one reward group, or 1 if unbounded."""
+    total = sum(max(term.range[1], 0.0) for _, term in group.terms)
+    return total if math.isfinite(total) and total > 0 else 1.0

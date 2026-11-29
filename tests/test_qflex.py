@@ -54,7 +54,7 @@ class QflexTests(unittest.TestCase):
         torch.testing.assert_close(norm.mean, x.mean(0))
 
     def test_gradient_ascent_unbounded_and_detached(self):
-        agent = learner(grad_step_size=10.)
+        agent = learner(grad_step_size=10., max_action_update_norm=2.0)
         class Quadratic(nn.Module):
             def forward(self, obs, action):
                 return (-(action - 3).square().sum(-1, keepdim=True)).unsqueeze(-2).expand(-1, 2, -1)
@@ -66,7 +66,7 @@ class QflexTests(unittest.TestCase):
         self.assertLess((endpoint - 3).square().sum(), (initial - 3).square().sum())
 
     def test_euler_and_environment_clipping(self):
-        agent = learner()
+        agent = learner(action_mode="official")
         class Constant(nn.Module):
             def forward(self, x):
                 return torch.full_like(x[..., :2], 100.)
@@ -79,6 +79,49 @@ class QflexTests(unittest.TestCase):
         torch.testing.assert_close(action, torch.ones_like(action))
         single = agent.act(td[:1].clone(), deterministic=True)["action"]
         torch.testing.assert_close(single, action[:1])
+
+    def test_action_modes_reference_and_warmup(self):
+        for mode in ("unbounded", "official"):
+            agent = learner(action_mode=mode, warmup_std=2.5)
+            with torch.no_grad():
+                agent.reference.net.head.weight.zero_()
+                agent.reference.net.head.bias.copy_(torch.tensor([3., -3., 0., 0.]))
+                agent.flow.head.weight.zero_()
+                agent.flow.head.bias.zero_()
+            obs = torch.zeros(4096, 3)
+            noise = torch.full((4096, 2), 0.5)
+            expected = torch.tensor([3.5, -2.5]).expand(4096, -1)
+            if mode == "official":
+                expected = expected.tanh()
+            torch.testing.assert_close(agent.reference(obs, noise), expected)
+            td = TensorDict({"observation": {"obs": obs}}, [4096])
+            for updates in (0, 1):
+                agent.updates.fill_(updates)
+                action = agent.act(td.clone(), deterministic=True)["action"]
+                expected_action = torch.tensor([3., -3.]).expand(4096, -1)
+                if mode == "official":
+                    expected_action = expected_action.tanh()
+                torch.testing.assert_close(action, expected_action)
+            agent._warming_up = True
+            torch.manual_seed(42)
+            warmup = agent.act(td.clone())["action"]
+            if mode == "official":
+                self.assertLessEqual(warmup.abs().max().item(), 1.)
+            else:
+                self.assertGreater(warmup.abs().max().item(), 1.)
+                self.assertAlmostEqual(warmup.std().item(), 2.5, delta=0.1)
+                self.assertAlmostEqual(warmup.mean().item(), 0., delta=0.1)
+
+    def test_ascent_cap_is_not_an_action_bound(self):
+        agent = learner(max_action_update_norm=0.25, grad_step_size=100.)
+        class LinearQ(nn.Module):
+            def forward(self, obs, action):
+                return action.sum(-1, keepdim=True).unsqueeze(-2).expand(-1, 2, -1)
+        agent.critic_target = LinearQ()
+        initial = torch.full((8, 2), 3.)
+        actual = agent._improve_actions(torch.zeros(8, 3), initial)
+        torch.testing.assert_close((actual - initial).norm(dim=-1), torch.full((8,), 0.5))
+        self.assertTrue((actual > 3).all())
 
     def test_terminal_bootstrapping_and_detached_target(self):
         agent = learner()
@@ -130,20 +173,21 @@ class QflexTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_capture_parity(self):
-        eager, captured = learner("cuda"), learner("cuda", capture_updates=True)
-        captured.load_state_dict(eager.state_dict())
-        # Exercise capture/replay on both sides of the normalization warmup.
-        for _ in range(12):
-            batch = inputs("cuda")
-            for name in ("critic", "reference", "flow"):
-                a = getattr(eager, "_" + name + "_update")(batch)
-                b = getattr(captured, "_" + name + "_update")(batch)
-                for key in a.keys():
-                    torch.testing.assert_close(a[key], b[key], atol=2e-5, rtol=2e-4)
-            for key, actual in captured.state_dict().items():
-                torch.testing.assert_close(actual, eager.state_dict()[key], atol=2e-5, rtol=2e-4)
-        captured.load_training_state_dict(copy.deepcopy(eager.training_state_dict()))
-        self.assertIsNone(captured._flow_update.graph)
+        for mode in ("unbounded", "official"):
+            eager, captured = learner("cuda", action_mode=mode), learner("cuda", capture_updates=True, action_mode=mode)
+            captured.load_state_dict(eager.state_dict())
+            # Exercise capture/replay on both sides of the normalization warmup.
+            for _ in range(12):
+                batch = inputs("cuda")
+                for name in ("critic", "reference", "flow"):
+                    a = getattr(eager, "_" + name + "_update")(batch)
+                    b = getattr(captured, "_" + name + "_update")(batch)
+                    for key in a.keys():
+                        torch.testing.assert_close(a[key], b[key], atol=2e-5, rtol=2e-4)
+                for key, actual in captured.state_dict().items():
+                    torch.testing.assert_close(actual, eager.state_dict()[key], atol=2e-5, rtol=2e-4)
+            captured.load_training_state_dict(copy.deepcopy(eager.training_state_dict()))
+            self.assertIsNone(captured._flow_update.graph)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_environment_prior_and_playback(self):
@@ -163,7 +207,7 @@ class QflexTests(unittest.TestCase):
             self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in mixed.train_op(other_batch).values()))
         agent.train_op(batch)
         batch, _ = agent.collect(env, 2, carry)
-        self.assertTrue((batch["action"].abs() <= 1).all())
+        self.assertTrue(torch.isfinite(batch["action"]).all())
         saved = cfg.build(env)
         saved.load_training_state_dict(agent.training_state_dict())
         torch.testing.assert_close(agent.act(carry.clone(), deterministic=True)["action"],

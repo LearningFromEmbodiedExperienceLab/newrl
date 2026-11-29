@@ -14,7 +14,7 @@ from tensordict import TensorDict
 
 from newrl.algos.common.batch import aggregate_reward, group_width, stack_groups
 from newrl.algos.common.modules import MLP, Value, hold_out_net
-from newrl.algos.common.normalization import EmpiricalNormalization, ReturnNormalization
+from newrl.algos.common.normalization import EmpiricalNormalization, RewardNormalization
 from newrl.algos.common.optimizer import build_optimizer
 from newrl.algos.common.capture import CapturedUpdate
 from newrl.mdp.base import ObservationGroup, MDP
@@ -229,41 +229,6 @@ def lambda_returns(
     return torch.stack(targets[::-1], 1)
 
 
-class RewardNormalization(ReturnNormalization):
-    """Reference return-STD scaling with a maximum-return safeguard.
-
-    Statistics use raw real rewards; the bound comes from positive reward-term
-    bounds, without timestep scaling. A nonpositive task bound falls back to one.
-    """
-
-    def __init__(self, gamma: float, max_step_reward: float) -> None:
-        super().__init__(gamma)
-        if not math.isfinite(max_step_reward) or max_step_reward <= 0:
-            raise ValueError('Reward normalization requires a finite positive reward bound')
-        self.max_return_bound = max_step_reward / (1 - gamma)
-        self.register_buffer('sum', torch.zeros(()))
-        self.register_buffer('max_return', torch.zeros(()))
-
-    @torch.no_grad()
-    def update(self, reward: torch.Tensor, done: torch.Tensor) -> None:
-        previous = self.returns
-        values = self._advance(reward, done)
-        # Capture reads stable module storage across real collection calls.
-        if previous.shape == self.returns.shape and previous.device == self.returns.device:
-            previous.copy_(self.returns)
-            self.returns = previous
-        self.sum.add_(values.sum())
-        self.square_sum.add_(values.square().sum())
-        self.count.add_(values.numel())
-        self.max_return.copy_(torch.maximum(self.max_return, values.abs().max()))
-
-    def scale(self) -> torch.Tensor:
-        count = self.count.clamp_min(1)
-        variance = (self.square_sum / count - (self.sum / count).square()).clamp_min(0)
-        return torch.maximum((variance + self.eps).sqrt(),
-                             self.max_return / self.max_return_bound).clamp_min(self.eps).detach()
-
-
 class SuperMimic(nn.Module):
     def __init__(
         self,
@@ -308,7 +273,9 @@ class SuperMimic(nn.Module):
             nn.init.zeros_(critic.head.bias)
         self.wm = ExplicitWorldModel(representation, action_dim, config.wm_hidden, dynamics, config.amp)
         reward_bound = sum(max(term.range[1], 0.) for group in mdp.rewards.values() for _, term in group.terms)
-        self.return_norm = RewardNormalization(config.gamma, reward_bound if config.normalize_reward and reward_bound > 0 else 1.)
+        self.return_norm = RewardNormalization(
+            config.gamma, reward_bound if config.normalize_reward and reward_bound > 0 else 1.,
+        )
         self.to(self.device)
         capture_wm = config.capture_wm_update and self.device.type == 'cuda'
         capture_policy = config.capture_policy_critic_update and self.device.type == 'cuda'

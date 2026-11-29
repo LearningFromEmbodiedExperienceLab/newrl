@@ -12,7 +12,7 @@ from torch import nn
 from newrl.algos.common.batch import group_width, stack_groups
 from newrl.algos.common.capture import CapturedUpdate
 from newrl.algos.common.modules import MLP, hold_out_net
-from newrl.algos.common.normalization import EmpiricalNormalization
+from newrl.algos.common.normalization import EmpiricalNormalization, RewardNormalization, step_reward_bound
 from newrl.algos.common.optimizer import build_optimizer
 from newrl.algos.common.policy_evaluation import n_step_return
 from newrl.algos.rollout import collect_rollout
@@ -54,6 +54,7 @@ class SACConfig:
     sigma_ratio: float = 0.75
     actor_hidden: tuple[int, ...] = (384, 384)
     critic_hidden: tuple[int, ...] = (512, 512)
+    normalize_reward: bool = True
     policy_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
     critic_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
     prior_data: str | None = None
@@ -90,7 +91,8 @@ class SACConfig:
         return SAC(
             self, group_width(env.mdp, self.policy_obs_keys),
             group_width(env.mdp, self.critic_obs_keys), env.action_dim, groups,
-            env.num_envs, device=env.device,
+            env.num_envs, tuple(step_reward_bound(env.mdp.rewards[name]) for name in groups),
+            device=env.device,
         )
 
 
@@ -182,6 +184,7 @@ class Critic(nn.Module):
 class SAC(nn.Module):
     def __init__(self, cfg: SACConfig, policy_dim: int, critic_dim: int, action_dim: int,
                  reward_groups: tuple[str, ...], num_envs: int,
+                 reward_bounds: tuple[float, ...] | None = None,
                  device: torch.device | str = "cpu") -> None:
         super().__init__()
         self.cfg, self.reward_groups, self.num_envs = cfg, reward_groups, num_envs
@@ -192,6 +195,12 @@ class SAC(nn.Module):
         self.critic_target = copy.deepcopy(self.critic).requires_grad_(False)
         self.policy_norm = EmpiricalNormalization(policy_dim)
         self.critic_norm = EmpiricalNormalization(critic_dim)
+        bounds = reward_bounds if reward_bounds is not None else (1.0,) * len(reward_groups)
+        if len(bounds) != len(reward_groups):
+            raise ValueError("Reward bounds must match reward groups")
+        self.return_norm = nn.ModuleList(
+            RewardNormalization(cfg.gamma, bound) for bound in bounds
+        ) if cfg.normalize_reward else nn.ModuleList()
         self.log_alpha = nn.Parameter(torch.tensor(math.log(cfg.alpha_init)))
         self.to(device)
         capture_critic = cfg.capture_critic_update and self.device.type == "cuda"
@@ -267,6 +276,12 @@ class SAC(nn.Module):
         batch, carry = collect_rollout(env, self, steps, carry)
         self.policy_norm.update(stack_groups(batch["observation"], self.cfg.policy_obs_keys), distributed=True)
         self.critic_norm.update(stack_groups(batch["observation"], self.cfg.critic_obs_keys), distributed=True)
+        if self.cfg.normalize_reward:
+            done = batch["next", "done"]
+            for name, normalizer in zip(self.reward_groups, self.return_norm, strict=True):
+                normalizer.update(
+                    batch["next", "reward", name].sum(-1, keepdim=True), done, distributed=True,
+                )
         return batch, carry
 
     def warmup(self, env: "StatefulEnvironment", carry: TensorDict) -> tuple[TensorDict, TensorDict]:
@@ -288,11 +303,17 @@ class SAC(nn.Module):
         batch["target_smoothing_noise"] = torch.randn(noise_shape, device=self.device).unsqueeze(1).expand(-1, cfg.n_steps, -1)
         return dict(self._critic_update(batch).items())
 
+    def _reward_scale(self) -> torch.Tensor:
+        if not self.cfg.normalize_reward:
+            return torch.ones(len(self.reward_groups), device=self.device)
+        return torch.stack([normalizer.scale() for normalizer in self.return_norm])
+
     def _update_critic_batch(self, batch: TensorDict) -> TensorDict:
         cfg = self.cfg
+        scale = self._reward_scale()
         reward = torch.cat([
             batch["next", "reward", key].sum(-1, keepdim=True) for key in self.reward_groups
-        ], -1) * (1 - cfg.gamma)
+        ], -1) / scale * (1 - cfg.gamma)
         reward, discount, index = n_step_return(
             reward, batch["next", "terminated"], batch["next", "done"], batch["valid"],
             gamma=cfg.gamma,
@@ -310,16 +331,26 @@ class SAC(nn.Module):
             noise = batch["target_smoothing_noise"][:, 0].clamp(-3, 3) * cfg.target_action_noise
             predictions = self.critic_target(critic_next, action_next + noise)
             target = self.critic_target.target(predictions, reward + discount * entropy, discount)
-        loss_q = self.critic.loss(self.critic(obs, batch["action"][:, 0]), target)
+        predictions = self.critic(obs, batch["action"][:, 0])
+        loss_q = self.critic.loss(predictions, target)
         self.critic_optimizer.zero_grad(set_to_none=True)
         loss_q.backward()
         average_gradients(self.critic.parameters())
-        nn.utils.clip_grad_norm_(self.critic.parameters(), cfg.max_grad_norm)
+        critic_grad = nn.utils.clip_grad_norm_(self.critic.parameters(), cfg.max_grad_norm)
         self.critic_optimizer.step()
         with torch.no_grad():
             for source, target_param in zip(self.critic.parameters(), self.critic_target.parameters(), strict=True):
                 target_param.lerp_(source, cfg.tau_critic)
-        return TensorDict({"critic/loss": loss_q.detach()}, batch_size=[])
+            value = self.critic.values(predictions).sum(-1)
+            terminated = batch["next", "terminated"][:, 0].to(dtype=value.dtype)
+            value_terminated = (value * terminated).sum() / terminated.sum().clamp_min(1)
+        return TensorDict({
+            "critic/loss": loss_q.detach(),
+            "critic/value_mean": value.mean(),
+            "critic/value_terminated": value_terminated,
+            "critic/grad_norm": critic_grad,
+            "reward/scale": scale.mean(),
+        }, batch_size=[])
 
     def _update_actor(self, *, diagnostics: bool = False) -> dict[str, torch.Tensor]:
         cfg = self.cfg
@@ -327,14 +358,14 @@ class SAC(nn.Module):
         batch = batch[:, 0]
         batch["policy_noise"] = torch.randn(cfg.batch_size, self.action_dim, device=self.device)
         result = self._actor_update(batch)
-        metrics = {key: result[key] for key in ("actor/loss", "actor/alpha")}
+        metrics = {key: result[key] for key in ("actor/loss", "actor/alpha", "actor/entropy", "actor/grad_norm")}
         if diagnostics and self.prior is not None and online_count < cfg.batch_size:
             with torch.no_grad():
                 critic_obs = self.critic_norm.normalize(stack_groups(batch["observation"], cfg.critic_obs_keys))
                 action = result["action"]
                 group_q = self.critic.values(self.critic(critic_obs[online_count:], action[online_count:]))
                 group_q = group_q.mean(dim=-2)
-                returns = batch["return_to_go"][online_count:] * (1 - cfg.gamma)
+                returns = batch["return_to_go"][online_count:] * (1 - cfg.gamma) / self._reward_scale()
                 complete = batch["return_complete"][online_count:].float()
                 advantage = group_q - returns
                 denominator = complete.sum().clamp_min(1)
@@ -353,6 +384,7 @@ class SAC(nn.Module):
         distribution = self.actor.distribution(policy_obs)
         action = distribution.mean + distribution.stddev * batch["policy_noise"]
         log_prob = distribution.log_prob(action).sum(-1, keepdim=True)
+        entropy = distribution.entropy().sum(-1, keepdim=True).mean()
         with hold_out_net(self.critic):
             values = self.critic.values(self.critic(critic_obs, action)).sum(-1).mean(-1, keepdim=True)
             mean = distribution.mean
@@ -361,7 +393,7 @@ class SAC(nn.Module):
             self.actor_optimizer.zero_grad(set_to_none=True)
             loss.backward()
             average_gradients(self.actor.parameters())
-            nn.utils.clip_grad_norm_(self.actor.parameters(), cfg.max_grad_norm)
+            actor_grad = nn.utils.clip_grad_norm_(self.actor.parameters(), cfg.max_grad_norm)
             self.actor_optimizer.step()
         alpha_loss = -(self.log_alpha.exp() * (log_prob.detach() + self.target_entropy)).mean()
         self.alpha_optimizer.zero_grad(set_to_none=True)
@@ -372,6 +404,7 @@ class SAC(nn.Module):
             for source, target_param in zip(self.actor.parameters(), self.actor_target.parameters(), strict=True):
                 target_param.lerp_(source, cfg.tau_actor)
         return TensorDict({"actor/loss": loss.detach(), "actor/alpha": self.log_alpha.exp().detach(),
+                           "actor/entropy": entropy.detach(), "actor/grad_norm": actor_grad,
                            "action": action.detach()}, batch_size=[])
 
     def train_op(self, batch: TensorDict) -> dict[str, float]:

@@ -40,10 +40,13 @@ using augmented KL.
 
 Select online SAC with `algo=sac`. Set `algo.critic=scalar`, `c51`, or
 `classification` to choose the critic loss. SAC maintains an ensemble with
-one value head per reward group, and scales rewards by `1 - gamma` before
-computing targets. Configure the categorical support with `algo.v_range`
-and `algo.num_atoms`. Replay stores `algo.buffer_steps` control
-steps per world and samples windows of `algo.n_steps` transitions.
+one value head per reward group. Replay stores raw rewards. Training scales
+each group by the SuperMimic return-std normalizer (MDP positive term bounds
+as the max-return safeguard), then by `1 - gamma`. Set
+`algo.normalize_reward=false` to skip the return-std scale. Configure the
+categorical support with `algo.v_range` and `algo.num_atoms`. Replay stores
+`algo.buffer_steps` control steps per world and samples windows of
+`algo.n_steps` transitions.
 Set `algo.muon=true` to use Muon for hidden weight matrices in both the actor
 and critic, with AdamW for input/output weights, biases, and normalization.
 Set `algo.capture_critic_update=true` and `algo.capture_actor_update=true`
@@ -62,10 +65,17 @@ batch renormalization and one-step returns. The reference Gaussian maximizes Q
 without an entropy bonus; the flow fits actions improved by Q-gradient ascent.
 Rewards use `algo.reward_scale` (default 1), without SAC's `1 - gamma` scaling.
 `algo.grad_step_num` and `algo.grad_step_size` control ascent; `algo.flow_steps`
-controls Euler sampling. As in the reference, ascent and integration are
-unbounded; Euler velocity components are capped at the number of integration
-steps, and only actions sent to the environment are clipped to `[-1, 1]`.
-Replay stores those clipped actions. Warmup collects uniform random actions.
+controls Euler sampling. Actions are unbounded by default (`algo.action_mode=unbounded`):
+the reference Gaussian is unsquashed and the flow output is passed directly to
+the MDP action mapping. `algo.max_action_update_norm=2.0` caps each ascent-step
+L2 displacement; Gaussian warmup uses `algo.warmup_std=1.0`. These are configurable
+numerical/exploration scales, not action limits. The Euler velocity guard remains
+in both modes and does not constrain absolute actions.
+
+Set `algo.action_mode=official` to restore the tanh reference, final `[-1,1]`
+action clipping, diameter-based ascent cap and uniform warmup. The norm-cap and
+warmup-std options apply only to unbounded mode. Replay always stores the action
+actually passed to the environment. Existing task action scales remain unchanged.
 Deterministic playback uses zero Gaussian noise followed by flow integration,
 rather than the reference implementation's fixed random sample.
 
