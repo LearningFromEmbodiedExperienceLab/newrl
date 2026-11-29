@@ -35,6 +35,56 @@ def build_g1(vendor_dir: Path) -> MujocoAsset:
     ]).transform(MujocoAsset.from_file(vendor_dir / "g1.xml"))
 
 
+_G1_LIMB_MIRROR_SIGNS = (
+    ("hip_pitch", 1),
+    ("hip_roll", -1),
+    ("hip_yaw", -1),
+    ("knee", 1),
+    ("ankle_pitch", 1),
+    ("ankle_roll", -1),
+    ("shoulder_pitch", 1),
+    ("shoulder_roll", -1),
+    ("shoulder_yaw", -1),
+    ("elbow", 1),
+    ("wrist_roll", -1),
+    ("wrist_pitch", 1),
+    ("wrist_yaw", -1),
+)
+
+
+def g1_joint_mirror() -> dict[str, tuple[str, int]]:
+    mapping = {
+        f"{side}_{name}_joint": (f"{other}_{name}_joint", sign)
+        for name, sign in _G1_LIMB_MIRROR_SIGNS
+        for side, other in (("left", "right"), ("right", "left"))
+    }
+    mapping.update(
+        {
+            "waist_yaw_joint": ("waist_yaw_joint", -1),
+            "waist_roll_joint": ("waist_roll_joint", -1),
+            "waist_pitch_joint": ("waist_pitch_joint", 1),
+        }
+    )
+    return mapping
+
+
+def g1_body_mirror() -> dict[str, tuple[str, int]]:
+    mapping = {
+        f"{side}_{name}_link": (f"{other}_{name}_link", 1)
+        for name, _ in _G1_LIMB_MIRROR_SIGNS
+        for side, other in (("left", "right"), ("right", "left"))
+    }
+    mapping.update(
+        {
+            "pelvis": ("pelvis", 1),
+            "torso_link": ("torso_link", 1),
+            "waist_yaw_link": ("waist_yaw_link", 1),
+            "waist_roll_link": ("waist_roll_link", 1),
+        }
+    )
+    return mapping
+
+
 def g1_actuators() -> tuple[ActuatorGroup, ...]:
     # Reflected motor inertias from mjlab's unitree_g1/g1_constants.py.
     armature_5020 = 0.139e-4 * ((1 + 46 / 18) * 4.5) ** 2 + 0.017e-4 * 4.5**2 + 0.169e-4
@@ -89,4 +139,6 @@ def assetx_g1() -> RobotConfig:
             "waist_(yaw|roll|pitch)_joint": 0.0,
         },
         actuators=g1_actuators(),
+        joint_mirror=g1_joint_mirror(),
+        body_mirror=g1_body_mirror(),
     )
