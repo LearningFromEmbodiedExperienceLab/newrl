@@ -49,7 +49,7 @@ class QflexConfig:
     grad_step_size: float = 0.01
     grad_step_num: int = 20
     flow_steps: int = 20
-    hidden: tuple[int, ...] = (256, 256)
+    hidden: tuple[int, ...] = (256, 256, 256)
     policy_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
     critic_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
     capture_updates: bool = False

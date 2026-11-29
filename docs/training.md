@@ -300,3 +300,6 @@ prepared task in checkpoints. Imagination binds only the actor/critic observatio
 groups, so unused real-environment diagnostics do not impose extra representation
 requirements. Every evaluated term must declare its physical dependencies;
 unsupported fields fail during learner construction.
+
+For a version-pinned comparison of Qflex's paper, official code, and this port,
+see [Qflex implementation differences](algorithms/qflex.md).
