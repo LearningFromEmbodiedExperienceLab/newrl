@@ -4,6 +4,7 @@ from argparse import ArgumentParser, _SubParsersAction
 from collections import defaultdict
 from dataclasses import MISSING, fields, is_dataclass
 from importlib import import_module
+from functools import partial
 from pathlib import Path
 from shlex import quote
 from types import NoneType, UnionType
@@ -46,11 +47,15 @@ def config_completions(schema):
                     _, _, suffix = suffix.partition(".")
                 group = suffix
             for name, preset in cs.definitions(group).items():
-                preset_cls = preset if isinstance(preset, type) else type(preset)
+                schema = preset
+                if cs.is_factory(group, name) and not isinstance(preset, type):
+                    function = preset.func if isinstance(preset, partial) else preset
+                    schema = get_type_hints(function).get("return")
+                preset_cls = schema if isinstance(schema, type) else type(schema)
                 if known_types and not issubclass(preset_cls, known_types):
                     continue
                 values[path].add(name)
-                visit(preset, path + ".", ancestors | {cls})
+                visit(schema, path + ".", ancestors | {cls})
 
             sample = getattr(node, field.name, MISSING) if not isinstance(node, type) else field.default
             if is_dataclass(sample):

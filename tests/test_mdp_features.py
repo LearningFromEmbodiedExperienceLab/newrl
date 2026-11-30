@@ -57,9 +57,35 @@ class MDPTests(unittest.TestCase):
         torch.testing.assert_close(reward, torch.full((2, 1), -20.))
         reward.sum().backward()
         torch.testing.assert_close(first_velocity.grad, torch.tensor([[8., 16.], [8., 16.]]))
-        reset, _ = mdp.reset(state, torch.tensor([0]))
+        reset, _ = mdp.prepare_reset(state, torch.tensor([0]))
         torch.testing.assert_close(reset['previous_joint_vel'][0], torch.zeros(2))
         torch.testing.assert_close(reset[1], state[1])
+
+    def test_finalize_reset_seeds_history_and_preserves_other_worlds(self):
+        from newrl.mdp.observations import EntityField
+        mdp = MDP()
+        robot = SimpleNamespace(joint_q_indices=torch.zeros(3, 2, dtype=torch.long),
+                                joint_qd_indices=torch.zeros(3, 2, dtype=torch.long),
+                                model_parameters={}, body_names=())
+        reader = EntityField("robot", "joint_vel")._initialize(SimpleNamespace(entities={"robot": robot}))
+        mdp._history = {"previous_joint_vel": reader}
+        initial = mdp.initial_state(3, 2, torch.device("cpu"))
+        initial["previous_joint_vel"].fill_(9)
+        initial["episode_step"].fill_(7)
+        original = initial.clone()
+        ids = torch.tensor([0, 2])
+        prepared, _ = mdp.prepare_reset(initial, ids)
+        velocity = torch.tensor([[1., 2.], [3., 4.], [5., 6.]], requires_grad=True)
+        physical = TensorDict({"robot": {"joint_vel": velocity}}, [3])
+        prepared_copy = prepared.clone()
+        final = mdp.finalize_reset(physical, prepared, ids)
+        torch.testing.assert_close(initial, original)
+        torch.testing.assert_close(prepared, prepared_copy)
+        torch.testing.assert_close(final[1], original[1])
+        torch.testing.assert_close(final["previous_joint_vel"][ids], velocity[ids])
+        self.assertEqual(final["episode_step"].flatten().tolist(), [0, 7, 0])
+        final["previous_joint_vel"].sum().backward()
+        torch.testing.assert_close(velocity.grad, torch.tensor([[1., 1.], [0., 0.], [1., 1.]]))
 
     def test_velocity_rewards_use_old_command_and_endings_use_new_command(self):
         from newrl.mdp.velocity import VelocityMDP

@@ -1,6 +1,7 @@
 """Scene, simulation, and task configuration for the batched environment."""
 
 from typing import Any
+from functools import partial
 
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -18,6 +19,7 @@ from .mdp.observations import (
     BodyLinearVelocity,
     ContactObservation,
     EntityField,
+    History,
     HeightMapObservation,
     ProjectedGravity,
     previous_action,
@@ -106,13 +108,20 @@ def _g1_actions() -> dict[str, ActionConfig]:
     return {"position": JointPosition(scale=scales)}
 
 
-def locomotion_mdp(mdp_type: type[MDP] = MDP, base: str = "base") -> MDP:
+def _joint_observation(field: str, history: int):
+    if isinstance(history, bool) or not isinstance(history, int) or history < 1:
+        raise ValueError("Task history must be a positive integer")
+    term = EntityField("robot", field)
+    return term if history == 1 else History(term, steps=history)
+
+
+def locomotion_mdp(mdp_type: type[MDP] = MDP, base: str = "base", *, history: int = 1) -> MDP:
     return mdp_type(
         observations={
             "proprio": ObservationGroup(
                 {
-                    "joint_pos": EntityField("robot", "joint_pos"),
-                    "joint_vel": EntityField("robot", "joint_vel"),
+                    "joint_pos": _joint_observation("joint_pos", history),
+                    "joint_vel": _joint_observation("joint_vel", history),
                     "projected_gravity": ProjectedGravity("robot", base),
                     "previous_action": previous_action,
                     "root_ang_vel_b": BodyAngularVelocity(
@@ -132,7 +141,7 @@ def locomotion_mdp(mdp_type: type[MDP] = MDP, base: str = "base") -> MDP:
     )
 
 
-def G1Tabletop() -> EnvironmentConfig:
+def G1Tabletop(*, history: int = 1) -> EnvironmentConfig:
     """A survival-only example with one passive tabletop object per world."""
     x, y = 0.85, 0.0
     table = TableConfig(position=(x, y, 0))
@@ -154,7 +163,7 @@ def G1Tabletop() -> EnvironmentConfig:
         mdp=MDP(
             actions=_g1_actions(),
             observations={
-                "proprio": ObservationGroup({"joint_pos": EntityField("robot", "joint_pos")}),
+                "proprio": ObservationGroup({"joint_pos": _joint_observation("joint_pos", history)}),
                 "privileged": ObservationGroup({"object_pose": EntityField("object", "body_pose_w")}),
             },
             rewards={"survival": RewardGroup({"survival": Survival(weight=1.0)})},
@@ -163,7 +172,7 @@ def G1Tabletop() -> EnvironmentConfig:
     )
 
 
-def G1MotionTracking(**overrides: Any) -> EnvironmentConfig:
+def G1MotionTracking(*, history: int = 1, **overrides: Any) -> EnvironmentConfig:
     """50 Hz G1 tracking of the official retargeted LAFAN1 library."""
     bodies = (
         "pelvis", "torso_link",
@@ -179,8 +188,8 @@ def G1MotionTracking(**overrides: Any) -> EnvironmentConfig:
         observations={
             "proprio": ObservationGroup(
                 {
-                    "joint_pos": EntityField("robot", "joint_pos"),
-                    "joint_vel": EntityField("robot", "joint_vel"),
+                    "joint_pos": _joint_observation("joint_pos", history),
+                    "joint_vel": _joint_observation("joint_vel", history),
                     "projected_gravity": ProjectedGravity("robot", "pelvis"),
                     "previous_action": previous_action,
                     "root_ang_vel_b": BodyAngularVelocity("robot", "pelvis", frame="body"),
@@ -219,6 +228,7 @@ def G1MotionTracking(**overrides: Any) -> EnvironmentConfig:
 
 def G1Locomotion(
     *,
+    history: int = 1,
     contact_observation: bool = False,
     foot_slip_weight: float = 0.1,
     **overrides: Any,
@@ -229,7 +239,7 @@ def G1Locomotion(
         actions=_g1_actions(),
         base="pelvis",
         feet=r"(left|right)_ankle_roll_link",
-        contact_observation=contact_observation,
+        history=history, contact_observation=contact_observation,
         foot_slip_weight=foot_slip_weight,
         name="G1LocoFlat",
     )
@@ -248,6 +258,7 @@ def G1Locomotion(
 
 def AnymalLocomotion(
     *,
+    history: int = 1,
     contact_observation: bool = False,
     foot_slip_weight: float = 0.1,
     **overrides: Any,
@@ -257,15 +268,15 @@ def AnymalLocomotion(
         actions={"position": JointPosition(scale=0.5)},
         base="base",
         feet=r"(LF|LH|RF|RH)_FOOT",
-        contact_observation=contact_observation,
+        history=history, contact_observation=contact_observation,
         foot_slip_weight=foot_slip_weight,
         **overrides,
     )
 
 
-def AnymalHikingTrack(**overrides: Any) -> EnvironmentConfig:
+def AnymalHikingTrack(*, history: int = 1, **overrides: Any) -> EnvironmentConfig:
     """Follow a narrow trail with a forward terrain scan and a lookahead goal."""
-    mdp = locomotion_mdp(HikingMDP)
+    mdp = locomotion_mdp(HikingMDP, history=history)
     mdp.actions = {"position": JointPosition(scale=0.5)}
     mdp.observations["command"] = ObservationGroup({
         "goal": HikingGoal(),
@@ -298,6 +309,7 @@ def AnymalHikingTrack(**overrides: Any) -> EnvironmentConfig:
 
 def SpotLocomotion(
     *,
+    history: int = 1,
     contact_observation: bool = False,
     foot_slip_weight: float = 0.1,
     **overrides: Any,
@@ -307,7 +319,7 @@ def SpotLocomotion(
         actions={"position": JointPosition(scale=0.5)},
         base="base_link",
         feet=".*_foot",
-        contact_observation=contact_observation,
+        history=history, contact_observation=contact_observation,
         foot_slip_weight=foot_slip_weight,
         **overrides,
     )
@@ -315,6 +327,7 @@ def SpotLocomotion(
 
 def AS2Locomotion(
     *,
+    history: int = 1,
     contact_observation: bool = False,
     foot_slip_weight: float = 0.1,
     **overrides: Any,
@@ -324,14 +337,14 @@ def AS2Locomotion(
         actions={"position": JointPosition(scale=0.4)},
         base="base_link",
         feet=".*_foot",
-        contact_observation=contact_observation,
+        history=history, contact_observation=contact_observation,
         foot_slip_weight=foot_slip_weight,
         **overrides,
     )
 
 
 def AS2WLocomotion(
-    *, contact_observation: bool = False, sphere_wheels: bool = False, **overrides: Any
+    *, history: int = 1, contact_observation: bool = False, sphere_wheels: bool = False, **overrides: Any
 ) -> EnvironmentConfig:
     # Each leg's wheel channel follows its position channels.
     actions: dict[str, ActionConfig] = {}
@@ -344,11 +357,11 @@ def AS2WLocomotion(
         assetx_as2w_sphere if sphere_wheels else assetx_as2w,
         actions=actions,
         base="base_link", feet=r"(FL|FR|RL|RR)_foot",
-        contact_observation=contact_observation, foot_slip_weight=None, **overrides,
+        history=history, contact_observation=contact_observation, foot_slip_weight=None, **overrides,
     )
 
 
-def M20SLocomotion(*, contact_observation: bool  =  False, **overrides: Any) -> EnvironmentConfig:
+def M20SLocomotion(*, history: int = 1, contact_observation: bool  =  False, **overrides: Any) -> EnvironmentConfig:
     # Each leg's wheel channel follows its position channels.
     actions: dict[str, ActionConfig] = {}
     for leg in ("fl", "fr", "hl", "hr"):
@@ -362,7 +375,7 @@ def M20SLocomotion(*, contact_observation: bool  =  False, **overrides: Any) -> 
         assetx_m20s,
         actions=actions,
         base="base_link", feet=r"(fl|fr|hl|hr)_wheel",
-        contact_observation=contact_observation, foot_slip_weight=None, **overrides,
+        history=history, contact_observation=contact_observation, foot_slip_weight=None, **overrides,
     )
 
 
@@ -372,11 +385,12 @@ def _velocity_locomotion(
     actions: dict[str, ActionConfig],
     base: str,
     feet: str,
+    history: int,
     contact_observation: bool,
     foot_slip_weight: float | None,
     **overrides: Any,
 ) -> EnvironmentConfig:
-    mdp = locomotion_mdp(VelocityMDP, base)
+    mdp = locomotion_mdp(VelocityMDP, base, history=history)
     mdp.actions = actions
     mdp.observations["command"] = ObservationGroup(
         {"velocity_command": velocity_command}
@@ -536,12 +550,12 @@ for name, factory in (
     ("G1LocoFlat", G1Locomotion),
     ("G1LAFAN1Tracking", G1MotionTracking),
 ):
-    cs.store(name, factory(name=name, num_envs=4096), group="task")
+    cs.store(name, partial(factory, name=name, num_envs=4096), group="task", factory=True)
 
 cs.store(
     "AS2WSphereLocoFlat",
-    AS2WLocomotion(name="AS2WSphereLocoFlat", num_envs=4096, sphere_wheels=True),
-    group="task",
+    partial(AS2WLocomotion, name="AS2WSphereLocoFlat", num_envs=4096, sphere_wheels=True),
+    group="task", factory=True,
 )
 
-cs.store("G1Tabletop", G1Tabletop(), group="task")
+cs.store("G1Tabletop", G1Tabletop, group="task", factory=True)

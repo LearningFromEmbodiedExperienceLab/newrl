@@ -227,8 +227,8 @@ class HikingMDP(MDP):
         }
 
     @override
-    def reset(self, mdp_state: TensorDict, ids: torch.Tensor | slice) -> tuple[TensorDict, dict[str, TensorDict]]:
-        state, poses = super().reset(mdp_state, ids)
+    def prepare_reset(self, mdp_state: TensorDict, ids: torch.Tensor | slice) -> tuple[TensorDict, dict[str, TensorDict]]:
+        state, poses = super().prepare_reset(mdp_state, ids)
         if self.spawn_index is None:
             # Advance only the selected worlds' Park–Miller streams.
             rng = (state["spawn_rng"][ids] * 48271) % 2147483647

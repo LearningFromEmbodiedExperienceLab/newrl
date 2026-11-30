@@ -108,8 +108,8 @@ class MotionTrackingTests(unittest.TestCase):
             truncations={"clip_end": ClipEnd()},
         )._initialize(scene)
         initial = mdp.initial_state(2, 29, "cpu")
-        state, pose = mdp.reset(initial, slice(None))
-        again, pose_again = mdp.reset(initial, slice(None))
+        state, pose = mdp.prepare_reset(initial, slice(None))
+        again, pose_again = mdp.prepare_reset(initial, slice(None))
         torch.testing.assert_close(state, again)
         torch.testing.assert_close(pose["robot"], pose_again["robot"])
         physical = TensorDict({"robot": {"body_pose_w": state["reference", "body_pose_w"].clone()}}, [2])
@@ -119,7 +119,7 @@ class MotionTrackingTests(unittest.TestCase):
         expected = state["reference", "root_twist"].clone()
         expected[..., :3] += torch.linalg.cross(expected[..., 3:], offset)
         torch.testing.assert_close(pose["robot"]["root_twist"], expected)
-        partial, _ = mdp.reset(state, torch.tensor([0]))
+        partial, _ = mdp.prepare_reset(state, torch.tensor([0]))
         torch.testing.assert_close(partial[1], state[1])
         # Force the penultimate reference, then score against that reference.
         state["motion_t"] = (mdp._motion.clip_end[state["motion_id"].squeeze(-1)] - mdp._motion.clip_start[state["motion_id"].squeeze(-1)] - 2).unsqueeze(-1)

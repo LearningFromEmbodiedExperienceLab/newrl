@@ -27,6 +27,68 @@ snapshots. The internal physical read plan also includes fields required by MDP
 terms. The stateless API additionally returns complete simulator and MDP
 checkpoints for replay or branching.
 
+Task reset has two explicit stages shared by both environment APIs:
+
+```python
+mdp_state, poses = mdp.prepare_reset(mdp_state, env_ids)
+# Environment applies poses, clears solver/sensor history, rebuilds FK,
+# and reads the resulting physical snapshot.
+mdp_state = mdp.finalize_reset(physical_state, mdp_state, env_ids)
+observation = mdp.compute_observation(physical_state, mdp_state)
+```
+
+Tasks sample reset commands, spawn anchors, and pose noise in `prepare_reset`.
+`finalize_reset` initializes memory derived from the actual spawned physics;
+its base implementation seeds declared physical history from that snapshot.
+It must not sample randomness or modify physics. Subclasses extend either
+stage through `super()`. Both stages preserve their inputs and unselected worlds.
+The reset observation uses the same physical snapshot passed to finalization.
+
+Built-in tasks are registered as factories. Set joint position/velocity history
+at construction time, for example:
+
+```sh
+newrl train 'task=G1LocoFlat(history=4)' algo=ppo
+newrl play 'task=AS2WLocoFlat(history=4)' task.num_envs=4
+```
+
+`history=1` is the default and preserves the original single-frame terms without
+allocating history buffers. Values above one include the current sample plus
+past samples for the existing joint position and velocity observations. Other
+terms retain their original shape. The option also applies to motion tracking
+and hiking; the tabletop example wraps its existing joint-position term.
+Dotted overrides such as `task.num_envs=4` apply to the resulting config. Saved
+configs contain the fully constructed terms, so playback restores their shapes.
+
+Observation terms can also request history directly:
+
+```python
+from newrl.mdp.base import ObservationGroup
+from newrl.mdp.observations import EntityField, History
+
+cfg.mdp.observations["joint_history"] = ObservationGroup({
+    "position": History(EntityField("robot", "joint_pos"), steps=4),
+    "velocity": History(EntityField("robot", "joint_vel"), steps=4),
+})
+```
+
+`steps` includes the current sample. Samples run oldest to newest, at control
+frequency. Term shape is `[steps, *source.shape]`; observation groups flatten
+this in time-major order. Reset finalization fills all slots from the reset
+physical snapshot, only for selected worlds. Every MDP step appends successor
+physics before successor observations; evaluating observations never advances
+history. Buffers live in `mdp_state`, under names derived from group/term names,
+and are included in `replay_fields` and simulator/MDP branching workflows.
+Ordinary transitions expose them only if requested through `output_mdp_fields`;
+the observation itself already contains the history.
+
+The first version wraps readers declaring physical fields, without nested or
+MDP-dependent history. Custom readers must depend only on the physical snapshot.
+Symmetry applies the underlying reader's transform independently to every slot.
+Shift/append uses differentiable tensor operations, preserving imagined-history
+gradients and arbitrary leading step batch dimensions. No ring-buffer cursor or
+mutable term-owned state is needed.
+
 For multi-step branches, `StatelessEnvironment` restores once and advances its
 private buffers without intermediate simulator snapshots:
 

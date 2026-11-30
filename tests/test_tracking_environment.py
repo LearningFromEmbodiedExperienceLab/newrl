@@ -24,8 +24,8 @@ from newrl.solver_adapters import MujocoSimConfig, SteelSimConfig
 class VelocityResetMDP(MDP):
     velocities = True
 
-    def reset(self, state, ids):
-        state, poses = super().reset(state, ids)
+    def prepare_reset(self, state, ids):
+        state, poses = super().prepare_reset(state, ids)
         if self.velocities:
             count = len(state["episode_step"][ids])
             root = state["previous_action"].new_tensor([1., 2., 3., .2, .3, .4]).expand(count, -1)

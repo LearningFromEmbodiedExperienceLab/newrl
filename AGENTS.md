@@ -140,6 +140,10 @@ next/
   presets and MDP reward terms apply their configured weights directly, without
   timestep scaling. Any reward scaling is the algorithm or trainer's
   responsibility, for example scaling by the effective horizon.
+- Register task presets as config factories (`cs.store(..., factory=True)`),
+  constructing fresh configs on selection. Built-in task factories accept
+  `history=K`, e.g. `task=G1LocoFlat(history=4)`. K=1 preserves single-frame
+  terms; larger K wraps existing joint-position/velocity observations only.
 - Define environment presets in [configs.py](src/newrl/configs.py), robot
   asset and actuator settings in [robot families](src/newrl/assets/robots/), and
   terrain geometry in [terrains](src/newrl/terrains). The scene builds
@@ -152,11 +156,23 @@ next/
   during scene construction. Use native heightfields for sampled roughness
   and boxes for flat slabs and stairs. Terrain generation uses its own seed,
   while world resets sample the anchors through the MDP's per-world RNG.
+- Task resets use `MDP.prepare_reset(mdp_state, ids)` to sample task state and
+  poses, then `MDP.finalize_reset(physical_state, mdp_state, ids)` after the
+  environment applies poses, resets solver/sensors, and rebuilds FK. Finalization
+  initializes physical history without RNG sampling or physics mutation. Both
+  stages return new state and preserve unselected worlds. Reset observations
+  use the same physical snapshot as finalization.
 - The MDP samples task state and optional reset poses. The environment
   applies the sampled poses, clears solver history, and rebuilds
   kinematics. `VelocityMDP` owns pose noise, spawn sampling, command
   scheduling, and their per-world RNG state. Carry these values in
   `mdp_state` so partial resets and replay preserve the RNG streams.
+- `History(term, steps=K)` observation wrappers store K physical samples,
+  including current, oldest first, in explicit `mdp_state` replay fields.
+  Finalize reset by repeating the spawned sample; append successor samples once
+  per control step before observations. Reads never mutate history. Preserve
+  partial-reset isolation and imagination gradients. Wrapping MDP-dependent or
+  nested history readers is unsupported.
 - Evaluate rewards against the command used to choose the action. Apply
   command changes after scoring and before building the next observation.
   The scene supplies projected gravity when requested by the physical read plan.

@@ -4,7 +4,9 @@ Define configs with dataclass fields and defaults. Register reusable presets
 with ``cs.store(name, node, group=...)``. Register an instance to give each
 caller a deep copy, or register a dataclass class to construct a new instance
 at selection time. A bare class preset calls the constructor with its defaults.
-Use ``name(arg1,arg2)`` to pass positional arguments to the constructor.
+Register a function with ``factory=True`` to invoke it at selection time.
+Use ``name(arg1,arg2,option=value)`` for positional and keyword arguments.
+Callable values without ``factory=True`` remain deferred callable references.
 
 Select a preset with ``group=name`` and override a field with a dotted
 ``path.to.field=value`` assignment. Top-level dataclass fields can select
@@ -57,12 +59,17 @@ class ConfigStore:
 
     def __init__(self) -> None:
         self._nodes: dict[tuple[str, str], Any] = {}
+        self._factories: set[tuple[str, str]] = set()
 
-    def store(self, name: str, node: Any, *, group: str) -> None:
+    def store(self, name: str, node: Any, *, group: str, factory: bool = False) -> None:
         key = (group, name)
         if key in self._nodes:
             raise ValueError(f"Config {group}/{name} is already registered")
+        if factory and not callable(node):
+            raise TypeError("Config factories must be callable")
         self._nodes[key] = node
+        if factory:
+            self._factories.add(key)
 
     def get(self, group: str, name: str) -> Any:
         preset, call, arguments = name.partition("(")
@@ -71,16 +78,33 @@ class ConfigStore:
         except KeyError:
             known = self.names(group)
             raise KeyError(f"Unknown {group} config {preset!r}. Known: {known}") from None
+        is_factory = (group, preset) in self._factories or isinstance(node, type)
         if call:
             if not arguments.endswith(")"):
                 raise ValueError(f"Unclosed preset call {name!r}")
-            if not isinstance(node, type) or not dataclasses.is_dataclass(node):
-                raise TypeError(f"Preset {group}/{preset} is not a dataclass factory")
-            args = [parse_literal(arg) for arg in _split_args(arguments[:-1])]
-            return node(*args)
-        if isinstance(node, type):
+            if not is_factory:
+                raise TypeError(f"Preset {group}/{preset} is not a config factory")
+            args, kwargs = [], {}
+            for argument in _split_args(arguments[:-1]):
+                key, assignment, value = argument.partition("=")
+                if assignment and key.strip().isidentifier():
+                    key = key.strip()
+                    if key in kwargs:
+                        raise ValueError(f"Repeated factory argument {key!r}")
+                    kwargs[key] = parse_literal(value)
+                else:
+                    if kwargs:
+                        raise ValueError("Positional factory arguments must precede keyword arguments")
+                    args.append(parse_literal(argument))
+            return node(*args, **kwargs)
+        if is_factory:
             return node()
         return copy.deepcopy(node)
+
+    def is_factory(self, group: str, name: str) -> bool:
+        """Whether selection invokes the registered node, without invoking it."""
+        node = self._nodes[(group, name)]
+        return (group, name) in self._factories or isinstance(node, type)
 
     def names(self, group: str) -> list[str]:
         return sorted(name for item_group, name in self._nodes if item_group == group)

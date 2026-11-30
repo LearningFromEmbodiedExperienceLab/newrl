@@ -66,7 +66,7 @@ class LearningTests(unittest.TestCase):
             state,memory = successor,next_memory
             if transition['done'].all():
                 state=self.initial.clone()
-                memory,_=mdp.reset(memory,slice(None))
+                memory,_=mdp.prepare_reset(memory,slice(None))
 
     def test_wrapped_replay_masks_after_boundaries_and_owns_samples(self):
         replay = self.learner.replay

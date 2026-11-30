@@ -36,6 +36,38 @@ def _reward_term(env, transition, group, term):
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class EnvironmentTests(unittest.TestCase):
+    def test_reset_finalization_reads_spawned_physics(self):
+        from unittest.mock import patch
+        cfg = AnymalLocomotion(num_envs=2, graph_capture=False)
+        for env_type in (StatefulEnvironment, StatelessEnvironment):
+            env = env_type(cfg)
+            finalize = env.mdp.finalize_reset
+            seen = []
+
+            def finalize_and_check(physical, state, ids):
+                result = finalize(physical, state, ids)
+                # Publish an actual post-FK physical value as task memory, then
+                # observe it to verify finalization precedes observation assembly.
+                result["spawn_joint_pos"] = physical["robot", "joint_pos"].clone()
+                seen.append(physical["robot", "joint_pos"].clone())
+                return result
+
+            def observation(physical, state):
+                torch.testing.assert_close(state["spawn_joint_pos"], physical["robot", "joint_pos"])
+                return TensorDict({"spawn": state["spawn_joint_pos"].clone()}, state.batch_size)
+
+            with patch.object(env.mdp, "finalize_reset", side_effect=finalize_and_check), \
+                 patch.object(env.mdp, "compute_observation", side_effect=observation):
+                output = env.reset()
+                if env_type is StatelessEnvironment:
+                    sim, memory, output = output
+                    sim, memory, partial = env.reset(sim, memory, env_ids=torch.tensor([0], device=env.device))
+                else:
+                    partial = env.reset(torch.tensor([0], device=env.device))
+                torch.testing.assert_close(output["observation", "spawn"], seen[0])
+                torch.testing.assert_close(partial["observation", "spawn"], seen[1])
+                torch.testing.assert_close(partial["observation", "spawn"][1], output["observation", "spawn"][1])
+
     def test_randomized_g1_checkpoint_restores_dynamics(self):
         for solver in (MujocoSimConfig(), SteelSimConfig()):
             with self.subTest(solver=type(solver).__name__):

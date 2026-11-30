@@ -79,12 +79,12 @@ class MotionTrackingMDP(MDP):
         self._refresh_reference(restored)
         return restored
 
-    def reset(
+    def prepare_reset(
         self,
         mdp_state: TensorDict,
         ids: torch.Tensor | slice,
     ) -> tuple[TensorDict, dict[str, TensorDict]]:
-        state, poses = super().reset(mdp_state, ids)
+        state, poses = super().prepare_reset(mdp_state, ids)
         if self._motion is None:
             raise RuntimeError("Bind MotionTrackingMDP before resetting")
         motion = self._motion

@@ -208,7 +208,7 @@ class _EnvironmentCore:
             mdp_state = self.mdp.initial_state(
                 self.num_envs, self.action_dim, self.device
             )
-        next_mdp_state, poses = self.mdp.reset(mdp_state, ids)
+        next_mdp_state, poses = self.mdp.prepare_reset(mdp_state, ids)
         mask = torch.zeros(self.num_envs + 1, dtype=torch.bool, device=self.device)
         mask[:-1][ids] = True
         self._solver.reset(self.state, ids, mask)
@@ -243,6 +243,7 @@ class _EnvironmentCore:
             reset=True, reset_mask=None if env_ids is None else mask[:-1]
         )
         physical_state = self.scene.read(self.state, self.observables)
+        next_mdp_state = self.mdp.finalize_reset(physical_state, next_mdp_state, ids)
         result = TensorDict(
             {"observation": self.mdp.compute_observation(physical_state, next_mdp_state)},
             batch_size=[self.num_envs],

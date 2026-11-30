@@ -11,6 +11,7 @@ from tensordict import TensorDict
 from newrl.utils.symmetry import SymmetryTransform
 
 from .actions import ActionConfig
+from .observations import History
 from .terms import EpisodeEndTerm, ObservationTerm, RewardTerm
 
 if TYPE_CHECKING:
@@ -184,6 +185,8 @@ class MDP:
     actions: dict[str, ActionConfig] = field(default_factory=dict)
     _history: dict[str, ObservationTerm] = field(default_factory=dict, init=False, repr=False)
 
+    _observation_history: dict[str, History] = field(default_factory=dict, init=False, repr=False)
+
     def _initialize(self, scene: "Scene") -> Self:
         """Bind terms that supply a scene initialization hook."""
         _require_groups(self.observations, "observation", ObservationGroup)
@@ -201,11 +204,20 @@ class MDP:
                 name: _bind(term, scene) for name, term in self.truncations.items()
             },
         )
+        for group_name, group in bound.observations.items():
+            terms = []
+            for term_name, term in group.terms:
+                if isinstance(term, History):
+                    key = f"observation_history:{(group_name, term_name)!r}"
+                    term = replace(term, _key=key)
+                    bound._observation_history[key] = term
+                terms.append((term_name, term))
+            bound.observations[group_name] = replace(group, terms=tuple(terms))
         terms = [term for group in (*bound.observations.values(), *bound.rewards.values()) for _, term in group.terms]
         terms.extend((*bound.terminations.values(), *bound.truncations.values()))
         for term in terms:
             for name, reader in getattr(term, "state_history", {}).items():
-                if name in ("episode_step", "previous_action", "action"):
+                if name in ("episode_step", "previous_action", "action") or name.startswith("observation_history:"):
                     raise ValueError(f"Reserved MDP history name {name!r}")
                 reader = _bind(reader, scene)
                 if name in bound._history and bound._history[name] != reader:
@@ -246,6 +258,8 @@ class MDP:
                 ),
                 "previous_action": torch.zeros((num_envs, action_dim), device=device),
                 **{name: torch.zeros((num_envs, *reader.shape), device=device) for name, reader in self._history.items()},
+                **{name: torch.zeros((num_envs, *term.shape), device=device)
+                   for name, term in self._observation_history.items()},
             },
             batch_size=[num_envs],
             device=device,
@@ -261,22 +275,54 @@ class MDP:
         terms.extend((*self.terminations.values(), *self.truncations.values()))
         for term in terms:
             history.update(dict.fromkeys(getattr(term, "state_history", {})))
-        return ("episode_step", "previous_action", *history)
+        observation_history = tuple(
+            f"observation_history:{(group_name, term_name)!r}"
+            for group_name, group in self.observations.items()
+            for term_name, term in group.terms if isinstance(term, History)
+        )
+        return ("episode_step", "previous_action", *history, *observation_history)
 
     def restore_replay_state(self, state: TensorDict) -> TensorDict:
         """Rebuild task state without advancing time or sampling randomness."""
         return state.clone()
 
-    def reset(
+    def prepare_reset(
         self, mdp_state: TensorDict, ids: torch.Tensor | slice
     ) -> tuple[TensorDict, dict[str, TensorDict]]:
-        """Return reset MDP state and optional per-entity poses for selected worlds."""
+        """Sample task state and poses before the environment applies a reset.
+
+        Advance RNG only for selected worlds. Reset counters and memory that do
+        not require the resulting physical state. Return new MDP state and poses;
+        inputs and unselected worlds are preserved. Subclasses extend this method
+        via super(). Physical history is initialized later by finalize_reset.
+        """
         next_mdp_state = mdp_state.clone()
         next_mdp_state["episode_step"][ids] = 0
         next_mdp_state["previous_action"][ids] = 0
-        for name in self._history:
+        for name in (*self._history, *self._observation_history):
             next_mdp_state[name][ids] = 0
         return next_mdp_state, {}
+
+    def finalize_reset(
+        self,
+        physical_state: TensorDict,
+        mdp_state: TensorDict,
+        ids: torch.Tensor | slice,
+    ) -> TensorDict:
+        """Initialize task memory from the actual post-spawn physical snapshot.
+
+        Called after poses, solver/sensor resets, and FK, before observations.
+        The environment uses this same snapshot for the reset observation.
+        Do not sample RNG or alter physics here. Return new state, preserving
+        inputs and unselected worlds; subclasses extend via super().
+        """
+        state = mdp_state.clone()
+        for name, reader in self._history.items():
+            state[name][ids] = reader(physical_state, mdp_state)[ids]
+        for name, term in self._observation_history.items():
+            sample = term.term(physical_state, mdp_state)[ids]
+            state[name][ids] = sample.unsqueeze(1).expand(-1, term.steps, *term.term.shape)
+        return state
 
     def step(
         self, physical_state: TensorDict, mdp_state: TensorDict, action: torch.Tensor
@@ -295,6 +341,11 @@ class MDP:
         state["previous_action"] = action
         for name, reader in self._history.items():
             state[name] = reader(physical_state, mdp_state).clone()
+        for name, term in self._observation_history.items():
+            sample = term.term(physical_state, mdp_state)
+            axis = len(mdp_state.batch_size)
+            state[name] = torch.cat((mdp_state[name].narrow(axis, 1, term.steps - 1),
+                                     sample.unsqueeze(axis)), dim=axis)
         extra = self._advance_task_state(physical_state, state)
         termination_terms = self.compute_termination(physical_state, state)
         truncation_terms = self.compute_truncation(physical_state, state)

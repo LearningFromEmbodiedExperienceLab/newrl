@@ -94,12 +94,12 @@ class VelocityMDP(MDP):
             "command_steps_left", "velocity_command", "spawn_height",
         )
 
-    def reset(
+    def prepare_reset(
         self,
         mdp_state: TensorDict,
         ids: torch.Tensor | slice,
     ) -> tuple[TensorDict, dict[str, TensorDict]]:
-        next_mdp_state, poses = super().reset(mdp_state, ids)
+        next_mdp_state, poses = super().prepare_reset(mdp_state, ids)
         if self._nominal_pose is None or self._joint_limits is None:
             raise RuntimeError(
                 "Bind VelocityMDP to a scene before sampling reset poses"
