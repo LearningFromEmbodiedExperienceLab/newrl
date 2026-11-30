@@ -191,6 +191,33 @@ class ConfigTests(unittest.TestCase):
             list(task.mdp.actions.items()),
         )
 
+    def test_literal_fields_accept_listed_values(self):
+        from typing import Literal
+
+        from newrl.utils.config import coerce, resolve
+
+        @dataclass
+        class Net:
+            kind: Literal["mlp", "residual"] = "mlp"
+            critic: Literal["scalar", "c51"] | None = "c51"
+
+        self.assertEqual(coerce("residual", Literal["mlp", "residual"]), "residual")
+        self.assertEqual(resolve(Net, ["kind=residual"]).kind, "residual")
+        self.assertIsNone(resolve(Net, ["critic=None"]).critic)
+        with self.assertRaisesRegex(TypeError, r"Expected one of .* got 'transformer'"):
+            coerce("transformer", Literal["mlp", "residual"])
+        config = resolve(
+            TrainConfig,
+            [
+                "task=G1LocoFlat",
+                "algo=sac",
+                "algo.actor_architecture=residual",
+                "algo.critic_architecture=residual",
+            ],
+        )
+        self.assertEqual(config.algo.actor_architecture, "residual")
+        self.assertEqual(config.algo.critic_architecture, "residual")
+
     def test_overrides_round_trip_slice_tuple_and_callable(self):
         from newrl.utils.config import resolve
 

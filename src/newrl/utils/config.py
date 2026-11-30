@@ -16,8 +16,8 @@ so an override can appear before the selection that supplies its field.
 Mapping fields may declare callable item presets using metadata
 ``{"item_preset_group": "group_name"}``.
 
-Values accept strings, numbers, booleans, ``None``, lists, tuples, and
-``slice(start, stop, step)``. Quote the entire shell argument when it
+Values accept strings, numbers, booleans, ``None``, lists, tuples,
+``Literal`` choices, and ``slice(start, stop, step)``. Quote the entire shell argument when it
 contains parentheses or spaces. Quote individual factory arguments inside
 that shell argument when they contain commas or parentheses.
 
@@ -47,7 +47,7 @@ import types
 from collections.abc import Callable, Mapping, Sequence
 from functools import wraps
 from pathlib import Path
-from typing import Any, Union, get_args, get_origin, get_type_hints
+from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
 _MISSING = dataclasses.MISSING
 
@@ -385,6 +385,11 @@ def coerce(value: Any, hint: Any) -> Any:
             except (TypeError, ValueError):
                 continue
         raise TypeError(f"Cannot coerce {value!r} to {hint}")
+    if origin is Literal:
+        allowed = get_args(hint)
+        if value in allowed:
+            return value
+        raise TypeError(f"Expected one of {allowed} for {hint}, got {value!r}")
     if (
         hint is float
         and isinstance(value, (int, float))
