@@ -134,6 +134,12 @@ next/
   and episode statistics count toward training totals. SuperMimic performs
   world-model and imagined actor/critic updates inside `train_op`.
 
+- Non-finite values fail fast. With the NaN guard enabled (the trainer's
+  `nan_guard`, on by default), the environment checks its action input and
+  outputs, the collector checks each policy output before stepping or
+  recording it, and the trainer checks metrics and learner state after each
+  update. Never sanitize, mask, or skip non-finite values to keep training going.
+
 ## Scene, terrain, and task
 
 - Unlike mjlab or Isaac Lab, NewRL never scales rewards by `dt`. Environment

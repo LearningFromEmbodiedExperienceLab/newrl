@@ -3,12 +3,15 @@
 The environment is not auto-reset. This collector asks the policy to write
 whatever it wants into the step, then records the environment outcome. The
 successor observation is kept for that step, and finished worlds are replaced
-with their reset observation before the next action.
+with their reset observation before the next action. With the environment's
+NaN guard enabled, non-finite policy outputs raise before they can be stepped
+or recorded.
 """
 
 from typing import TYPE_CHECKING
 
 from newrl.algos.interfaces import TrainingLearner
+from newrl.utils.nan_guard import check_finite
 
 import torch
 from tensordict import TensorDict
@@ -39,6 +42,9 @@ def collect_rollout(
     rows = []
     for _ in range(steps):
         step = policy.act(carry.clone())
+        if env.nan_guard:
+            # The environment checks its own outputs before record() sees them.
+            check_finite(step, "policy output")
         transition = env.step(step)
         step["next"] = transition
         rows.append(policy.record(step))

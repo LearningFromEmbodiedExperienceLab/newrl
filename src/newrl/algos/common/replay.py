@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 import torch
 from tensordict import TensorDict
 
+from newrl.utils.nan_guard import check_finite
+
 if TYPE_CHECKING:
     from newrl.datasets import LAFAN1Dataset
 
@@ -41,6 +43,7 @@ class ReplayBuffer:
             raise ValueError("Rollout ending flags must be boolean")
         if (terminated & ~done).any():
             raise ValueError("Terminated transitions must also be marked done")
+        check_finite(prior, f"prior replay archive {path}")
         replay = cls(steps, worlds, "cpu")
         replay.storage = prior.transpose(0, 1).contiguous()
         replay.filled = steps

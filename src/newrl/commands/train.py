@@ -21,6 +21,7 @@ from newrl.mdp.base import RewardGroup
 from newrl.projects import load_projects
 from newrl.utils.config import dump, main
 from newrl.utils.logging import RunLogger, WandbConfig
+from newrl.utils.nan_guard import check_metrics_finite, check_module_finite
 from newrl.utils.memory import CudaMemoryProfiler, write_memory_chart
 from newrl.utils.distributed import broadcast_module, max_times, rank, reduce_sum, training_process, world_size
 
@@ -39,6 +40,7 @@ class TrainConfig:
     memory_profile_iters: int = 5
     memory_profile_warmup: int = 2
     discard_unused_obs: bool = True
+    nan_guard: bool = True
 
     def __post_init__(self) -> None:
         if self.checkpoint_interval < 0:
@@ -222,7 +224,7 @@ def _train(cfg: TrainConfig) -> None:
     local_leader = int(os.environ.get("LOCAL_RANK", "0")) == 0
     if world_size() > 1 and not local_leader:
         dist.barrier()
-    env = StatefulEnvironment(task)
+    env = StatefulEnvironment(task, nan_guard=cfg.nan_guard)
     if world_size() > 1 and local_leader:
         dist.barrier()
     if profiler is not None:
@@ -271,7 +273,11 @@ def _train(cfg: TrainConfig) -> None:
             if sample_memory:
                 profiler.begin_phase()
             training_start = perf_counter()
-            metrics.update(policy.train_op(batch))
+            update_metrics = policy.train_op(batch)
+            if cfg.nan_guard:
+                check_metrics_finite(update_metrics, f"learner update metrics (iteration {iteration})")
+                check_module_finite(policy, f"learner state after update (iteration {iteration})")
+            metrics.update(update_metrics)
             training_end = perf_counter()
             if sample_memory:
                 memory_metrics.update(profiler.end_phase("update"))

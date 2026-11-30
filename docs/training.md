@@ -34,6 +34,19 @@ The trainer saves a local checkpoint every 250 completed updates under
 `outputs_train/<task>/checkpoints/<run-id>/`. Set `checkpoint_interval=<updates>`
 to change the cadence or `checkpoint_interval=0` to disable saves.
 
+### NaN guard
+
+Training stops with `NonFiniteError` at the first NaN or infinity. The guard
+is on by default and checks three boundaries: every policy output before it is
+stepped or recorded, every environment reset and step (action input and all
+outputs), and the learner metrics, parameters and buffers after each update.
+The error names the offending fields and worlds; for environment failures it
+also reports the largest action magnitude in those worlds. Values are never
+replaced or masked, so a non-finite value cannot enter replay or a rollout.
+Prior replay archives are always rejected if they contain non-finite values.
+Set `nan_guard=false` to disable the checks. Each guarded boundary costs one
+host synchronization.
+
 Select Gaussian PPO with `algo=ppo` or the GenPO++ flow policy with
 `algo=genpo`. GenPO adapts the actor learning rate toward `algo.desired_kl`
 using augmented KL.
@@ -65,17 +78,13 @@ batch renormalization and one-step returns. The reference Gaussian maximizes Q
 without an entropy bonus; the flow fits actions improved by Q-gradient ascent.
 Rewards use `algo.reward_scale` (default 1), without SAC's `1 - gamma` scaling.
 `algo.grad_step_num` and `algo.grad_step_size` control ascent; `algo.flow_steps`
-controls Euler sampling. Actions are unbounded by default (`algo.action_mode=unbounded`):
-the reference Gaussian is unsquashed and the flow output is passed directly to
-the MDP action mapping. `algo.max_action_update_norm=2.0` caps each ascent-step
-L2 displacement; Gaussian warmup uses `algo.warmup_std=1.0`. These are configurable
-numerical/exploration scales, not action limits. The Euler velocity guard remains
-in both modes and does not constrain absolute actions.
-
-Set `algo.action_mode=official` to restore the tanh reference, final `[-1,1]`
-action clipping, diameter-based ascent cap and uniform warmup. The norm-cap and
-warmup-std options apply only to unbounded mode. Replay always stores the action
-actually passed to the environment. Existing task action scales remain unchanged.
+controls Euler sampling. Actions live in the box `[-B,B]` per channel with
+`B = algo.action_bound` (default 2.0, in MDP action units): the reference
+Gaussian is `B * tanh(...)`, applied flow actions are clipped to the box, warmup
+samples it uniformly, and each ascent step is capped by the box diameter.
+`algo.action_bound=1` reproduces the official action handling. Choose the bound
+per task; the trained G1 SAC policy keeps 99.9% of action components below 2.2.
+Replay stores the clipped action actually passed to the environment.
 Deterministic playback uses zero Gaussian noise followed by flow integration,
 rather than the reference implementation's fixed random sample.
 

@@ -8,11 +8,12 @@ The flow fits detached endpoints constructed by action-gradient ascent at next
 observations. Only first derivatives are needed, and normalization is frozen
 while differentiating actions. Reference Euler sampling evaluates times 1/N,...,1
 and clips each velocity component to [-N,N]. Neither ascent nor integration
-projects actions. The default unbounded mode uses an unsquashed Gaussian and
-passes actions unchanged to the environment. Its ascent displacement has an
-explicit norm cap, independent of any action box. Official mode restores tanh,
-final [-1,1] clipping, the diameter-based ascent cap and uniform warmup.
-Both modes retain the Euler velocity guard; it bounds increments, not actions.
+projects actions.
+
+Actions live in the box [-B,B]^d with B = action_bound, in the MDP's action
+units. The reference samples B*tanh(mean + std*noise), applied actions are
+clipped to the box, warmup samples it uniformly, and each ascent step is capped
+by the box diameter 2*B*sqrt(d). B=1 reproduces the official action handling.
 
 NewRL extensions: asymmetric observations, per-reward-group scalar critic heads,
 explicit terminal bootstrapping, replay/prior integration and CUDA capture.
@@ -22,7 +23,7 @@ Deterministic playback integrates from the reference mean (zero latent noise).
 import copy
 import math
 from dataclasses import dataclass
-from typing import ClassVar, Literal
+from typing import ClassVar
 
 import torch
 from torch import nn
@@ -41,11 +42,11 @@ from newrl.utils.distributed import average_gradients
 class QflexConfig:
     algo_id: ClassVar[str] = "qflex"
     name: str = "qflex"
-    update_every: int = 1
+    update_every: int = 4
     warmup_steps: int = 200
     buffer_steps: int = 2000
-    batch_size: int = 256
-    utd_ratio: int = 1
+    batch_size: int = 512
+    utd_ratio: int = 4
     gamma: float = 0.99
     reward_scale: float = 1.0
     lr: float = 3e-4
@@ -53,9 +54,7 @@ class QflexConfig:
     grad_step_size: float = 0.01
     grad_step_num: int = 20
     flow_steps: int = 20
-    action_mode: Literal["unbounded", "official"] = "unbounded"
-    max_action_update_norm: float = 2.0  # Per ascent step; unbounded mode only.
-    warmup_std: float = 1.0  # Zero-mean Gaussian; unbounded mode only.
+    action_bound: float = 2.0
     hidden: tuple[int, ...] = (256, 256, 256)
     policy_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
     critic_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
@@ -69,10 +68,8 @@ class QflexConfig:
         if min(self.update_every, self.warmup_steps, self.buffer_steps, self.batch_size,
                self.utd_ratio, self.grad_step_num, self.flow_steps) < 1:
             raise ValueError("Qflex sizes and iteration counts must be positive")
-        if self.action_mode not in ("unbounded", "official"):
-            raise ValueError("Unknown Qflex action mode")
-        if any(not math.isfinite(x) or x <= 0 for x in (self.max_action_update_norm, self.warmup_std)):
-            raise ValueError("Qflex ascent norm cap and warmup std must be finite and positive")
+        if not math.isfinite(self.action_bound) or self.action_bound <= 0:
+            raise ValueError("Qflex action bound must be finite and positive")
         if not self.hidden or min(self.hidden) < 1:
             raise ValueError("Qflex requires positive hidden widths")
         if not 0 <= self.gamma < 1 or not 0 < self.tau <= 1:
@@ -151,15 +148,14 @@ class RenormMLP(nn.Module):
 
 
 class ReferencePolicy(nn.Module):
-    def __init__(self, inputs, actions, hidden, *, squash: bool):
+    def __init__(self, inputs, actions, hidden, *, bound: float):
         super().__init__()
-        self.squash = squash
+        self.bound = bound
         self.net = RenormMLP(inputs, 2 * actions, hidden)
 
     def forward(self, obs, noise, *, update_stats=False):
         mean, log_std = self.net(obs, update_stats=update_stats).chunk(2, -1)
-        action = mean + log_std.clamp(-20, 2).exp() * noise
-        return action.tanh() if self.squash else action
+        return self.bound * (mean + log_std.clamp(-20, 2).exp() * noise).tanh()
 
 
 class Critics(nn.Module):
@@ -179,7 +175,7 @@ class Qflex(nn.Module):
         super().__init__()
         self.cfg, self.reward_groups, self.num_envs = cfg, reward_groups, num_envs
         self.policy_dim, self.critic_dim, self.action_dim = policy_dim, critic_dim, action_dim
-        self.reference = ReferencePolicy(policy_dim, action_dim, cfg.hidden, squash=cfg.action_mode == "official")
+        self.reference = ReferencePolicy(policy_dim, action_dim, cfg.hidden, bound=cfg.action_bound)
         self.critic = Critics(critic_dim, action_dim, len(reward_groups), cfg.hidden)
         self.critic_target = copy.deepcopy(self.critic).requires_grad_(False)
         self.flow = RenormMLP(policy_dim + action_dim + 1, action_dim, cfg.hidden)
@@ -221,19 +217,16 @@ class Qflex(nn.Module):
     def act(self, tensordict, *, deterministic=False):
         obs = stack_groups(tensordict["observation"], self.cfg.policy_obs_keys)
         shape = (*obs.shape[:-1], self.action_dim)
+        bound = self.cfg.action_bound
         if self._warming_up:
-            tensordict["action"] = (
-                torch.empty(shape, device=self.device).uniform_(-1, 1)
-                if self.cfg.action_mode == "official"
-                else torch.randn(shape, device=self.device) * self.cfg.warmup_std
-            )
+            tensordict["action"] = torch.empty(shape, device=self.device).uniform_(-bound, bound)
             return tensordict
         noise = torch.zeros(shape, device=self.device) if deterministic else torch.randn(shape, device=self.device)
         initial = self.reference(obs, noise)
         flow_action = self._integrate(obs, initial)
         # Reference exp_prob is zero initially and becomes one after the first update.
         action = torch.where(self.updates > 0, flow_action, initial)
-        tensordict["action"] = action.clamp(-1, 1) if self.cfg.action_mode == "official" else action
+        tensordict["action"] = action.clamp(-bound, bound)
         return tensordict
 
     @torch.no_grad()
@@ -259,7 +252,7 @@ class Qflex(nn.Module):
         return collect_rollout(env, self, steps, carry)
 
     def warmup(self, env, carry):
-        # Keep the collector/reset lifecycle while using the configured exploration distribution.
+        # Keep the collector/reset lifecycle while sampling the action box uniformly.
         self._warming_up = True
         try:
             return self.collect(env, self.cfg.warmup_steps, carry)
@@ -301,8 +294,7 @@ class Qflex(nn.Module):
 
     def _improve_actions(self, obs, initial):
         action = initial.detach()
-        max_update = (2 * math.sqrt(self.action_dim) if self.cfg.action_mode == "official"
-                      else self.cfg.max_action_update_norm)
+        max_update = 2 * self.cfg.action_bound * math.sqrt(self.action_dim)
         for _ in range(self.cfg.grad_step_num):
             action = action.detach().requires_grad_(True)
             value = self.critic_target(obs, action).min(-2).values.sum()

@@ -309,6 +309,7 @@ class _ScriptedEnvironment:
     def __init__(self):
         self.num_envs = 2
         self.device = torch.device("cpu")
+        self.nan_guard = True
         self._observation = torch.zeros(self.num_envs, 1)
         self._episode_step = torch.zeros(self.num_envs, 1, dtype=torch.long)
 

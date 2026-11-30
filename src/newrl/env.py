@@ -13,6 +13,7 @@ from .mdp.base import MDP
 from .scene import Scene
 from .solver_adapters import MujocoSimConfig
 from .terrain_collision import HybridTerrainCollision
+from .utils.nan_guard import NonFiniteError, check_finite, nonfinite_rows
 from .utils.profiling import StageProfiler
 from .utils.symmetry import SymmetryTransform
 
@@ -20,7 +21,9 @@ from .utils.symmetry import SymmetryTransform
 class _EnvironmentCore:
     """Shared physics and task transition implementation."""
 
-    def __init__(self, config: EnvironmentConfig, mdp: MDP | None  =  None) -> None:
+    def __init__(
+        self, config: EnvironmentConfig, mdp: MDP | None = None, *, nan_guard: bool = True
+    ) -> None:
         if config.num_envs < 1 or config.substeps < 1 or config.sim_dt <= 0:
             raise ValueError("num_envs, substeps, and sim_dt must be positive")
         if not config.robots:
@@ -31,6 +34,7 @@ class _EnvironmentCore:
             raise ValueError("The batched environment requires CUDA")
         self.config = config
         self.num_envs = config.num_envs
+        self.nan_guard = nan_guard
         self.scene = Scene(config, mdp)
         self.model = self.scene.model
         self.device = torch.device(wp.device_to_torch(self.model.device))
@@ -249,7 +253,10 @@ class _EnvironmentCore:
             batch_size=[self.num_envs],
             device=self.device,
         )
-        return next_mdp_state, self._transition(physical_state, next_mdp_state, result)
+        result = self._transition(physical_state, next_mdp_state, result)
+        if self.nan_guard:
+            check_finite(result, "environment reset")
+        return next_mdp_state, result
 
     def _step(self, sim_inputs: TensorDict, mdp_state: TensorDict) -> tuple[TensorDict, TensorDict]:
         action = sim_inputs["action"]
@@ -269,7 +276,26 @@ class _EnvironmentCore:
         with self._profile_stage("mdp"):
             next_mdp_state, result = self.mdp.step(physical_state, mdp_state, action)
             transition = self._transition(physical_state, next_mdp_state, result)
+        if self.nan_guard:
+            self._check_step(action, transition)
         return next_mdp_state, transition
+
+    def _check_step(self, action: torch.Tensor, transition: TensorDict) -> None:
+        """Reject a non-finite action input or any non-finite step output."""
+        found = nonfinite_rows(TensorDict(
+            {"action": action, "next": transition}, batch_size=[self.num_envs]
+        ))
+        if not found:
+            return
+        if "action" in found:
+            note = "The action input was non-finite."
+        else:
+            worlds = torch.cat([rows for rows in found.values() if rows is not None]).unique()
+            magnitude = action[worlds.to(self.device)].abs().amax(-1).tolist()
+            note = "Finite actions; max |action| in listed worlds: " + ", ".join(
+                f"{world}: {value:.3g}" for world, value in zip(worlds.tolist()[:8], magnitude[:8])
+            )
+        raise NonFiniteError("environment step", found, note)
 
     def _checkpoint_views(self) -> dict[str, torch.Tensor]:
         arrays = {
@@ -347,8 +373,10 @@ class StatefulEnvironment(_EnvironmentCore):
     for the returned observation; other MDP and physical fields are opt-in.
     """
 
-    def __init__(self, config: EnvironmentConfig, mdp: MDP | None  =  None) -> None:
-        super().__init__(config, mdp)
+    def __init__(
+        self, config: EnvironmentConfig, mdp: MDP | None = None, *, nan_guard: bool = True
+    ) -> None:
+        super().__init__(config, mdp, nan_guard=nan_guard)
         self.mdp_state: TensorDict | None = None
 
     @torch.no_grad()
@@ -398,8 +426,10 @@ class StatelessEnvironment(_EnvironmentCore):
     terms must derive their results from the supplied physical snapshot and MDP state.
     """
 
-    def __init__(self, config: EnvironmentConfig, mdp: MDP | None  =  None) -> None:
-        super().__init__(config, mdp)
+    def __init__(
+        self, config: EnvironmentConfig, mdp: MDP | None = None, *, nan_guard: bool = True
+    ) -> None:
+        super().__init__(config, mdp, nan_guard=nan_guard)
         if self.model.particle_count:
             raise ValueError("Simulator checkpoints currently support rigid scenes")
 

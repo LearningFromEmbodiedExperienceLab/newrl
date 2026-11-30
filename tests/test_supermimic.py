@@ -165,6 +165,8 @@ class RepresentationTests(unittest.TestCase):
 
         policy = Mock()
         policy.train_op.return_value = {}
+        # The NaN guard inspects learner state after each update.
+        policy.named_parameters.return_value = policy.named_buffers.return_value = []
         original = EnvironmentConfig(name='test-task')
         prepare = Mock(side_effect=SuperMimicConfig().prepare_task)
         algorithm = SimpleNamespace(name='test-algo', update_every=2, prepare_task=prepare, build=lambda _: policy)
