@@ -67,6 +67,36 @@ class SACCriticTests(unittest.TestCase):
         for expected, actual in zip(learner.parameters(), restored.parameters(), strict=True):
             torch.testing.assert_close(expected, actual)
 
+    def test_residual_architecture_and_config(self):
+        from newrl.algos.sac import ResidualBody
+        for kind in ("scalar", "c51", "classification"):
+            for muon in (False, True):
+                cfg = SACConfig(critic=kind, muon=muon, actor_architecture="residual",
+                                critic_architecture="residual", actor_hidden=(8, 8),
+                                critic_hidden=(8, 8), num_atoms=11)
+                agent = SAC(cfg, 3, 4, 2, ("a", "b"), 2)
+                self.assertIsInstance(agent.actor.body, ResidualBody)
+                self.assertEqual(len(agent.actor.body.blocks), 2)
+                obs, action = torch.randn(7, 4), torch.randn(7, 2)
+                prediction = agent.critic(obs, action)
+                target = agent.critic.target(prediction.detach(), torch.randn(7, 2), torch.ones(7, 1) * 0.9)
+                loss = agent.critic.loss(prediction, target)
+                agent.critic_optimizer.zero_grad()
+                loss.backward()
+                agent.critic_optimizer.step()
+                if muon:
+                    muon_params = {id(p) for group in agent.critic_optimizer.muon.param_groups for p in group["params"]}
+                    self.assertNotIn(id(agent.critic.nets[0][0].input.weight), muon_params)
+                    self.assertIn(id(agent.critic.nets[0][0].blocks[0].layers[0].weight), muon_params)
+                    self.assertNotIn(id(agent.critic.nets[0][-1].weight), muon_params)
+                other = SAC(cfg, 3, 4, 2, ("a", "b"), 2)
+                other.load_training_state_dict(agent.training_state_dict())
+                torch.testing.assert_close(agent.critic(obs, action), other.critic(obs, action))
+        with self.assertRaisesRegex(ValueError, "equal"):
+            SACConfig(actor_architecture="residual", actor_hidden=(8, 16))
+        with self.assertRaisesRegex(ValueError, "architecture"):
+            SACConfig(critic_architecture="unknown")
+
     def test_hold_out_restores_flags_and_preserves_input_gradients(self):
         module = torch.nn.Linear(2, 1)
         module.bias.requires_grad_(False)
@@ -231,6 +261,32 @@ class SACEnvironmentTests(unittest.TestCase):
                         captured._actor_update(actor_batch)
                     self.assertIsNotNone(captured._critic_update.graph)
                     self.assertIsNotNone(captured._actor_update.graph)
+
+    def test_residual_capture_matches_eager(self):
+        cfg = SACConfig(critic="c51", muon=True, warmup_steps=4, buffer_steps=12,
+                        batch_size=8, n_steps=2, update_every=1, utd_ratio=1,
+                        num_atoms=11, actor_hidden=(16, 16), critic_hidden=(16, 16),
+                        actor_architecture="residual", critic_architecture="residual",
+                        capture_actor_update=True, capture_critic_update=True)
+        env = StatefulEnvironment(AS2WLocomotion(num_envs=2, graph_capture=False))
+        captured = cfg.build(env)
+        eager = replace(cfg, capture_actor_update=False, capture_critic_update=False).build(env)
+        batch, _ = captured.warmup(env, env.reset())
+        eager.load_state_dict(captured.state_dict())
+        critic_batch = captured.replay.sample_windows(cfg.batch_size, cfg.n_steps)
+        actor_batch = captured.replay.sample_windows(cfg.batch_size, 1)[:, 0]
+        for _ in range(6):
+            critic_batch["target_action_noise"] = torch.randn_like(critic_batch["action"])
+            critic_batch["target_smoothing_noise"] = torch.randn_like(critic_batch["action"])
+            actor_batch["policy_noise"] = torch.randn_like(actor_batch["action"])
+            for graph, plain, data in ((captured._critic_update, eager._critic_update, critic_batch),
+                                       (captured._actor_update, eager._actor_update, actor_batch)):
+                torch.testing.assert_close(graph(data), plain(data), atol=2e-5, rtol=2e-5)
+            for actual, expected in zip(captured.parameters(), eager.parameters(), strict=True):
+                torch.testing.assert_close(actual, expected, atol=3e-5, rtol=3e-5)
+        self.assertIsNotNone(captured._critic_update.graph)
+        self.assertIsNotNone(captured._actor_update.graph)
+        self.assertTrue(all(torch.isfinite(torch.tensor(value)) for value in captured.train_op(batch).values()))
 
     def test_rollout_update_and_checkpoint(self):
         for kind in ("scalar", "c51", "classification"):

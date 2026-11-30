@@ -31,20 +31,20 @@ For multi-step branches, `StatelessEnvironment` restores once and advances its
 private buffers without intermediate simulator snapshots:
 
 ```python
-sim_state, mdp_state, decision = env.reset()
+sim_state, mdp_state, initial_output = env.reset()
 final_sim, final_mdp, transitions = env.rollout_policy(
     sim_state, mdp_state, policy.act,
-    decision=decision, steps=4, snapshot_final=False,
+    initial_output=initial_output, steps=4, snapshot_final=False,
 )
 # Alternatively, actions has shape [num_envs, steps, action_dim].
 final_sim, final_mdp, transitions = env.rollout_action_sequence(
-    sim_state, mdp_state, actions, decision=decision,
+    sim_state, mdp_state, actions, initial_output=initial_output,
 )
 ```
 
-The starting `decision` must correspond to the checkpoints. It preserves the
+The `initial_output` must correspond to the checkpoints. It preserves the
 exact recorded observation rather than reconstructing sensor outputs. A policy
-receives a fresh decision TensorDict and returns it with `action` and optional
+receives a fresh current-output TensorDict and returns it with `action` and optional
 learner fields. The rollout calls neither `record` nor reset, and runs without
 autograd. The caller owns policy RNG/recurrent state and normalization mode.
 
@@ -56,7 +56,7 @@ rows and choose its bootstrap semantics. All worlds continue simulating for the
 fixed horizon; final checkpoints describe that horizon, not the first ending.
 Use the last valid row's successor observation for bootstrapping. With
 `snapshot_final=False`, the first return value is `None`; full final MDP state
-is still returned. Input checkpoints/decisions are not mutated, and outputs own
+is still returned. Input checkpoints/outputs are not mutated, and outputs own
 their storage. Scene/world layouts must match; arbitrary replay-row remapping
 is not supported. Calls on an instance must be sequential. Existing physics
 capture works; the complete rollout and policy are not newly captured.

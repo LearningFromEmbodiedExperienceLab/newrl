@@ -38,7 +38,7 @@ class BranchRolloutTests(unittest.TestCase):
                 with patch.object(env, "_restore", wraps=env._restore) as restore, \
                      patch.object(env, "_snapshot", wraps=env._snapshot) as snapshot:
                     final_sim, final_mdp, batch = env.rollout_action_sequence(
-                        sim, mdp, actions, decision=decision)
+                        sim, mdp, actions, initial_output=decision)
                     self.assertEqual(restore.call_count, 1)
                     self.assertEqual(snapshot.call_count, 1)
                 torch.testing.assert_close(final_sim, current_sim, atol=2e-4, rtol=2e-4)
@@ -64,7 +64,7 @@ class BranchRolloutTests(unittest.TestCase):
 
                 with patch.object(env, "_snapshot", wraps=env._snapshot) as snapshot:
                     no_sim, policy_mdp, policy_batch = env.rollout_policy(
-                        sim, mdp, policy, decision=decision, steps=4, snapshot_final=False)
+                        sim, mdp, policy, initial_output=decision, steps=4, snapshot_final=False)
                     self.assertEqual(snapshot.call_count, 0)
                 self.assertIsNone(no_sim)
                 torch.testing.assert_close(policy_mdp, final_mdp, atol=2e-4, rtol=2e-4)
@@ -82,6 +82,6 @@ class BranchRolloutTests(unittest.TestCase):
         env = StatelessEnvironment(AnymalLocomotion(num_envs=2, graph_capture=False))
         sim, mdp, decision = env.reset()
         with self.assertRaisesRegex(ValueError, "positive integer"):
-            env.rollout_policy(sim, mdp, lambda row: row, decision=decision, steps=0)
+            env.rollout_policy(sim, mdp, lambda row: row, initial_output=decision, steps=0)
         with self.assertRaisesRegex(ValueError, "action sequence"):
-            env.rollout_action_sequence(sim, mdp, torch.zeros(2, env.action_dim), decision=decision)
+            env.rollout_action_sequence(sim, mdp, torch.zeros(2, env.action_dim), initial_output=decision)

@@ -93,6 +93,16 @@ The Torch implementation is adapted from LNSGroup/Qflex; see
 [its license](../third_party/Qflex-LICENSE). It uses Torch network initialization
 and fresh normalization statistics rather than Haiku's dummy-input initialization.
 
+SAC defaults to plain LayerNorm MLPs. Set `algo.actor_architecture=residual`
+and/or `algo.critic_architecture=residual` for AA's SAC-style networks: an
+input projection, RMSNorm residual blocks with two SiLU linear layers each,
+and a final RMSNorm before the output head. `actor_hidden` and `critic_hidden`
+select the block width and count: e.g. `[384,384]` means two blocks of width
+384. Each tuple must contain equal widths when its architecture is residual.
+The default actor/critic widths give AA's 384/512 widths and two blocks.
+Muon and CUDA graph capture work with either architecture. The alternatives
+have different parameter counts; compare their training performance separately.
+
 Collect prior data from a checkpoint and mix it into SAC replay with:
 
 ```sh

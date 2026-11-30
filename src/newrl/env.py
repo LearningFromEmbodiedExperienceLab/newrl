@@ -443,15 +443,39 @@ class StatelessEnvironment(_EnvironmentCore):
         mdp_state: TensorDict,
         action_sequence: torch.Tensor,
         *,
-        decision: TensorDict,
+        initial_output: TensorDict,
         snapshot_final: bool = True,
     ) -> tuple[TensorDict | None, TensorDict, TensorDict]:
-        """Branch for actions shaped [num_envs, steps, action_dim].
+        """Run a fixed action sequence from a simulator checkpoint.
 
-        ``decision`` is the reset/step output corresponding to the supplied
-        checkpoints (observation and exposed MDP/physical fields). Keeping it
-        explicit preserves the exact initial observation, including sensors.
-        See ``rollout_policy`` for ending, output, and checkpoint semantics.
+        Args:
+            sim_state: Full simulator checkpoint for this scene and world layout.
+            mdp_state: Full MDP checkpoint at the same instant, batch [num_envs].
+            action_sequence: Actions shaped [num_envs, steps, action_dim], with
+                at least one step; converted to float32 on the environment device.
+            initial_output: Reset or step output corresponding to the checkpoints.
+                It supplies the initial observation and optional exposed fields.
+            snapshot_final: Whether to return a simulator checkpoint after the
+                entire horizon. False avoids the final snapshot copy.
+
+        Returns:
+            (final_sim_state, final_mdp_state, transitions). The simulator state
+            is None if snapshot_final is false. Transitions have batch size
+            [num_envs, steps], with actions and starting fields at the root,
+            successors under ``next``, and boolean ``valid`` [num_envs, steps, 1].
+            The first ending transition is valid and all later rows are invalid.
+            Worlds continue advancing after ending, without reset, so final states
+            represent the entire horizon, not individual terminal states.
+
+        Example::
+
+            sim, mdp, output = env.reset()
+            actions = torch.zeros(env.num_envs, 4, env.action_dim, device=env.device)
+            final_sim, final_mdp, rows = env.rollout_action_sequence(
+                sim, mdp, actions, initial_output=output)
+
+        Inputs are not mutated. Calls on the same environment must be sequential.
+        See ``rollout_policy`` for further checkpoint and output semantics.
         """
         if (action_sequence.ndim != 3 or action_sequence.shape[0] != self.num_envs
                 or action_sequence.shape[2] != self.action_dim):
@@ -462,7 +486,7 @@ class StatelessEnvironment(_EnvironmentCore):
             row["action"] = actions[:, step].clone()
             return row
 
-        return self._rollout(sim_state, mdp_state, decision, actions.shape[1], act, snapshot_final)
+        return self._rollout(sim_state, mdp_state, initial_output, actions.shape[1], act, snapshot_final)
 
     @torch.no_grad()
     def rollout_policy(
@@ -471,44 +495,58 @@ class StatelessEnvironment(_EnvironmentCore):
         mdp_state: TensorDict,
         policy: Callable[[TensorDict], TensorDict],
         *,
-        decision: TensorDict,
+        initial_output: TensorDict,
         steps: int,
         snapshot_final: bool = True,
     ) -> tuple[TensorDict | None, TensorDict, TensorDict]:
-        """Restore once and run a policy in private buffers without auto-reset.
+        """Run a policy from a simulator checkpoint without resetting.
 
-        The policy receives a fresh decision TensorDict and returns one containing
-        ``action``. It may add learner fields. The caller owns policy state/RNG
-        and must freeze normalization statistics if desired; no gradients are
-        recorded. This method does not call the learner's ``record`` method.
+        Args:
+            sim_state: Full simulator checkpoint for this scene and world layout.
+            mdp_state: Full MDP checkpoint at the same instant, batch [num_envs].
+            policy: Callable receiving a fresh TensorDict with the current
+                observation and exposed MDP/physical fields. It returns a
+                TensorDict containing ``action`` [num_envs, action_dim] and may
+                add learner fields. The caller owns policy RNG, recurrent state,
+                and normalization mode. The learner's ``record`` is not called.
+            initial_output: Reset or step output corresponding to the checkpoints;
+                its observation supplies the first policy input. Passing the
+                recorded output preserves sensor observations exactly.
+            steps: Positive number of control steps to simulate.
+            snapshot_final: Whether to copy the final simulator checkpoint.
 
-        Returns (final_sim_state, final_mdp_state, transitions). Transitions have
-        batch size [num_envs, steps], with decision-time fields/action at the root
-        and true successor fields at ``next``, matching the shared collector.
-        Boolean ``valid`` has shape [num_envs, steps, 1]: the first ending row is
-        valid, all subsequent rows for that world are invalid. Both termination
-        and truncation end validity; the learner decides bootstrap semantics.
+        Returns:
+            (final_sim_state, final_mdp_state, transitions). The simulator state
+            is None when snapshot_final is false. Transitions have batch size
+            [num_envs, steps], with policy inputs and action at the root and true
+            successors under ``next``. Boolean ``valid`` [num_envs, steps, 1]
+            includes each world's first terminated or truncated row; later rows
+            are invalid. The learner chooses how to bootstrap at each ending.
 
-        All worlds continue simulating for the fixed horizon, including invalid
-        rows; there are no resets or device-host early-stop checks. Final states
-        describe that full horizon, NOT each world's first ending. Use the last
-        valid row's successor observation for bootstrapping. If snapshot_final is
-        false, final_sim_state is None and no simulator snapshot is copied.
+        Example::
 
-        Inputs and retained outputs own separate storage. Checkpoints must match
-        this scene and world layout; arbitrary world remapping is not supported.
-        Calls on the same instance must be sequential because buffers are shared.
-        Physics graph capture still applies when configured; the policy and full
-        rollout loop are not captured here.
+            sim, mdp, output = env.reset()
+            final_sim, final_mdp, rows = env.rollout_policy(
+                sim, mdp, policy.act, initial_output=output, steps=4,
+                snapshot_final=False)
+
+        All worlds continue simulating for the full horizon after ending, without
+        reset. Final states describe that horizon, not the first ending; use the
+        last valid successor observation for bootstrapping. Inputs are not mutated
+        and retained outputs own their storage. Checkpoints must match this scene
+        and world layout; arbitrary world remapping is not supported. Calls on the
+        same instance must be sequential because working buffers are shared.
+        Execution uses no gradients. Configured physics capture still applies,
+        but the policy and full rollout loop are not captured here.
         """
-        return self._rollout(sim_state, mdp_state, decision, steps,
+        return self._rollout(sim_state, mdp_state, initial_output, steps,
                              lambda step, row: policy(row), snapshot_final)
 
     def _rollout(
         self,
         sim_state: TensorDict,
         mdp_state: TensorDict,
-        decision: TensorDict,
+        initial_output: TensorDict,
         steps: int,
         act: Callable[[int, TensorDict], TensorDict],
         snapshot_final: bool,
@@ -517,18 +555,18 @@ class StatelessEnvironment(_EnvironmentCore):
             raise ValueError("Rollout steps must be a positive integer")
         if mdp_state.batch_size != torch.Size([self.num_envs]):
             raise ValueError("MDP checkpoint does not match the environment")
-        if decision.batch_size != torch.Size([self.num_envs]) or "observation" not in decision:
-            raise ValueError("Expected a decision with observations and batch size [num_envs]")
+        if initial_output.batch_size != torch.Size([self.num_envs]) or "observation" not in initial_output:
+            raise ValueError("Expected an initial output with observations and batch size [num_envs]")
         fields = ("observation", "mdp_state", "physical_state")
         with self._stream():
             with self._profile_stage("checkpoint_restore"):
                 self._restore(sim_state)
-            carry = decision.select(*fields, strict=False).clone()
+            current_output = initial_output.select(*fields, strict=False).clone()
             current_mdp = mdp_state.clone()
             valid = torch.ones(self.num_envs, 1, dtype=torch.bool, device=self.device)
             rows = []
             for step in range(steps):
-                row = act(step, carry.clone())
+                row = act(step, current_output.clone())
                 if row.batch_size != torch.Size([self.num_envs]):
                     raise ValueError("Policy output must have batch size [num_envs]")
                 current_mdp, successor = self._step(row, current_mdp)
@@ -537,7 +575,7 @@ class StatelessEnvironment(_EnvironmentCore):
                 # Callbacks may return views into reusable policy buffers.
                 rows.append(row.clone())
                 valid = valid & ~successor["done"]
-                carry = successor.select(*fields, strict=False)
+                current_output = successor.select(*fields, strict=False)
             final_sim = None
             if snapshot_final:
                 with self._profile_stage("checkpoint_snapshot"):
