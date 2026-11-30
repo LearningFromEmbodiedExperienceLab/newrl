@@ -1,6 +1,7 @@
 """Scene, simulation, and task configuration for the batched environment."""
 
 from typing import Any
+from pathlib import Path
 
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -42,6 +43,7 @@ from .assets.robots import (
     RobotConfig, assetx_as2, assetx_as2w, assetx_as2w_sphere,
     assetx_m20s, assetx_spot, newton_anymal_c,
     assetx_g1,
+    g1_weave_robot,
 )
 from .sensors import SensorConfig, ContactSensorConfig
 from .solver_adapters import MujocoSimConfig, SteelSimConfig
@@ -181,6 +183,16 @@ def G1MotionTracking(**overrides: Any) -> EnvironmentConfig:
     options = dict(num_envs=4096, robots={"robot": assetx_g1}, mdp=mdp, name="G1LAFAN1Tracking")
     options.update(overrides)
     return EnvironmentConfig(**options)
+
+
+def G1WeaveRobotTracking(**overrides: Any) -> EnvironmentConfig:
+    """The LAFAN tracking objective on Weave robot references, with no object."""
+    config = G1MotionTracking()
+    config.name = "G1WeaveRobotTracking"
+    config.robots = {"robot": g1_weave_robot}
+    config.mdp.dataset_format = "weave"
+    config.mdp.dataset = str(Path(__file__).resolve().parents[2] / "data/weave/smalltable_42clip_var5.npz")
+    return replace(config, **overrides)
 
 
 def G1Locomotion(
@@ -441,6 +453,7 @@ for name, factory in (
     ("M20SLocoFlat", M20SLocomotion),
     ("G1LocoFlat", G1Locomotion),
     ("G1LAFAN1Tracking", G1MotionTracking),
+    ("G1WeaveRobotTracking", G1WeaveRobotTracking),
 ):
     cs.store(name, factory(name=name, num_envs=4096), group="task")
 

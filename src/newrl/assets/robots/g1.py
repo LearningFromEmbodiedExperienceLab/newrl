@@ -1,4 +1,5 @@
 import math
+from dataclasses import replace
 from pathlib import Path
 
 from assetx import (
@@ -38,6 +39,10 @@ def build_g1(vendor_dir: Path) -> MujocoAsset:
 def assetx_g1() -> RobotConfig:
     """mjlab's 29-DoF G1 with its bent-knee pose and implicit motor gains."""
     bundle = cooked_robot("g1", robot_model_dir())
+    return _g1_config(cooked_usd(bundle))
+
+
+def _g1_config(asset: Path) -> RobotConfig:
     # Reflected motor inertias from mjlab's unitree_g1/g1_constants.py.
     armature_5020 = 0.139e-4 * ((1 + 46 / 18) * 4.5) ** 2 + 0.017e-4 * 4.5**2 + 0.169e-4
     armature_7520_14 = (
@@ -72,7 +77,7 @@ def assetx_g1() -> RobotConfig:
         )
     )
     return RobotConfig(
-        asset=cooked_usd(bundle),
+        asset=asset,
         position=(0.0, 0.0, 0.76),
         joint_position={
             ".*_hip_pitch_joint": -0.312,
@@ -91,4 +96,19 @@ def assetx_g1() -> RobotConfig:
             for group in actuators
             for pattern in group.joint_names
         },
+    )
+
+
+def g1_weave_robot() -> RobotConfig:
+    """G1 Inspire USD bundled with NewRL, without object assets."""
+    base = _g1_config(Path(__file__).with_name("g1_inspire_flattened.usd"))
+    drivers = ("[LR]_(index|middle|ring|pinky)_proximal_joint", "[LR]_thumb_proximal_(yaw|pitch)_joint")
+    passive = ("[LR]_(index|middle|ring|pinky)_intermediate_joint", "[LR]_thumb_(intermediate|distal)_joint")
+    return replace(
+        base,
+        joint_position={**base.joint_position, "[LR]_.*_joint": 0.0},
+        action_scale={**base.action_scale, "[LR]_.*_joint": 0.4},
+        actuators=(*base.actuators,
+                   ActuatorGroup(drivers, 5.0, 0.5, 0.001, effort_limit=1.0, friction=0.01),
+                   ActuatorGroup(passive, 0.0, 0.0, 0.001, effort_limit=1.0, friction=0.01)),
     )

@@ -5,7 +5,7 @@ from assetx.cook import Recipe
 from newrl.utils.config import cs
 
 from .anymal import newton_anymal_c
-from .g1 import MJLAB_G1, build_g1, assetx_g1
+from .g1 import MJLAB_G1, build_g1, assetx_g1, g1_weave_robot
 from .spot import MENAGERIE_SPOT, build_spot, assetx_spot
 from .as2 import UNITREE_AS2, build_as2, assetx_as2
 from .as2w import UNITREE_AS2W, build_as2w, build_as2w_sphere, assetx_as2w, assetx_as2w_sphere
@@ -26,6 +26,7 @@ for _name, _recipe in {
 for _name, _factory in (
     ("anymal_c", newton_anymal_c),
     ("g1", assetx_g1),
+    ("g1_weave", g1_weave_robot),
     ("spot", assetx_spot),
     ("as2", assetx_as2),
     ("as2w", assetx_as2w),

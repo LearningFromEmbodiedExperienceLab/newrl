@@ -27,7 +27,7 @@ class WandbConfig:
     project: str = "newrl"
     name: str | None = None
     group: str | None = None
-    mode: str = "online"
+    mode: str = "offline"
     init_timeout: float = 30.0
 
     def __post_init__(self) -> None:
