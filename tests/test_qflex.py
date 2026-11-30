@@ -1,209 +1,265 @@
-"""Qflex update ordering, boundary handling, normalization and capture."""
+"""Qflex: SAC with Q-guided flow exploration."""
+
 import copy
 import tempfile
 import unittest
-from dataclasses import replace
+from dataclasses import fields, replace
 from pathlib import Path
 
 import torch
-from torch import nn
 from tensordict import TensorDict
 
-from newrl.algos.qflex import BatchRenorm, Qflex, QflexConfig
+from newrl.algos.qflex import Qflex, QflexConfig
+from newrl.algos.sac import SAC, SACConfig
 
 
-def learner(device="cpu", **kwargs):
-    cfg = QflexConfig(hidden=(8,), batch_size=8, grad_step_num=2, flow_steps=2,
-                      warmup_steps=2, buffer_steps=8, policy_obs_keys=("obs",),
-                      critic_obs_keys=("obs",), **kwargs)
-    return Qflex(cfg, 3, 3, 2, ("one", "two"), 2, device=device)
+def small(**kwargs) -> QflexConfig:
+    return QflexConfig(critic="scalar", actor_hidden=(16,), critic_hidden=(16,), flow_hidden=(16,),
+                       policy_obs_keys=("obs",), critic_obs_keys=("obs",), batch_size=8, n_steps=2,
+                       flow_steps=4, ascent_steps=3, **kwargs)
 
 
-def inputs(device="cpu"):
-    return TensorDict({"policy_obs": torch.randn(8, 3, device=device),
-        "policy_next": torch.randn(8, 3, device=device),
-        "critic_obs": torch.randn(8, 3, device=device),
-        "critic_next": torch.randn(8, 3, device=device),
-        "action": torch.randn(8, 2, device=device).clamp(-1, 1),
-        "reward": torch.randn(8, 2, device=device),
-        "terminated": torch.arange(8, device=device).remainder(2).bool().unsqueeze(-1),
-        "noise": torch.randn(8, 2, device=device), "time": torch.rand(8, 1, device=device)}, [8])
+def learner(**kwargs) -> Qflex:
+    return Qflex(small(**kwargs), 3, 3, 2, ("one", "two"), 2)
+
+
+def critic_batch(seed: int = 0) -> TensorDict:
+    generator = torch.Generator().manual_seed(seed)
+    done = torch.tensor([[False, False], [True, False]] + [[False, True]] * 6).unsqueeze(-1)
+    terminated = torch.zeros_like(done)
+    terminated[1, 0] = True
+    return TensorDict({
+        "observation": {"obs": torch.randn(8, 2, 3, generator=generator)},
+        "action": torch.randn(8, 2, 2, generator=generator),
+        "valid": torch.ones(8, 2, 1, dtype=torch.bool),
+        "next": {"observation": {"obs": torch.randn(8, 2, 3, generator=generator)},
+                 "reward": {"one": torch.randn(8, 2, 1, generator=generator),
+                            "two": torch.randn(8, 2, 1, generator=generator)},
+                 "terminated": terminated, "done": done},
+        "target_action_noise": torch.randn(8, 2, 2, generator=generator),
+        "target_smoothing_noise": torch.randn(8, 2, 2, generator=generator),
+    }, [8, 2])
+
+
+def actor_batch(seed: int = 1) -> TensorDict:
+    generator = torch.Generator().manual_seed(seed)
+    return TensorDict({
+        "observation": {"obs": torch.randn(8, 3, generator=generator)},
+        "policy_noise": torch.randn(8, 2, generator=generator),
+        "flow_time": torch.rand(8, 1, generator=generator),
+    }, [8])
+
+
+class LinearValue:
+    """Replace the actor objective with sum(weights * action) per sample, for both groups."""
+
+    def __init__(self, weights: torch.Tensor) -> None:
+        self.weights = weights
+
+    def __call__(self, obs: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
+        value = (self.weights * action).sum(-1, keepdim=True)
+        return torch.cat((value, torch.zeros_like(value)), -1)
 
 
 class QflexTests(unittest.TestCase):
-    def test_renorm_statistics_and_freeze(self):
-        norm = BatchRenorm(3)
-        x = torch.tensor([[1., 2., 4.], [3., 6., 8.]])
-        for _ in range(12):
-            before = copy.deepcopy(norm.state_dict())
-            mean = x.mean(0)
-            var = (x.square().mean(0) - mean.square()).clamp_min(1e-5)
-            if before["count"] >= 10:
-                r = ((var + 1e-5) / (before["variance"] + 1e-5)).sqrt().clamp(1/3, 3)
-                d = ((mean - before["mean"]) / (before["variance"] + 1e-5).sqrt()).clamp(-5, 5)
-                mean = mean - d * var.sqrt() / r
-                var = var / r.square()
-            expected = (x - mean) / (var + 1e-5).sqrt()
-            torch.testing.assert_close(norm(x, update_stats=True), expected)
-        before = copy.deepcopy(norm.state_dict())
-        value = x.clone().requires_grad_()
-        norm(value).sum().backward()
-        self.assertIsNotNone(value.grad)
-        for key, actual in norm.state_dict().items():
-            torch.testing.assert_close(actual, before[key])
-        torch.testing.assert_close(norm.mean, x.mean(0))
+    def test_without_flow_matches_sac(self):
+        shared = {item.name: getattr(small(), item.name) for item in fields(SACConfig) if item.name != "name"}
+        torch.manual_seed(0)
+        sac = SAC(SACConfig(**shared), 3, 3, 2, ("one", "two"), 2)
+        agent = Qflex(replace(small(), flow=False), 3, 3, 2, ("one", "two"), 2)
+        missing, unexpected = agent.load_state_dict(sac.state_dict(), strict=False)
+        self.assertEqual(unexpected, [])
+        self.assertTrue(all(key.startswith("flow.") for key in missing))
+        for step in range(3):
+            torch.testing.assert_close(agent._update_critic_batch(critic_batch(step)),
+                                       sac._update_critic_batch(critic_batch(step)))
+            batch = actor_batch(step)
+            expected = sac._update_actor_batch(batch.clone())
+            actual = agent._update_actor_batch(batch.clone())
+            for key in ("actor/loss", "actor/alpha", "actor/entropy", "actor/grad_norm"):
+                torch.testing.assert_close(actual[key], expected[key])
+            torch.testing.assert_close(actual["executed_action"], expected["action"])
+        state = sac.state_dict()
+        for key, value in agent.state_dict().items():
+            if not key.startswith("flow."):
+                torch.testing.assert_close(value, state[key])
+        td = TensorDict({"observation": {"obs": torch.randn(5, 3)}}, [5])
+        torch.testing.assert_close(agent.act(td.clone(), deterministic=True)["action"],
+                                   sac.act(td.clone(), deterministic=True)["action"])
 
-    def test_gradient_ascent_is_detached_and_unprojected(self):
-        agent = learner(grad_step_size=0.25)
-        class Quadratic(nn.Module):
-            def forward(self, obs, action):
-                return (-(action - 3).square().sum(-1, keepdim=True)).unsqueeze(-2).expand(-1, 2, -1)
-        agent.critic_target = Quadratic()
-        initial = torch.zeros(8, 2)
-        endpoint = agent._improve_actions(torch.zeros(8, 3), initial)
-        # Two steps of 0.25 * gradient: 0 -> 1.5 -> 2.25, beyond the default bound of 2.
-        torch.testing.assert_close(endpoint, torch.full((8, 2), 2.25))
+    def test_untrained_flow_is_identity(self):
+        agent = learner()
+        obs = torch.randn(5, 3)
+        initial = torch.randn(5, 2)
+        torch.testing.assert_close(agent.flow.integrate(obs, initial, 4), initial)
+        td = TensorDict({"observation": {"obs": obs}}, [5])
+        torch.testing.assert_close(agent.act(td, deterministic=True)["action"], agent.actor(obs)[0])
+
+    def test_euler_integration(self):
+        agent = learner()
+
+        class TimeVelocity(torch.nn.Module):
+            def forward(self, obs, action, time):
+                return time.expand_as(action) * 2
+
+        agent.flow.forward = TimeVelocity().forward
+        # Left-endpoint Euler with 4 steps: 2 * (0 + 1/4 + 2/4 + 3/4) / 4 = 0.75.
+        torch.testing.assert_close(agent.flow.integrate(torch.zeros(3, 3), torch.zeros(3, 2), 4),
+                                   torch.full((3, 2), 0.75))
+
+    def test_ascent_is_scale_free_and_projected(self):
+        agent = learner(ascent_step_size=0.1, max_displacement=10.)
+        initial = torch.zeros(4, 2)
+        weights = torch.tensor([[3., 4.], [3., 4.], [6., 8.], [0., 1.]])
+        results = []
+        for scale in (1., 1000.):
+            agent._policy_value = LinearValue(weights * scale)
+            results.append(agent._improve_actions(torch.zeros(4, 3), initial))
+        torch.testing.assert_close(results[0], results[1])
+        # Each step moves step_size * g / rms(|g|) with rms over the batch.
+        norms = weights.norm(dim=-1, keepdim=True)
+        rms = norms.square().mean().sqrt()
+        torch.testing.assert_close(results[0], 3 * 0.1 * weights / rms)
+        agent = learner(ascent_step_size=1., max_displacement=0.25)
+        agent._policy_value = LinearValue(weights)
+        endpoint = agent._improve_actions(torch.zeros(4, 3), initial)
+        torch.testing.assert_close(endpoint.norm(dim=-1), torch.full((4,), 0.25))
+        torch.testing.assert_close(endpoint / endpoint.norm(dim=-1, keepdim=True), weights / norms)
         self.assertFalse(endpoint.requires_grad)
 
-    def test_ascent_cap_is_the_action_box_diameter(self):
-        agent = learner(action_bound=0.5, grad_step_size=100.)
-        class LinearQ(nn.Module):
-            def forward(self, obs, action):
-                return action.sum(-1, keepdim=True).unsqueeze(-2).expand(-1, 2, -1)
-        agent.critic_target = LinearQ()
-        initial = torch.full((8, 2), 3.)
-        actual = agent._improve_actions(torch.zeros(8, 3), initial)
-        # Each of the two steps moves by the diameter 2 * 0.5 * sqrt(2).
-        torch.testing.assert_close((actual - initial).norm(dim=-1), torch.full((8,), 2 * 2 ** 0.5))
-        self.assertTrue((actual > 3).all())
-
-    def test_euler_and_environment_clipping(self):
-        agent = learner(action_bound=1.5)
-        class Constant(nn.Module):
-            def forward(self, x):
-                return torch.full_like(x[..., :2], 100.)
-        agent.flow = Constant()
-        obs = torch.zeros(2, 3)
-        torch.testing.assert_close(agent._integrate(obs, torch.zeros(2, 2)), torch.full((2, 2), 2.))
-        agent.updates.fill_(1)
-        td = TensorDict({"observation": {"obs": obs}}, [2])
-        action = agent.act(td, deterministic=True)["action"]
-        torch.testing.assert_close(action, torch.full_like(action, 1.5))
-        single = agent.act(td[:1].clone(), deterministic=True)["action"]
-        torch.testing.assert_close(single, action[:1])
-
-    def test_reference_and_warmup_are_bounded(self):
-        agent = learner(action_bound=2.0)
-        with torch.no_grad():
-            agent.reference.net.head.weight.zero_()
-            agent.reference.net.head.bias.copy_(torch.tensor([3., -3., 0., 0.]))
-            agent.flow.head.weight.zero_()
-            agent.flow.head.bias.zero_()
-        obs = torch.zeros(4096, 3)
-        noise = torch.full((4096, 2), 0.5)
-        expected = 2 * torch.tensor([3.5, -2.5]).tanh().expand(4096, -1)
-        torch.testing.assert_close(agent.reference(obs, noise), expected)
-        td = TensorDict({"observation": {"obs": obs}}, [4096])
-        for updates in (0, 1):
-            agent.updates.fill_(updates)
-            action = agent.act(td.clone(), deterministic=True)["action"]
-            torch.testing.assert_close(action, 2 * torch.tensor([3., -3.]).tanh().expand(4096, -1))
-        agent._warming_up = True
-        torch.manual_seed(42)
-        warmup = agent.act(td.clone())["action"]
-        self.assertLessEqual(warmup.abs().max().item(), 2.)
-        self.assertGreater(warmup.abs().max().item(), 1.9)
-        self.assertAlmostEqual(warmup.std().item(), 2 / 3 ** 0.5, delta=0.05)
-        self.assertAlmostEqual(warmup.mean().item(), 0., delta=0.05)
-
-    def test_terminal_bootstrapping_and_detached_target(self):
+    def test_flow_matching_update(self):
         agent = learner()
-        batch = inputs()
-        reference = copy.deepcopy(agent)
-        with torch.no_grad():
-            next_action = reference.reference(batch["policy_next"], batch["noise"])
-        predictions = reference.critic(
-            torch.cat((batch["critic_obs"], batch["critic_next"])),
-            torch.cat((batch["action"], next_action)), update_stats=True)
-        current, successor = predictions.chunk(2)
-        target = batch["reward"] + reference.cfg.gamma * (~batch["terminated"]) * successor.detach().min(-2).values
-        expected = (current - target.unsqueeze(-2)).square().mean((0, 2)).sum()
-        expected.backward()
-        actual = agent._update_critic(batch)["critic/loss"]
-        torch.testing.assert_close(actual, expected)
-        for a, b in zip(agent.critic.parameters(), reference.critic.parameters()):
-            torch.testing.assert_close(a.grad, b.grad)
-        # Truncations still bootstrap; only terminated masks the successor value.
-        torch.testing.assert_close(target[batch["terminated"].squeeze(-1)],
-                                   batch["reward"][batch["terminated"].squeeze(-1)])
+        agent.policy_norm.update(torch.randn(16, 3))
+        before = copy.deepcopy(agent)
+        batch = actor_batch()
+        metrics = agent._update_actor_batch(batch.clone())
+        # Recompute the flow-matching loss with the pre-update networks.
+        obs = before.policy_norm.normalize(batch["observation", "obs"])
+        distribution = before.actor.distribution(obs)
+        initial = distribution.mean + distribution.stddev * batch["policy_noise"]
+        endpoint = before._improve_actions(before.critic_norm.normalize(batch["observation", "obs"]), initial.detach())
+        time = batch["flow_time"]
+        velocity = before.flow(obs, initial.lerp(endpoint, time), time)
+        expected = (velocity - (endpoint - initial)).square().sum(-1).mean()
+        torch.testing.assert_close(metrics["flow/loss"], expected)
+        self.assertGreater(metrics["flow/ascent_displacement"].item(), 0)
+        self.assertGreater(metrics["flow/ascent_gain"].item(), 0)
+        self.assertFalse(all(torch.equal(a, b) for a, b in zip(agent.flow.parameters(), before.flow.parameters())))
+        self.assertTrue({"flow/loss", "flow/grad_norm", "flow/ascent_gain", "flow/ascent_displacement",
+                         "flow/sample_gain", "flow/sample_displacement", "executed_action"}.issubset(metrics.keys()))
 
-    def test_update_order_and_checkpoint(self):
+    def test_flow_learns_constant_improvement(self):
+        torch.manual_seed(0)
+        agent = learner(ascent_step_size=1., max_displacement=0.5, lr=3e-3)
+        direction = torch.tensor([[0.6, 0.8]])
+        agent._policy_value = LinearValue(direction.expand(8, -1))
+        for step in range(300):
+            agent._update_actor_batch(actor_batch(step))
+        # Probe the training distribution: fresh observations and the actor's own samples.
+        batch = actor_batch(1000)
+        obs = agent.policy_norm.normalize(batch["observation", "obs"])
+        with torch.no_grad():
+            distribution = agent.actor.distribution(obs)
+            initial = distribution.mean + distribution.stddev * batch["policy_noise"]
+            moved = agent.flow.integrate(obs, initial, agent.cfg.flow_steps) - initial
+        torch.testing.assert_close(moved, (0.5 * direction).expand(8, -1), atol=0.05, rtol=0)
+
+    def test_entropy_can_be_disabled(self):
+        agent = learner(entropy=False)
+        log_alpha = agent.log_alpha.detach().clone()
+        metrics = agent._update_actor_batch(actor_batch())
+        self.assertEqual(metrics["actor/alpha"].item(), 0.)
+        torch.testing.assert_close(agent.log_alpha.detach(), log_alpha)
+        reference = learner(entropy=False)
+        reference.load_state_dict(agent.state_dict())
+        with torch.no_grad():
+            reference.log_alpha.fill_(5.)
+        # A disabled temperature never enters the Bellman target.
+        torch.testing.assert_close(agent._update_critic_batch(critic_batch())["critic/loss"],
+                                   reference._update_critic_batch(critic_batch())["critic/loss"])
+
+    def test_config_validation(self):
+        for kwargs in ({"ascent_steps": 0}, {"flow_steps": 0}, {"max_displacement": 0.},
+                       {"ascent_step_size": float("inf")}, {"policy_q_aggregation": "max"},
+                       {"flow_architecture": "residual", "flow_hidden": (8, 16)}):
+            with self.subTest(**kwargs), self.assertRaises(ValueError):
+                QflexConfig(**kwargs)
+
+    def test_checkpoint_round_trip(self):
         agent = learner()
-        batch = inputs()
-        original = [p.clone() for p in agent.critic_target.parameters()]
-        metrics = agent._update_critic(batch)
-        for before, after in zip(original, agent.critic_target.parameters()):
-            torch.testing.assert_close(before, after)
-        for source, target in zip(agent.critic.buffers(), agent.critic_target.buffers()):
-            torch.testing.assert_close(source, target)
-        frozen = copy.deepcopy(agent.critic_target.state_dict())
-        metrics.update(agent._update_reference(batch))
-        for key, actual in agent.critic_target.state_dict().items():
-            torch.testing.assert_close(actual, frozen[key])
-        metrics.update(agent._update_flow(batch))
-        for source, target in zip(agent.critic.parameters(), agent.critic_target.parameters()):
-            torch.testing.assert_close(source, target)
-        self.assertTrue(all(torch.isfinite(v).all() for v in metrics.values()))
-        self.assertTrue(all(p.grad is None for p in agent.critic_target.parameters()))
+        agent._update_critic_batch(critic_batch())
+        agent._update_actor_batch(actor_batch())
         restored = learner()
         restored.load_training_state_dict(copy.deepcopy(agent.training_state_dict()))
         for model in (agent, restored):
-            model._update_critic(batch)
-            model._update_reference(batch)
-            model._update_flow(batch)
-        for key, actual in restored.state_dict().items():
-            torch.testing.assert_close(actual, agent.state_dict()[key])
+            model._update_critic_batch(critic_batch(5))
+            model._update_actor_batch(actor_batch(5))
+        for key, value in restored.state_dict().items():
+            torch.testing.assert_close(value, agent.state_dict()[key])
 
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
-    def test_capture_parity(self):
-        eager, captured = learner("cuda"), learner("cuda", capture_updates=True)
-        captured.load_state_dict(eager.state_dict())
-        # Exercise capture/replay on both sides of the normalization warmup.
-        for _ in range(12):
-            batch = inputs("cuda")
-            for name in ("critic", "reference", "flow"):
-                a = getattr(eager, "_" + name + "_update")(batch)
-                b = getattr(captured, "_" + name + "_update")(batch)
-                for key in a.keys():
-                    torch.testing.assert_close(a[key], b[key], atol=2e-5, rtol=2e-4)
-            for key, actual in captured.state_dict().items():
-                torch.testing.assert_close(actual, eager.state_dict()[key], atol=2e-5, rtol=2e-4)
-        captured.load_training_state_dict(copy.deepcopy(eager.training_state_dict()))
-        self.assertIsNone(captured._flow_update.graph)
 
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
-    def test_environment_prior_and_playback(self):
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+class QflexEnvironmentTests(unittest.TestCase):
+    def test_capture_matches_eager(self):
         from newrl.configs import AS2WLocomotion
         from newrl.env import StatefulEnvironment
-        env = StatefulEnvironment(AS2WLocomotion(num_envs=2, graph_capture=False))
-        cfg = QflexConfig(hidden=(8,), batch_size=8, grad_step_num=2, flow_steps=2,
-                          warmup_steps=2, buffer_steps=8)
+
+        for entropy in (True, False):
+            with self.subTest(entropy=entropy):
+                cfg = QflexConfig(critic="c51", entropy=entropy, warmup_steps=4, buffer_steps=12,
+                                  batch_size=8, n_steps=3, update_every=1, utd_ratio=1, num_atoms=11,
+                                  actor_hidden=(16, 16), critic_hidden=(16, 16), flow_hidden=(16, 16),
+                                  flow_steps=3, ascent_steps=3,
+                                  capture_actor_update=True, capture_critic_update=True)
+                env = StatefulEnvironment(AS2WLocomotion(num_envs=2, graph_capture=False))
+                captured = cfg.build(env)
+                eager = replace(cfg, capture_actor_update=False, capture_critic_update=False).build(env)
+                captured.warmup(env, env.reset())
+                eager.load_state_dict(captured.state_dict())
+                critic = captured.replay.sample_windows(cfg.batch_size, cfg.n_steps)
+                actor = captured.replay.sample_windows(cfg.batch_size, 1)[:, 0]
+                for _ in range(6):
+                    critic["target_action_noise"] = torch.randn_like(critic["action"])
+                    critic["target_smoothing_noise"] = torch.randn_like(critic["action"])
+                    actor["policy_noise"] = torch.randn_like(actor["action"])
+                    actor["flow_time"] = torch.rand_like(actor["action"][:, :1])
+                    for graph, plain, data in ((captured._critic_update, eager._critic_update, critic),
+                                               (captured._actor_update, eager._actor_update, actor)):
+                        torch.testing.assert_close(graph(data), plain(data), atol=3e-5, rtol=3e-5)
+                    for expected, actual in zip(eager.parameters(), captured.parameters(), strict=True):
+                        torch.testing.assert_close(actual, expected, atol=3e-5, rtol=3e-5)
+                self.assertIsNotNone(captured._actor_update.graph)
+                captured.load_training_state_dict(captured.training_state_dict())
+                self.assertIsNone(captured._actor_update.graph)
+
+    def test_rollout_prior_update_and_checkpoint(self):
+        from newrl.configs import AS2WLocomotion
+        from newrl.env import StatefulEnvironment
+
+        cfg = QflexConfig(warmup_steps=4, buffer_steps=12, batch_size=8, n_steps=2, update_every=1,
+                          utd_ratio=1, num_atoms=11, actor_hidden=(32,), critic_hidden=(32,),
+                          flow_hidden=(32,), flow_steps=3, ascent_steps=3)
+        env = StatefulEnvironment(AS2WLocomotion(num_envs=2, substeps=3, graph_capture=True))
         agent = cfg.build(env)
         batch, carry = agent.warmup(env, env.reset())
-        self.assertEqual(batch.batch_size, torch.Size([2, 2]))
+        metrics = agent.train_op(batch)
+        self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in metrics.values()))
+        self.assertTrue({"actor/entropy", "critic/value_mean", "reward/scale", "flow/loss",
+                         "flow/sample_gain", "flow/ascent_gain"}.issubset(metrics))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "prior.pt"
             torch.save({"version": 1, "transitions": batch.to_dict()}, path)
             mixed = replace(cfg, prior_data=str(path)).build(env)
-            other_batch, _ = mixed.warmup(env, carry)
-            self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in mixed.train_op(other_batch).values()))
-        agent.train_op(batch)
+            other, carry = mixed.warmup(env, carry)
+            metrics = mixed.train_op(other)
+            self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in metrics.values()))
+            self.assertIn("prior/online_advantage", metrics)
+        restored = cfg.build(env)
+        restored.load_training_state_dict(agent.training_state_dict())
+        torch.testing.assert_close(agent.eval().act(carry.clone(), deterministic=True)["action"],
+                                   restored.eval().act(carry.clone(), deterministic=True)["action"])
         batch, _ = agent.collect(env, 2, carry)
-        self.assertTrue(torch.isfinite(batch["action"]).all())
-        saved = cfg.build(env)
-        saved.load_training_state_dict(agent.training_state_dict())
-        torch.testing.assert_close(agent.act(carry.clone(), deterministic=True)["action"],
-                                   saved.act(carry.clone(), deterministic=True)["action"])
+        self.assertEqual(batch.batch_size, torch.Size([2, 2]))
 
 
 if __name__ == "__main__":

@@ -14,7 +14,9 @@ from newrl.algos.common.capture import CapturedUpdate
 from newrl.algos.common.modules import MLP, hold_out_net
 from newrl.algos.common.normalization import EmpiricalNormalization, RewardNormalization, step_reward_bound
 from newrl.algos.common.optimizer import build_optimizer
-from newrl.algos.common.policy_evaluation import n_step_return
+from newrl.algos.common.policy_evaluation import (
+    CRITIC_AGGREGATIONS, CriticAggregation, aggregate_critics, n_step_return,
+)
 from newrl.algos.rollout import collect_rollout
 from newrl.algos.common.replay import ReplayBuffer, sample_replay_mix
 from newrl.utils.config import cs
@@ -49,6 +51,9 @@ class SACConfig:
     max_grad_norm: float = 1.0
     critic: Literal["scalar", "c51", "classification"] = "c51"
     num_critics: int = 2
+    # Ensemble reduction for Bellman targets and for the actor objective.
+    target_q_aggregation: CriticAggregation = "min"
+    policy_q_aggregation: CriticAggregation = "mean"
     num_atoms: int = 101
     v_range: tuple[float, float] = (-0.5, 5.0)
     sigma_ratio: float = 0.75
@@ -72,6 +77,8 @@ class SACConfig:
             raise ValueError("n_steps cannot exceed buffer_steps")
         if self.critic not in ("scalar", "c51", "classification"):
             raise ValueError("Unknown SAC critic")
+        if {self.target_q_aggregation, self.policy_q_aggregation} - set(CRITIC_AGGREGATIONS):
+            raise ValueError("SAC critic aggregation must be min or mean")
         if (self.num_atoms < 3 or len(self.v_range) != 2
                 or not all(math.isfinite(value) for value in self.v_range)
                 or self.v_range[0] >= self.v_range[1] or self.sigma_ratio <= 0):
@@ -173,6 +180,7 @@ class Critic(nn.Module):
         self.kind, self.groups, self.num_critics = cfg.critic, groups, cfg.num_critics
         self.atoms = 1 if cfg.critic == "scalar" else cfg.num_atoms
         self.sigma_ratio = cfg.sigma_ratio
+        self.target_aggregation = cfg.target_q_aggregation
         self.register_buffer("support", torch.linspace(*cfg.v_range, cfg.num_atoms))
         self.nets = nn.ModuleList([
             nn.Sequential(_body(obs_dim + action_dim, cfg.critic_hidden, cfg.critic_architecture, critic=True),
@@ -198,9 +206,8 @@ class Critic(nn.Module):
         return (predictions.softmax(-1) * self.support).sum(-1)
 
     def target(self, predictions: torch.Tensor, reward: torch.Tensor, discount: torch.Tensor) -> torch.Tensor:
-        values = self.values(predictions)
         if self.kind != "c51":
-            target = reward + discount * values.min(dim=-2).values
+            target = reward + discount * aggregate_critics(self.values(predictions), self.target_aggregation)
             if self.kind == "scalar":
                 return target
             z = self.support
@@ -211,10 +218,15 @@ class Critic(nn.Module):
             probs = (upper - lower).clamp_min(0)
             return probs / probs.sum(-1, keepdim=True).clamp_min(1e-8)
 
-        indices = values.argmin(dim=-2)
-        selected = predictions.gather(
-            -3, indices.unsqueeze(-2).unsqueeze(-1).expand(-1, 1, -1, self.atoms)
-        ).squeeze(-3).softmax(-1)
+        if self.target_aggregation == "min":
+            # Project the distribution of the critic with the smallest mean.
+            indices = self.values(predictions).argmin(dim=-2)
+            selected = predictions.gather(
+                -3, indices.unsqueeze(-2).unsqueeze(-1).expand(-1, 1, -1, self.atoms)
+            ).squeeze(-3).softmax(-1)
+        else:
+            # The equal-weight mixture has the ensemble's mean value.
+            selected = predictions.softmax(-1).mean(-3)
         z = self.support
         locations = ((reward.unsqueeze(-1) + discount.unsqueeze(-1) * z).clamp(z[0], z[-1])
                      - z[0]) / (z[1] - z[0])
@@ -392,8 +404,10 @@ class SAC(nn.Module):
         with torch.no_grad():
             for source, target_param in zip(self.critic.parameters(), self.critic_target.parameters(), strict=True):
                 target_param.lerp_(source, cfg.tau_critic)
-            value = self.critic.values(predictions).sum(-1)
-            terminated = batch["next", "terminated"][:, 0].to(dtype=value.dtype)
+            # Raw reward units times 1 - gamma, summed over groups: [batch, critics].
+            value = (self.critic.values(predictions) * scale).sum(-1)
+            # Average over critics as well as terminated rows, matching value_mean.
+            terminated = batch["next", "terminated"][:, 0].to(dtype=value.dtype).expand_as(value)
             value_terminated = (value * terminated).sum() / terminated.sum().clamp_min(1)
         return TensorDict({
             "critic/loss": loss_q.detach(),
@@ -414,11 +428,14 @@ class SAC(nn.Module):
             with torch.no_grad():
                 critic_obs = self.critic_norm.normalize(stack_groups(batch["observation"], cfg.critic_obs_keys))
                 action = result["action"]
-                group_q = self.critic.values(self.critic(critic_obs[online_count:], action[online_count:]))
-                group_q = group_q.mean(dim=-2)
-                returns = batch["return_to_go"][online_count:] * (1 - cfg.gamma) / self._reward_scale()
+                group_q = aggregate_critics(
+                    self.critic.values(self.critic(critic_obs[online_count:], action[online_count:])),
+                    cfg.policy_q_aggregation,
+                )
+                # Raw reward units times 1 - gamma, like the critic value logs.
+                returns = batch["return_to_go"][online_count:] * (1 - cfg.gamma)
                 complete = batch["return_complete"][online_count:].float()
-                advantage = group_q - returns
+                advantage = group_q * self._reward_scale() - returns
                 denominator = complete.sum().clamp_min(1)
                 metrics["prior/return_complete_fraction"] = complete.mean()
                 metrics["prior/online_advantage"] = (advantage.sum(-1, keepdim=True) * complete).sum() / denominator
@@ -437,7 +454,9 @@ class SAC(nn.Module):
         log_prob = distribution.log_prob(action).sum(-1, keepdim=True)
         entropy = distribution.entropy().sum(-1, keepdim=True).mean()
         with hold_out_net(self.critic):
-            values = self.critic.values(self.critic(critic_obs, action)).sum(-1).mean(-1, keepdim=True)
+            values = aggregate_critics(
+                self.critic.values(self.critic(critic_obs, action)), cfg.policy_q_aggregation,
+            ).sum(-1, keepdim=True)
             mean = distribution.mean
             loss = (self.log_alpha.exp().detach() * log_prob * self.entropy_scale - values
                     + 0.01 * (mean / cfg.soft_bound).pow(6).sum(-1, keepdim=True)).mean()

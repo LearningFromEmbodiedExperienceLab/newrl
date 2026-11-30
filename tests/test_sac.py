@@ -161,7 +161,7 @@ class SACCriticTests(unittest.TestCase):
     def test_critic_value_terminated_uses_first_step_mask(self):
         cfg = SACConfig(critic="scalar", actor_hidden=(8,), critic_hidden=(8,),
                         policy_obs_keys=("obs",), critic_obs_keys=("obs",),
-                        batch_size=4, n_steps=1, num_critics=1)
+                        batch_size=4, n_steps=1, num_critics=2)
         learner = SAC(cfg, 1, 1, 1, ("reward",), 1)
         terminated = torch.tensor([False, True, False, True]).reshape(4, 1, 1)
         obs = torch.linspace(0, 3, 4).reshape(4, 1, 1)
@@ -178,9 +178,10 @@ class SACCriticTests(unittest.TestCase):
         }, batch_size=[4, 1])
         obs0 = learner.critic_norm.normalize(stack_groups(batch["observation"][:, 0], cfg.critic_obs_keys))
         with torch.no_grad():
-            value = learner.critic.values(learner.critic(obs0, batch["action"][:, 0])).sum(-1)
-            mask = terminated[:, 0].to(dtype=value.dtype)
-            expected_terminated = (value * mask).sum() / mask.sum()
+            # Raw reward units times 1 - gamma; both critics are averaged, as in value_mean.
+            value = (learner.critic.values(learner.critic(obs0, batch["action"][:, 0]))
+                     * learner._reward_scale()).sum(-1)
+            expected_terminated = value[terminated[:, 0, 0]].mean()
         metrics = learner._update_critic_batch(batch)
         torch.testing.assert_close(metrics["critic/value_mean"], value.mean())
         torch.testing.assert_close(metrics["critic/value_terminated"], expected_terminated)
@@ -195,6 +196,47 @@ class SACCriticTests(unittest.TestCase):
             }, batch_size=[1]))
         sample = replay.sample_windows(1, 3)
         self.assertEqual(sample["valid"].flatten().tolist(), [True, True, False])
+
+    def test_target_aggregation(self):
+        for kind in ("scalar", "classification", "c51"):
+            for aggregation in ("min", "mean"):
+                with self.subTest(kind=kind, aggregation=aggregation):
+                    cfg = SACConfig(critic=kind, num_atoms=41, v_range=(-2, 2), critic_hidden=(16,),
+                                    actor_hidden=(16,), target_q_aggregation=aggregation)
+                    critic = Critic(cfg, 3, 2, 2)
+                    predictions = critic(torch.randn(7, 3), torch.randn(7, 2))
+                    values = critic.values(predictions)
+                    reduced = values.min(-2).values if aggregation == "min" else values.mean(-2)
+                    reward = torch.tensor([[0.2, -0.4]]).expand(7, -1)
+                    target = critic.target(predictions, reward, torch.full((7, 1), 0.5))
+                    expected = reward + 0.5 * reduced
+                    if kind != "scalar":
+                        target = (target * critic.support).sum(-1)
+                    torch.testing.assert_close(target, expected, atol=0.02 if kind == "classification" else 1e-5, rtol=0)
+        with self.assertRaisesRegex(ValueError, "aggregation"):
+            SACConfig(policy_q_aggregation="max")
+
+    def test_actor_aggregation(self):
+        for aggregation in ("min", "mean"):
+            with self.subTest(aggregation=aggregation):
+                cfg = SACConfig(critic="scalar", actor_hidden=(8,), critic_hidden=(8,),
+                                policy_obs_keys=("obs",), critic_obs_keys=("obs",), batch_size=4,
+                                n_steps=1, policy_q_aggregation=aggregation)
+                learner = SAC(cfg, 1, 1, 1, ("a", "b"), 1)
+                batch = TensorDict({"observation": {"obs": torch.randn(4, 1)},
+                                    "policy_noise": torch.zeros(4, 1)}, [4])
+                with torch.no_grad():
+                    obs = learner.policy_norm.normalize(batch["observation", "obs"])
+                    action = learner.actor.distribution(obs).mean
+                    values = learner.critic.values(learner.critic(learner.critic_norm.normalize(batch["observation", "obs"]), action))
+                    reduced = values.min(-2).values if aggregation == "min" else values.mean(-2)
+                    distribution = learner.actor.distribution(obs)
+                    log_prob = distribution.log_prob(action).sum(-1, keepdim=True)
+                    expected = (learner.log_alpha.exp() * log_prob * learner.entropy_scale
+                                - reduced.sum(-1, keepdim=True)
+                                + 0.01 * (action / cfg.soft_bound).pow(6).sum(-1, keepdim=True)).mean()
+                metrics = learner._update_actor_batch(batch)
+                torch.testing.assert_close(metrics["actor/loss"], expected)
 
     def test_group_targets_and_losses(self):
         for kind in ("scalar", "c51", "classification"):

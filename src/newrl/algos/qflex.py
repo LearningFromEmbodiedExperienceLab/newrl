@@ -1,41 +1,47 @@
-"""Q-guided flow exploration, ported from LNSGroup/Qflex (Apache-2.0).
+"""SAC with Q-guided flow exploration, after LNSGroup/Qflex (Apache-2.0).
 
-The reference Gaussian maximizes Q without entropy regularization. Critics use
-CrossQ-style joint current/successor batch renormalization; their Bellman target
-uses the reference Gaussian, not the exploration flow. Policy improvement uses
-previous-update critic parameters with current critic normalization statistics.
-The flow fits detached endpoints constructed by action-gradient ascent at next
-observations. Only first derivatives are needed, and normalization is frozen
-while differentiating actions. Reference Euler sampling evaluates times 1/N,...,1
-and clips each velocity component to [-N,N]. Neither ascent nor integration
-projects actions.
+The critic, Gaussian actor, temperature, replay, reward/observation normalization
+and target networks are NewRL's validated SAC. Qflex's idea is added on top: a
+flow velocity field transports Gaussian samples toward higher Q. Each actor
+update draws a Gaussian sample a0, improves it by gradient ascent on the online
+critic to a*, and fits the flow by straight-line flow matching from a0 to a*.
+Actions are executed by Euler integration of the flow from a Gaussian sample
+(or from the mean when deterministic). Bellman targets keep SAC's target-actor
+Gaussian, so the critic evaluates the Gaussian while behavior follows the flow.
 
-Actions live in the box [-B,B]^d with B = action_bound, in the MDP's action
-units. The reference samples B*tanh(mean + std*noise), applied actions are
-clipped to the box, warmup samples it uniformly, and each ascent step is capped
-by the box diameter 2*B*sqrt(d). B=1 reproduces the official action handling.
-
-NewRL extensions: asymmetric observations, per-reward-group scalar critic heads,
-explicit terminal bootstrapping, replay/prior integration and CUDA capture.
-Deterministic playback integrates from the reference mean (zero latent noise).
+Ascent steps are scale-free: each step moves ascent_step_size * g / rms(|g|)
+in action units, where the root-mean-square gradient norm is taken over the
+batch, so states with steeper Q still move further. The total displacement of
+each sample is projected onto an L2 ball of radius max_displacement. The flow
+head starts at zero, so an untrained flow executes the Gaussian unchanged;
+flow=false recovers SAC. entropy=false removes the entropy bonus and the
+temperature update, as in the reference Qflex.
 """
 
 import copy
 import math
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import ClassVar, Literal, TYPE_CHECKING
 
 import torch
-from torch import nn
 from tensordict import TensorDict
+from torch import nn
 
 from newrl.algos.common.batch import group_width, stack_groups
 from newrl.algos.common.capture import CapturedUpdate
+from newrl.algos.common.modules import MLP, hold_out_net
+from newrl.algos.common.normalization import EmpiricalNormalization, RewardNormalization, step_reward_bound
 from newrl.algos.common.optimizer import build_optimizer
-from newrl.algos.common.replay import ReplayBuffer, sample_replay_mix
+from newrl.algos.common.policy_evaluation import (
+    CRITIC_AGGREGATIONS, CriticAggregation, aggregate_critics, n_step_return,
+)
 from newrl.algos.rollout import collect_rollout
+from newrl.algos.common.replay import ReplayBuffer, sample_replay_mix
 from newrl.utils.config import cs
 from newrl.utils.distributed import average_gradients
+
+if TYPE_CHECKING:
+    from newrl.env import StatefulEnvironment
 
 
 @dataclass
@@ -45,302 +51,562 @@ class QflexConfig:
     update_every: int = 4
     warmup_steps: int = 200
     buffer_steps: int = 2000
-    batch_size: int = 512
+    batch_size: int = 2048
+    n_steps: int = 3
     utd_ratio: int = 4
     gamma: float = 0.99
-    reward_scale: float = 1.0
-    lr: float = 3e-4
-    tau: float = 1.0
-    grad_step_size: float = 0.01
-    grad_step_num: int = 20
-    flow_steps: int = 20
-    action_bound: float = 2.0
-    hidden: tuple[int, ...] = (256, 256, 256)
+    lr: float = 5e-4
+    muon: bool = False
+    capture_critic_update: bool = True
+    capture_actor_update: bool = True
+    entropy: bool = True
+    alpha_lr: float = 5e-4
+    alpha_init: float = 0.004
+    target_entropy_sigma: float = 0.15
+    tau_actor: float = 0.02
+    tau_critic: float = 0.02
+    target_action_noise: float = 0.01
+    soft_bound: float = 2 * math.pi
+    max_grad_norm: float = 1.0
+    critic: Literal["scalar", "c51", "classification"] = "c51"
+    num_critics: int = 2
+    # Ensemble reduction for Bellman targets and for the actor/flow objective.
+    target_q_aggregation: CriticAggregation = "min"
+    policy_q_aggregation: CriticAggregation = "mean"
+    num_atoms: int = 101
+    v_range: tuple[float, float] = (-0.5, 5.0)
+    sigma_ratio: float = 0.75
+    actor_architecture: Literal["mlp", "residual"] = "mlp"
+    critic_architecture: Literal["mlp", "residual"] = "mlp"
+    actor_hidden: tuple[int, ...] = (384, 384)
+    critic_hidden: tuple[int, ...] = (512, 512)
+    # Q-guided flow exploration.
+    flow: bool = True
+    flow_architecture: Literal["mlp", "residual"] = "mlp"
+    flow_hidden: tuple[int, ...] = (384, 384)
+    flow_steps: int = 10
+    ascent_steps: int = 10
+    ascent_step_size: float = 0.05
+    max_displacement: float = 0.5
+    normalize_reward: bool = True
     policy_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
     critic_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
-    capture_updates: bool = False
     prior_data: str | None = None
     prior_data_ratio: float = 0.4
     prior_fraction: float = 1.0
     prior_fraction_seed: int = 0
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if min(self.update_every, self.warmup_steps, self.buffer_steps, self.batch_size,
-               self.utd_ratio, self.grad_step_num, self.flow_steps) < 1:
-            raise ValueError("Qflex sizes and iteration counts must be positive")
-        if not math.isfinite(self.action_bound) or self.action_bound <= 0:
-            raise ValueError("Qflex action bound must be finite and positive")
-        if not self.hidden or min(self.hidden) < 1:
-            raise ValueError("Qflex requires positive hidden widths")
-        if not 0 <= self.gamma < 1 or not 0 < self.tau <= 1:
+               self.n_steps, self.utd_ratio, self.num_critics, self.flow_steps, self.ascent_steps) < 1:
+            raise ValueError("Qflex sizes and update counts must be positive")
+        if self.n_steps > self.buffer_steps:
+            raise ValueError("n_steps cannot exceed buffer_steps")
+        if self.critic not in ("scalar", "c51", "classification"):
+            raise ValueError("Unknown Qflex critic")
+        if {self.target_q_aggregation, self.policy_q_aggregation} - set(CRITIC_AGGREGATIONS):
+            raise ValueError("Qflex critic aggregation must be min or mean")
+        if (self.num_atoms < 3 or len(self.v_range) != 2
+                or not all(math.isfinite(value) for value in self.v_range)
+                or self.v_range[0] >= self.v_range[1] or self.sigma_ratio <= 0):
+            raise ValueError("Invalid categorical critic support")
+        if not 0 <= self.gamma < 1 or not 0 < self.tau_actor <= 1 or not 0 < self.tau_critic <= 1:
             raise ValueError("Invalid Qflex discount or target update rate")
-        if any(not math.isfinite(x) or x <= 0 for x in (self.lr, self.grad_step_size, self.reward_scale)):
-            raise ValueError("Qflex learning rate, ascent step and reward scale must be positive")
+        if min(self.lr, self.alpha_lr, self.alpha_init, self.target_entropy_sigma,
+               self.soft_bound, self.max_grad_norm) <= 0 or self.target_action_noise < 0:
+            raise ValueError("Invalid Qflex optimization parameter")
+        if not all(math.isfinite(x) and x > 0 for x in (self.ascent_step_size, self.max_displacement)):
+            raise ValueError("Qflex ascent step size and displacement cap must be finite and positive")
+        for architecture, hidden in ((self.actor_architecture, self.actor_hidden),
+                                     (self.critic_architecture, self.critic_hidden),
+                                     (self.flow_architecture, self.flow_hidden)):
+            if architecture not in ("mlp", "residual"):
+                raise ValueError("Unknown Qflex network architecture")
+            if not hidden or min(hidden) < 1:
+                raise ValueError("Qflex networks require positive hidden widths")
+            if architecture == "residual" and len(set(hidden)) != 1:
+                raise ValueError("Residual Qflex hidden widths must be equal")
         if not 0 <= self.prior_data_ratio <= 1 or not 0 < self.prior_fraction <= 1:
-            raise ValueError("Invalid Qflex prior sampling settings")
+            raise ValueError("Invalid prior sampling ratio or fraction")
 
-    def build(self, env):
+    def build(self, env: "StatefulEnvironment") -> "Qflex":
         groups = tuple(env.mdp.rewards)
         if not groups:
-            raise ValueError("Qflex requires rewards")
-        return Qflex(self, group_width(env.mdp, self.policy_obs_keys),
-                     group_width(env.mdp, self.critic_obs_keys), env.action_dim,
-                     groups, env.num_envs, device=env.device)
+            raise ValueError("Qflex requires at least one reward group")
+        return Qflex(
+            self, group_width(env.mdp, self.policy_obs_keys),
+            group_width(env.mdp, self.critic_obs_keys), env.action_dim, groups,
+            env.num_envs, tuple(step_reward_bound(env.mdp.rewards[name]) for name in groups),
+            device=env.device,
+        )
 
 
 cs.store(QflexConfig.algo_id, QflexConfig(), group="algo")
 
 
-class BatchRenorm(nn.Module):
-    """Reference batch renormalization with explicit statistic updates.
+class ResidualBlock(nn.Module):
+    """AA SAC's unconditional RMS-normalized residual block."""
 
-    EMA estimates are zero-debiased, corrections are detached and enabled after
-    ten training calls. Use the reference's corrected-mean/variance formula,
-    including its epsilon placement. Inference never changes statistics.
-    """
-
-    def __init__(self, width: int):
+    def __init__(self, width: int) -> None:
         super().__init__()
-        self.weight = nn.Parameter(torch.ones(width))
-        self.bias = nn.Parameter(torch.zeros(width))
-        self.register_buffer("mean", torch.zeros(width))
-        self.register_buffer("variance", torch.ones(width))
-        self.register_buffer("mean_ema", torch.zeros(width))
-        self.register_buffer("variance_ema", torch.zeros(width))
-        self.register_buffer("count", torch.zeros((), dtype=torch.long))
+        self.norm = nn.RMSNorm(width)
+        self.layers = nn.Sequential(nn.Linear(width, width), nn.SiLU(),
+                                    nn.Linear(width, width), nn.SiLU())
 
-    def forward(self, x: torch.Tensor, *, update_stats: bool = False):
-        eps = 1e-5
-        if update_stats:
-            mean = x.mean(0)
-            variance = (x.square().mean(0) - mean.square()).clamp_min(eps)
-            r = ((variance + eps).sqrt() / (self.variance + eps).sqrt()).detach().clamp(1/3, 3)
-            d = ((mean - self.mean) / (self.variance + eps).sqrt()).detach().clamp(-5, 5)
-            warmed = self.count >= 10
-            norm_mean = torch.where(warmed, mean - d * variance.sqrt() / r, mean)
-            norm_var = torch.where(warmed, variance / r.square(), variance)
-            # Clone inference buffers above through arithmetic before updating them.
-            with torch.no_grad():
-                self.count.add_(1)
-                self.mean_ema.lerp_(mean.detach(), 0.01)
-                self.variance_ema.lerp_(variance.detach(), 0.01)
-                correction = 1 - 0.99 ** self.count
-                self.mean.copy_(self.mean_ema / correction)
-                self.variance.copy_(self.variance_ema / correction)
+    def forward(self, values: torch.Tensor) -> torch.Tensor:
+        return values + self.layers(self.norm(values))
+
+
+class ResidualBody(nn.Module):
+    """Input projection followed by AA-style blocks and final RMSNorm."""
+
+    def __init__(self, input_dim: int, hidden: tuple[int, ...], *, critic: bool) -> None:
+        super().__init__()
+        self.input = nn.Linear(input_dim, hidden[0])
+        self.input.weight._non_muon = True
+        self.blocks = nn.Sequential(*(ResidualBlock(hidden[0]) for _ in hidden))
+        self.norm = nn.RMSNorm(hidden[0])
+        # AA initializes the critic projection as well as both residual trunks;
+        # its actor input projection retains the framework default initialization.
+        modules = self.modules() if critic else self.blocks.modules()
+        for module in modules:
+            if isinstance(module, nn.Linear):
+                nn.init.orthogonal_(module.weight)
+                nn.init.zeros_(module.bias)
+
+    def forward(self, values: torch.Tensor) -> torch.Tensor:
+        return self.norm(self.blocks(self.input(values)))
+
+
+def _body(input_dim: int, hidden: tuple[int, ...], architecture: str, *, critic: bool) -> nn.Module:
+    if architecture == "residual":
+        return ResidualBody(input_dim, hidden, critic=critic)
+    return MLP((input_dim, *hidden), activation=nn.SiLU, first_non_muon=True)
+
+
+class Actor(nn.Module):
+    def __init__(self, obs_dim: int, action_dim: int, hidden: tuple[int, ...],
+                 architecture: str = "mlp") -> None:
+        super().__init__()
+        self.body = _body(obs_dim, hidden, architecture, critic=False)
+        self.head = nn.Linear(hidden[-1], 2 * action_dim)
+        self.head.weight._non_muon = True
+        nn.init.zeros_(self.head.weight)
+        nn.init.zeros_(self.head.bias)
+
+    def forward(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        mean, raw = self.head(self.body(obs)).chunk(2, dim=-1)
+        log_std = math.log(0.001) * (1 - torch.tanh(raw)) * 0.5
+        return mean, log_std.exp()
+
+    def distribution(self, obs: torch.Tensor) -> torch.distributions.Normal:
+        mean, std = self(obs)
+        return torch.distributions.Normal(mean, std, validate_args=False)
+
+
+class Flow(nn.Module):
+    """Velocity field v(obs, action, t). The zero head makes the initial flow the identity."""
+
+    def __init__(self, obs_dim: int, action_dim: int, hidden: tuple[int, ...],
+                 architecture: str = "mlp") -> None:
+        super().__init__()
+        self.body = _body(obs_dim + action_dim + 1, hidden, architecture, critic=False)
+        self.head = nn.Linear(hidden[-1], action_dim)
+        self.head.weight._non_muon = True
+        nn.init.zeros_(self.head.weight)
+        nn.init.zeros_(self.head.bias)
+
+    def forward(self, obs: torch.Tensor, action: torch.Tensor, time: torch.Tensor) -> torch.Tensor:
+        return self.head(self.body(torch.cat((obs, action, time), dim=-1)))
+
+    def integrate(self, obs: torch.Tensor, initial: torch.Tensor, steps: int) -> torch.Tensor:
+        """Euler integration over t in [0, 1] from the left endpoint of each interval."""
+        action = initial
+        for step in range(steps):
+            time = torch.full_like(action[..., :1], step / steps)
+            action = action + self(obs, action, time) / steps
+        return action
+
+
+class Critic(nn.Module):
+    def __init__(self, cfg: QflexConfig, obs_dim: int, action_dim: int, groups: int) -> None:
+        super().__init__()
+        self.kind, self.groups, self.num_critics = cfg.critic, groups, cfg.num_critics
+        self.atoms = 1 if cfg.critic == "scalar" else cfg.num_atoms
+        self.sigma_ratio = cfg.sigma_ratio
+        self.target_aggregation = cfg.target_q_aggregation
+        self.register_buffer("support", torch.linspace(*cfg.v_range, cfg.num_atoms))
+        self.nets = nn.ModuleList([
+            nn.Sequential(_body(obs_dim + action_dim, cfg.critic_hidden, cfg.critic_architecture, critic=True),
+                          nn.Linear(cfg.critic_hidden[-1], groups * self.atoms))
+            for _ in range(cfg.num_critics)
+        ])
+        for net in self.nets:
+            net[-1].weight._non_muon = True
+            if cfg.critic_architecture == "residual":
+                nn.init.orthogonal_(net[-1].weight)
+                nn.init.zeros_(net[-1].bias)
+
+    def forward(self, obs: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
+        inputs = torch.cat((obs, action), dim=-1)
+        return torch.stack([
+            net(inputs).reshape(*inputs.shape[:-1], self.groups, self.atoms)
+            for net in self.nets
+        ], dim=-3)
+
+    def values(self, predictions: torch.Tensor) -> torch.Tensor:
+        if self.kind == "scalar":
+            return predictions.squeeze(-1)
+        return (predictions.softmax(-1) * self.support).sum(-1)
+
+    def target(self, predictions: torch.Tensor, reward: torch.Tensor, discount: torch.Tensor) -> torch.Tensor:
+        if self.kind != "c51":
+            target = reward + discount * aggregate_critics(self.values(predictions), self.target_aggregation)
+            if self.kind == "scalar":
+                return target
+            z = self.support
+            sigma = (z[1] - z[0]) * self.sigma_ratio
+            center = target.clamp(z[0], z[-1]).unsqueeze(-1)
+            upper = torch.erf((z + (z[1] - z[0]) / 2 - center) / (sigma * math.sqrt(2)))
+            lower = torch.erf((z - (z[1] - z[0]) / 2 - center) / (sigma * math.sqrt(2)))
+            probs = (upper - lower).clamp_min(0)
+            return probs / probs.sum(-1, keepdim=True).clamp_min(1e-8)
+
+        if self.target_aggregation == "min":
+            # Project the distribution of the critic with the smallest mean.
+            indices = self.values(predictions).argmin(dim=-2)
+            selected = predictions.gather(
+                -3, indices.unsqueeze(-2).unsqueeze(-1).expand(-1, 1, -1, self.atoms)
+            ).squeeze(-3).softmax(-1)
         else:
-            norm_mean, norm_var = self.mean, self.variance
-        return (x - norm_mean) * torch.rsqrt(norm_var + eps) * self.weight + self.bias
+            # The equal-weight mixture has the ensemble's mean value.
+            selected = predictions.softmax(-1).mean(-3)
+        z = self.support
+        locations = ((reward.unsqueeze(-1) + discount.unsqueeze(-1) * z).clamp(z[0], z[-1])
+                     - z[0]) / (z[1] - z[0])
+        lower = locations.floor().long().clamp(0, self.atoms - 1)
+        upper = (lower + 1).clamp(max=self.atoms - 1)
+        fraction = locations - lower
+        target = torch.zeros_like(selected)
+        target.scatter_add_(-1, lower, selected * (1 - fraction))
+        target.scatter_add_(-1, upper, selected * fraction)
+        return target
 
-
-class RenormMLP(nn.Module):
-    def __init__(self, inputs: int, outputs: int, hidden: tuple[int, ...]):
-        super().__init__()
-        widths = (inputs, *hidden)
-        self.norms = nn.ModuleList(BatchRenorm(width) for width in widths)
-        self.layers = nn.ModuleList(nn.Linear(a, b) for a, b in zip(widths[:-1], widths[1:]))
-        self.head = nn.Linear(widths[-1], outputs)
-
-    def forward(self, x, *, update_stats=False):
-        x = self.norms[0](x, update_stats=update_stats)
-        for layer, norm in zip(self.layers, self.norms[1:]):
-            x = norm(torch.relu(layer(x)), update_stats=update_stats)
-        return self.head(x)
-
-
-class ReferencePolicy(nn.Module):
-    def __init__(self, inputs, actions, hidden, *, bound: float):
-        super().__init__()
-        self.bound = bound
-        self.net = RenormMLP(inputs, 2 * actions, hidden)
-
-    def forward(self, obs, noise, *, update_stats=False):
-        mean, log_std = self.net(obs, update_stats=update_stats).chunk(2, -1)
-        return self.bound * (mean + log_std.clamp(-20, 2).exp() * noise).tanh()
-
-
-class Critics(nn.Module):
-    def __init__(self, inputs, actions, groups, hidden):
-        super().__init__()
-        self.nets = nn.ModuleList(RenormMLP(inputs + actions, groups, hidden) for _ in range(2))
-
-    def forward(self, obs, action, *, update_stats=False):
-        x = torch.cat((obs, action), -1)
-        return torch.stack([net(x, update_stats=update_stats) for net in self.nets], dim=-2)
+    def loss(self, predictions: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        if self.kind == "scalar":
+            return (predictions.squeeze(-1) - target.unsqueeze(-2)).square().sum((-1, -2)).mean()
+        return -(target.unsqueeze(-3) * predictions.log_softmax(-1)).sum((-1, -2, -3)).mean()
 
 
 class Qflex(nn.Module):
-    def __init__(self, cfg: QflexConfig, policy_dim: int, critic_dim: int,
-                 action_dim: int, reward_groups: tuple[str, ...], num_envs: int,
-                 device: torch.device | str = "cpu"):
+    def __init__(self, cfg: QflexConfig, policy_dim: int, critic_dim: int, action_dim: int,
+                 reward_groups: tuple[str, ...], num_envs: int,
+                 reward_bounds: tuple[float, ...] | None = None,
+                 device: torch.device | str = "cpu") -> None:
         super().__init__()
         self.cfg, self.reward_groups, self.num_envs = cfg, reward_groups, num_envs
-        self.policy_dim, self.critic_dim, self.action_dim = policy_dim, critic_dim, action_dim
-        self.reference = ReferencePolicy(policy_dim, action_dim, cfg.hidden, bound=cfg.action_bound)
-        self.critic = Critics(critic_dim, action_dim, len(reward_groups), cfg.hidden)
+        self.action_dim = action_dim
+        self.actor = Actor(policy_dim, action_dim, cfg.actor_hidden, cfg.actor_architecture)
+        self.critic = Critic(cfg, critic_dim, action_dim, len(reward_groups))
+        self.flow = Flow(policy_dim, action_dim, cfg.flow_hidden, cfg.flow_architecture)
+        self.actor_target = copy.deepcopy(self.actor).requires_grad_(False)
         self.critic_target = copy.deepcopy(self.critic).requires_grad_(False)
-        self.flow = RenormMLP(policy_dim + action_dim + 1, action_dim, cfg.hidden)
-        self.register_buffer("updates", torch.zeros((), dtype=torch.long))
+        self.policy_norm = EmpiricalNormalization(policy_dim)
+        self.critic_norm = EmpiricalNormalization(critic_dim)
+        bounds = reward_bounds if reward_bounds is not None else (1.0,) * len(reward_groups)
+        if len(bounds) != len(reward_groups):
+            raise ValueError("Reward bounds must match reward groups")
+        self.return_norm = nn.ModuleList(
+            RewardNormalization(cfg.gamma, bound) for bound in bounds
+        ) if cfg.normalize_reward else nn.ModuleList()
+        self.log_alpha = nn.Parameter(torch.tensor(math.log(cfg.alpha_init)))
         self.to(device)
-        capture = cfg.capture_updates and self.device.type == "cuda"
-        self.critic_optimizer = build_optimizer(self.critic, lr=cfg.lr, kind="adam", adam_betas=(0.5, 0.999), capturable=capture)
-        self.reference_optimizer = build_optimizer(self.reference, lr=cfg.lr, kind="adam", adam_betas=(0.5, 0.999), capturable=capture)
-        self.flow_optimizer = build_optimizer(self.flow, lr=cfg.lr, kind="adam", adam_betas=(0.5, 0.999), capturable=capture)
-        self._critic_update = CapturedUpdate(self._update_critic, self, self.critic_optimizer, capture, label="Qflex critic")
-        self._reference_update = CapturedUpdate(self._update_reference, self, self.reference_optimizer, capture, label="Qflex reference")
-        self._flow_update = CapturedUpdate(self._update_flow, self, self.flow_optimizer, capture, label="Qflex flow")
-        self.replay = self.prior = None
-        self._warming_up = False
+        capture_critic = cfg.capture_critic_update and self.device.type == "cuda"
+        capture_actor = cfg.capture_actor_update and self.device.type == "cuda"
+        optimizer_kind = "muon" if cfg.muon else "adamw"
+        self.actor_optimizer = build_optimizer(self.actor, lr=cfg.lr, kind=optimizer_kind, capturable=capture_actor)
+        self.critic_optimizer = build_optimizer(self.critic, lr=cfg.lr, kind=optimizer_kind, capturable=capture_critic)
+        self.flow_optimizer = build_optimizer(self.flow, lr=cfg.lr, kind=optimizer_kind, capturable=capture_actor)
+        self.alpha_optimizer = torch.optim.Adam([self.log_alpha], lr=cfg.alpha_lr, capturable=capture_actor)
+        self.target_entropy = 0.5 * action_dim * math.log(
+            2 * math.pi * math.e * cfg.target_entropy_sigma ** 2
+        )
+        self.entropy_scale = 1 / math.sqrt(action_dim)
+        self.replay = None
+        self.prior = None
+        self._critic_update = CapturedUpdate(
+            self._update_critic_batch, self, self.critic_optimizer, capture_critic, label="Qflex critic",
+        )
+        actor_optimizers = [self.actor_optimizer]
+        if cfg.entropy:
+            actor_optimizers.append(self.alpha_optimizer)
+        if cfg.flow:
+            actor_optimizers.append(self.flow_optimizer)
+        self._actor_update = CapturedUpdate(
+            self._update_actor_batch, self, actor_optimizers, capture_actor, label="Qflex actor/flow",
+        )
 
     @property
-    def device(self):
-        return self.updates.device
+    def device(self) -> torch.device:
+        return self.log_alpha.device
 
-    def training_state_dict(self):
-        return {"policy": self.state_dict(), **{name + "_optimizer": getattr(self, name + "_optimizer").state_dict()
-                                               for name in ("critic", "reference", "flow")}}
+    def _alpha(self) -> torch.Tensor:
+        """Detached entropy temperature; zero when entropy regularization is disabled."""
+        alpha = self.log_alpha.exp().detach()
+        return alpha if self.cfg.entropy else torch.zeros_like(alpha)
 
-    def load_training_state_dict(self, state):
+    def training_state_dict(self) -> dict:
+        return {"policy": self.state_dict(), "actor_optimizer": self.actor_optimizer.state_dict(),
+                "critic_optimizer": self.critic_optimizer.state_dict(),
+                "flow_optimizer": self.flow_optimizer.state_dict(),
+                "alpha_optimizer": self.alpha_optimizer.state_dict()}
+
+    def load_training_state_dict(self, state: dict) -> None:
         self.load_state_dict(state["policy"])
-        for name in ("critic", "reference", "flow"):
-            getattr(self, name + "_optimizer").load_state_dict(state[name + "_optimizer"])
-            getattr(self, "_" + name + "_update").reset()
-
-    def _integrate(self, obs, initial):
-        action = initial
-        for i in range(self.cfg.flow_steps):
-            time = torch.full_like(action[..., :1], (i + 1) / self.cfg.flow_steps)
-            velocity = self.flow(torch.cat((obs, action, time), -1))
-            action = action + velocity.clamp(-self.cfg.flow_steps, self.cfg.flow_steps) / self.cfg.flow_steps
-        return action
+        self.actor_optimizer.load_state_dict(state["actor_optimizer"])
+        self.critic_optimizer.load_state_dict(state["critic_optimizer"])
+        self.flow_optimizer.load_state_dict(state["flow_optimizer"])
+        self.alpha_optimizer.load_state_dict(state["alpha_optimizer"])
+        self._critic_update.reset()
+        self._actor_update.reset()
 
     @torch.no_grad()
-    def act(self, tensordict, *, deterministic=False):
+    def act(self, tensordict: TensorDict, *, deterministic: bool = False) -> TensorDict:
         obs = stack_groups(tensordict["observation"], self.cfg.policy_obs_keys)
-        shape = (*obs.shape[:-1], self.action_dim)
-        bound = self.cfg.action_bound
-        if self._warming_up:
-            tensordict["action"] = torch.empty(shape, device=self.device).uniform_(-bound, bound)
-            return tensordict
-        noise = torch.zeros(shape, device=self.device) if deterministic else torch.randn(shape, device=self.device)
-        initial = self.reference(obs, noise)
-        flow_action = self._integrate(obs, initial)
-        # Reference exp_prob is zero initially and becomes one after the first update.
-        action = torch.where(self.updates > 0, flow_action, initial)
-        tensordict["action"] = action.clamp(-bound, bound)
+        normalized = self.policy_norm.normalize(obs)
+        distribution = self.actor.distribution(normalized)
+        action = distribution.mean if deterministic else distribution.sample()
+        if self.cfg.flow:
+            action = self.flow.integrate(normalized, action, self.cfg.flow_steps)
+        tensordict["action"] = action
         return tensordict
 
     @torch.no_grad()
-    def collect(self, env, steps, carry):
+    def collect(self, env: "StatefulEnvironment", steps: int, carry: TensorDict) -> tuple[TensorDict, TensorDict]:
         if self.replay is None:
             self.replay = ReplayBuffer(self.cfg.buffer_steps, self.num_envs, self.device)
             if self.cfg.prior_data is not None:
                 self.prior = ReplayBuffer.from_rollout(self.cfg.prior_data)
                 data = self.prior.storage
                 if data["action"].shape[-1] != self.action_dim:
-                    raise ValueError("Prior action dimension does not match Qflex")
+                    raise ValueError("Prior action dimensions do not match the environment")
                 for key in ("observation", ("next", "observation")):
-                    if (stack_groups(data[key], self.cfg.policy_obs_keys).shape[-1] != self.policy_dim
-                            or stack_groups(data[key], self.cfg.critic_obs_keys).shape[-1] != self.critic_dim):
-                        raise ValueError("Prior observation dimensions do not match Qflex")
+                    obs = data[key]
+                    if stack_groups(obs, self.cfg.policy_obs_keys).shape[-1] != self.policy_norm.sum.numel():
+                        raise ValueError("Prior policy observation dimensions do not match the environment")
+                    if stack_groups(obs, self.cfg.critic_obs_keys).shape[-1] != self.critic_norm.sum.numel():
+                        raise ValueError("Prior critic observation dimensions do not match the environment")
                 if set(data["next", "reward"].keys()) != set(self.reward_groups):
-                    raise ValueError("Prior reward groups do not match Qflex")
+                    raise ValueError("Prior reward groups do not match the environment")
                 self.prior.subsample_envs(self.cfg.prior_fraction, self.cfg.prior_fraction_seed)
-                self.prior.compute_return(self.cfg.gamma, lambda rewards: torch.cat([
-                    rewards[key].sum(-1, keepdim=True) for key in self.reward_groups
-                ], -1))
+                self.prior.compute_return(
+                    self.cfg.gamma,
+                    lambda rewards: torch.cat([
+                        rewards[key].sum(-1, keepdim=True) for key in self.reward_groups
+                    ], -1),
+                )
                 self.prior.to(self.device)
-        return collect_rollout(env, self, steps, carry)
+        batch, carry = collect_rollout(env, self, steps, carry)
+        self.policy_norm.update(stack_groups(batch["observation"], self.cfg.policy_obs_keys), distributed=True)
+        self.critic_norm.update(stack_groups(batch["observation"], self.cfg.critic_obs_keys), distributed=True)
+        if self.cfg.normalize_reward:
+            done = batch["next", "done"]
+            for name, normalizer in zip(self.reward_groups, self.return_norm, strict=True):
+                normalizer.update(
+                    batch["next", "reward", name].sum(-1, keepdim=True), done, distributed=True,
+                )
+        return batch, carry
 
-    def warmup(self, env, carry):
-        # Keep the collector/reset lifecycle while sampling the action box uniformly.
-        self._warming_up = True
-        try:
-            return self.collect(env, self.cfg.warmup_steps, carry)
-        finally:
-            self._warming_up = False
+    def warmup(self, env: "StatefulEnvironment", carry: TensorDict) -> tuple[TensorDict, TensorDict]:
+        return self.collect(env, max(self.cfg.warmup_steps, self.cfg.n_steps), carry)
 
     @torch.no_grad()
-    def record(self, transition):
-        self.replay.add(transition.select("observation", "action", ("mdp_state", "episode_step"),
-                        ("next", "observation"), ("next", "reward"), ("next", "terminated"), ("next", "done")))
+    def record(self, transition: TensorDict) -> TensorDict:
+        self.replay.add(transition.select(
+            "observation", "action", ("mdp_state", "episode_step"),
+            ("next", "observation"), ("next", "reward"), ("next", "terminated"), ("next", "done"),
+        ))
         return transition.exclude("physical_state", ("next", "physical_state"))
 
-    def _update_critic(self, batch):
+    def _update(self) -> dict[str, torch.Tensor]:
         cfg = self.cfg
+        batch, _ = sample_replay_mix(self.replay, self.prior, cfg.batch_size, cfg.prior_data_ratio, cfg.n_steps)
+        noise_shape = (cfg.batch_size, self.action_dim)
+        batch["target_action_noise"] = torch.randn(noise_shape, device=self.device).unsqueeze(1).expand(-1, cfg.n_steps, -1)
+        batch["target_smoothing_noise"] = torch.randn(noise_shape, device=self.device).unsqueeze(1).expand(-1, cfg.n_steps, -1)
+        return dict(self._critic_update(batch).items())
+
+    def _reward_scale(self) -> torch.Tensor:
+        if not self.cfg.normalize_reward:
+            return torch.ones(len(self.reward_groups), device=self.device)
+        return torch.stack([normalizer.scale() for normalizer in self.return_norm])
+
+    def _policy_value(self, critic_obs: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
+        """Normalized per-group values of the online critic, ensemble-reduced: [batch, groups]."""
+        return aggregate_critics(self.critic.values(self.critic(critic_obs, action)), self.cfg.policy_q_aggregation)
+
+    def _update_critic_batch(self, batch: TensorDict) -> TensorDict:
+        cfg = self.cfg
+        scale = self._reward_scale()
+        reward = torch.cat([
+            batch["next", "reward", key].sum(-1, keepdim=True) for key in self.reward_groups
+        ], -1) / scale * (1 - cfg.gamma)
+        reward, discount, index = n_step_return(
+            reward, batch["next", "terminated"], batch["next", "done"], batch["valid"],
+            gamma=cfg.gamma,
+        )
+        rows = torch.arange(cfg.batch_size, device=self.device)
+        last = batch[rows, index]
+        obs = self.critic_norm.normalize(stack_groups(batch["observation"][:, 0], cfg.critic_obs_keys))
+        policy_next = self.policy_norm.normalize(stack_groups(last["next", "observation"], cfg.policy_obs_keys))
+        critic_next = self.critic_norm.normalize(stack_groups(last["next", "observation"], cfg.critic_obs_keys))
         with torch.no_grad():
-            next_action = self.reference(batch["policy_next"], batch["noise"])
-        predictions = self.critic(torch.cat((batch["critic_obs"], batch["critic_next"])),
-                                  torch.cat((batch["action"], next_action)), update_stats=True)
-        current, successor = predictions.chunk(2, 0)
-        target = batch["reward"] * cfg.reward_scale + cfg.gamma * (~batch["terminated"]) * successor.detach().min(-2).values
-        loss = (current - target.unsqueeze(-2)).square().mean((0, 2)).sum()
+            distribution = self.actor_target.distribution(policy_next)
+            action_next = distribution.mean + distribution.stddev * batch["target_action_noise"][:, 0]
+            log_prob = distribution.log_prob(action_next).sum(-1, keepdim=True)
+            entropy = -self._alpha() * log_prob * self.entropy_scale / len(self.reward_groups)
+            noise = batch["target_smoothing_noise"][:, 0].clamp(-3, 3) * cfg.target_action_noise
+            predictions = self.critic_target(critic_next, action_next + noise)
+            target = self.critic_target.target(predictions, reward + discount * entropy, discount)
+        predictions = self.critic(obs, batch["action"][:, 0])
+        loss_q = self.critic.loss(predictions, target)
         self.critic_optimizer.zero_grad(set_to_none=True)
-        loss.backward()
+        loss_q.backward()
         average_gradients(self.critic.parameters())
+        critic_grad = nn.utils.clip_grad_norm_(self.critic.parameters(), cfg.max_grad_norm)
         self.critic_optimizer.step()
         with torch.no_grad():
-            for source, target_buffer in zip(self.critic.buffers(), self.critic_target.buffers(), strict=True):
-                target_buffer.copy_(source)
-        return TensorDict({"critic/loss": loss.detach()}, [])
+            for source, target_param in zip(self.critic.parameters(), self.critic_target.parameters(), strict=True):
+                target_param.lerp_(source, cfg.tau_critic)
+            # Raw reward units times 1 - gamma, summed over groups: [batch, critics].
+            value = (self.critic.values(predictions) * scale).sum(-1)
+            # Average over critics as well as terminated rows, matching value_mean.
+            terminated = batch["next", "terminated"][:, 0].to(dtype=value.dtype).expand_as(value)
+            value_terminated = (value * terminated).sum() / terminated.sum().clamp_min(1)
+        return TensorDict({
+            "critic/loss": loss_q.detach(),
+            "critic/value_mean": value.mean(),
+            "critic/value_terminated": value_terminated,
+            "critic/grad_norm": critic_grad,
+            "reward/scale": scale.mean(),
+        }, batch_size=[])
 
-    def _update_reference(self, batch):
-        action = self.reference(batch["policy_obs"], batch["noise"], update_stats=True)
-        loss = -self.critic_target(batch["critic_obs"], action).min(-2).values.sum(-1).mean()
-        self.reference_optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        average_gradients(self.reference.parameters())
-        self.reference_optimizer.step()
-        return TensorDict({"reference/loss": loss.detach()}, [])
+    def _improve_actions(self, critic_obs: torch.Tensor, initial: torch.Tensor) -> torch.Tensor:
+        """Scale-free gradient ascent on the actor objective, projected to max_displacement.
 
-    def _improve_actions(self, obs, initial):
-        action = initial.detach()
-        max_update = 2 * self.cfg.action_bound * math.sqrt(self.action_dim)
-        for _ in range(self.cfg.grad_step_num):
+        Call with critic parameters held out; gradients flow only to the actions.
+        """
+        cfg = self.cfg
+        initial = initial.detach()
+        action = initial
+        for _ in range(cfg.ascent_steps):
             action = action.detach().requires_grad_(True)
-            value = self.critic_target(obs, action).min(-2).values.sum()
+            value = self._policy_value(critic_obs, action).sum()
             gradient, = torch.autograd.grad(value, action)
-            step = (max_update / (gradient.norm(dim=-1, keepdim=True) + 1e-6)).clamp_max(self.cfg.grad_step_size)
-            action = action + step * gradient
+            rms = gradient.square().sum(-1).mean().sqrt().clamp_min(1e-12)
+            displacement = action.detach() + cfg.ascent_step_size * gradient / rms - initial
+            norm = displacement.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+            action = initial + displacement * (cfg.max_displacement / norm).clamp_max(1)
         return action.detach()
 
-    def _update_flow(self, batch):
+    def _update_actor(self, *, diagnostics: bool = False) -> dict[str, torch.Tensor]:
+        cfg = self.cfg
+        batch, online_count = sample_replay_mix(self.replay, self.prior, cfg.batch_size, cfg.prior_data_ratio, 1)
+        batch = batch[:, 0]
+        batch["policy_noise"] = torch.randn(cfg.batch_size, self.action_dim, device=self.device)
+        batch["flow_time"] = torch.rand(cfg.batch_size, 1, device=self.device)
+        result = self._actor_update(batch)
+        metrics = {key: value for key, value in result.items() if key != "executed_action"}
+        if diagnostics and self.prior is not None and online_count < cfg.batch_size:
+            with torch.no_grad():
+                critic_obs = self.critic_norm.normalize(stack_groups(batch["observation"], cfg.critic_obs_keys))
+                # Evaluate the executed policy: the flow transport of the Gaussian sample.
+                action = result["executed_action"]
+                group_q = self._policy_value(critic_obs[online_count:], action[online_count:])
+                # Raw reward units times 1 - gamma, like the critic value logs.
+                returns = batch["return_to_go"][online_count:] * (1 - cfg.gamma)
+                complete = batch["return_complete"][online_count:].float()
+                advantage = group_q * self._reward_scale() - returns
+                denominator = complete.sum().clamp_min(1)
+                metrics["prior/return_complete_fraction"] = complete.mean()
+                metrics["prior/online_advantage"] = (advantage.sum(-1, keepdim=True) * complete).sum() / denominator
+                for index, name in enumerate(self.reward_groups):
+                    metrics[f"prior/online_advantage/{name}"] = (
+                        advantage[:, index:index + 1] * complete
+                    ).sum() / denominator
+        return metrics
+
+    def _update_actor_batch(self, batch: TensorDict) -> TensorDict:
+        cfg = self.cfg
+        policy_obs = self.policy_norm.normalize(stack_groups(batch["observation"], cfg.policy_obs_keys))
+        critic_obs = self.critic_norm.normalize(stack_groups(batch["observation"], cfg.critic_obs_keys))
+        distribution = self.actor.distribution(policy_obs)
+        action = distribution.mean + distribution.stddev * batch["policy_noise"]
+        log_prob = distribution.log_prob(action).sum(-1, keepdim=True)
+        entropy = distribution.entropy().sum(-1, keepdim=True).mean()
+        with hold_out_net(self.critic):
+            values = self._policy_value(critic_obs, action).sum(-1, keepdim=True)
+            mean = distribution.mean
+            loss = (self._alpha() * log_prob * self.entropy_scale - values
+                    + 0.01 * (mean / cfg.soft_bound).pow(6).sum(-1, keepdim=True)).mean()
+            self.actor_optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            average_gradients(self.actor.parameters())
+            actor_grad = nn.utils.clip_grad_norm_(self.actor.parameters(), cfg.max_grad_norm)
+            self.actor_optimizer.step()
+            metrics = {"actor/loss": loss.detach(), "actor/alpha": self._alpha(),
+                       "actor/entropy": entropy.detach(), "actor/grad_norm": actor_grad}
+            if cfg.flow:
+                # The flow transports the same pre-update Gaussian sample.
+                metrics.update(self._update_flow(policy_obs, critic_obs, action.detach(), batch["flow_time"]))
+            else:
+                metrics["executed_action"] = action.detach()
+        if cfg.entropy:
+            alpha_loss = -(self.log_alpha.exp() * (log_prob.detach() + self.target_entropy)).mean()
+            self.alpha_optimizer.zero_grad(set_to_none=True)
+            alpha_loss.backward()
+            average_gradients([self.log_alpha])
+            self.alpha_optimizer.step()
         with torch.no_grad():
-            initial = self.reference(batch["policy_next"], batch["noise"])
-        endpoint = self._improve_actions(batch["critic_next"], initial)
-        time = batch["time"]
-        interpolated = initial.lerp(endpoint, time)
-        velocity = self.flow(torch.cat((batch["policy_next"], interpolated, time), -1), update_stats=True)
-        loss = (velocity - (endpoint - initial)).square().mean()
+            for source, target_param in zip(self.actor.parameters(), self.actor_target.parameters(), strict=True):
+                target_param.lerp_(source, cfg.tau_actor)
+        return TensorDict(metrics, batch_size=[])
+
+    def _update_flow(self, policy_obs: torch.Tensor, critic_obs: torch.Tensor,
+                     initial: torch.Tensor, time: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Fit straight-line flow matching from Gaussian samples to their ascent endpoints."""
+        cfg = self.cfg
+        policy_obs = policy_obs.detach()
+        endpoint = self._improve_actions(critic_obs, initial)
+        velocity = self.flow(policy_obs, initial.lerp(endpoint, time), time)
+        loss = (velocity - (endpoint - initial)).square().sum(-1).mean()
         self.flow_optimizer.zero_grad(set_to_none=True)
         loss.backward()
         average_gradients(self.flow.parameters())
+        flow_grad = nn.utils.clip_grad_norm_(self.flow.parameters(), cfg.max_grad_norm)
         self.flow_optimizer.step()
         with torch.no_grad():
-            gain = (self.critic_target(batch["critic_next"], endpoint).min(-2).values
-                    - self.critic_target(batch["critic_next"], initial).min(-2).values).sum(-1).mean()
-            for source, target in zip(self.critic.parameters(), self.critic_target.parameters(), strict=True):
-                target.lerp_(source, self.cfg.tau)
-            self.updates.add_(1)
-        return TensorDict({"flow/loss": loss.detach(), "flow/q_gain": gain,
-                           "flow/displacement": (endpoint - initial).norm(dim=-1).mean()}, [])
+            sample = self.flow.integrate(policy_obs, initial, cfg.flow_steps)
+            scale = self._reward_scale()
 
-    def train_op(self, batch):
-        cfg = self.cfg
-        for _ in range(cfg.update_every * cfg.utd_ratio):
-            rows, _ = sample_replay_mix(self.replay, self.prior, cfg.batch_size, cfg.prior_data_ratio, 1)
-            rows = rows[:, 0]
-            inputs = TensorDict({
-                "policy_obs": stack_groups(rows["observation"], cfg.policy_obs_keys),
-                "policy_next": stack_groups(rows["next", "observation"], cfg.policy_obs_keys),
-                "critic_obs": stack_groups(rows["observation"], cfg.critic_obs_keys),
-                "critic_next": stack_groups(rows["next", "observation"], cfg.critic_obs_keys),
-                "action": rows["action"], "terminated": rows["next", "terminated"],
-                "reward": torch.cat([rows["next", "reward", key].sum(-1, keepdim=True) for key in self.reward_groups], -1),
-                "noise": torch.randn(cfg.batch_size, self.action_dim, device=self.device),
-                "time": torch.rand(cfg.batch_size, 1, device=self.device),
-            }, [cfg.batch_size])
-            metrics = dict(self._critic_update(inputs).items())
-            metrics.update(dict(self._reference_update(inputs).items()))
-            metrics.update(dict(self._flow_update(inputs).items()))
+            def logged(action: torch.Tensor) -> torch.Tensor:
+                # Raw reward units times 1 - gamma, summed over groups.
+                return (self._policy_value(critic_obs, action) * scale).sum(-1)
+
+            base = logged(initial)
+            return {
+                "flow/loss": loss.detach(), "flow/grad_norm": flow_grad,
+                "flow/ascent_gain": (logged(endpoint) - base).mean(),
+                "flow/ascent_displacement": (endpoint - initial).norm(dim=-1).mean(),
+                "flow/sample_gain": (logged(sample) - base).mean(),
+                "flow/sample_displacement": (sample - initial).norm(dim=-1).mean(),
+                "executed_action": sample,
+            }
+
+    def train_op(self, batch: TensorDict) -> dict[str, float]:
+        for _ in range(self.cfg.update_every * self.cfg.utd_ratio):
+            metrics = self._update()
+        for iteration in range(self.cfg.update_every):
+            metrics.update(self._update_actor(diagnostics=iteration == self.cfg.update_every - 1))
         values = torch.stack(tuple(metrics.values())).cpu().tolist()
         return {**dict(zip(metrics, values, strict=True)), "replay/steps": float(self.replay.filled)}

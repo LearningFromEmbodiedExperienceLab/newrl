@@ -56,10 +56,18 @@ Select online SAC with `algo=sac`. Set `algo.critic=scalar`, `c51`, or
 one value head per reward group. Replay stores raw rewards. Training scales
 each group by the SuperMimic return-std normalizer (MDP positive term bounds
 as the max-return safeguard), then by `1 - gamma`. Set
-`algo.normalize_reward=false` to skip the return-std scale. Configure the
+`algo.normalize_reward=false` to skip the return-std scale. Logged values
+(`critic/value_mean`, `critic/value_terminated`, prior advantages) undo the
+return-std scale and keep the `1 - gamma` factor: they read as discounted
+average raw reward per step, comparable across runs and with Qflex. Configure the
 categorical support with `algo.v_range` and `algo.num_atoms`. Replay stores
 `algo.buffer_steps` control steps per world and samples windows of
 `algo.n_steps` transitions.
+`algo.target_q_aggregation` (default `min`) reduces the critic ensemble in
+Bellman targets; `algo.policy_q_aggregation` (default `mean`) reduces it in the
+actor objective and prior diagnostics. Each accepts `min` or `mean`. With C51,
+`min` projects the distribution of the critic with the smallest mean, and `mean`
+projects the equal-weight mixture of the critics' distributions.
 Set `algo.muon=true` to use Muon for hidden weight matrices in both the actor
 and critic, with AdamW for input/output weights, biases, and normalization.
 Set `algo.capture_critic_update=true` and `algo.capture_actor_update=true`
@@ -72,35 +80,47 @@ Select Q-guided flow exploration with `algo=qflex`:
 newrl train task=AS2WLocoFlat algo=qflex
 ```
 
-Qflex trains a reference Gaussian, twin scalar critics with one head per reward
-group, and a flow exploration policy. The critics use joint current/successor
-batch renormalization and one-step returns. The reference Gaussian maximizes Q
-without an entropy bonus; the flow fits actions improved by Q-gradient ascent.
-Rewards use `algo.reward_scale` (default 1), without SAC's `1 - gamma` scaling.
-`algo.grad_step_num` and `algo.grad_step_size` control ascent; `algo.flow_steps`
-controls Euler sampling. Actions live in the box `[-B,B]` per channel with
-`B = algo.action_bound` (default 2.0, in MDP action units): the reference
-Gaussian is `B * tanh(...)`, applied flow actions are clipped to the box, warmup
-samples it uniformly, and each ascent step is capped by the box diameter.
-`algo.action_bound=1` reproduces the official action handling. Choose the bound
-per task; the trained G1 SAC policy keeps 99.9% of action components below 2.2.
-Replay stores the clipped action actually passed to the environment.
-Deterministic playback uses zero Gaussian noise followed by flow integration,
-rather than the reference implementation's fixed random sample.
+Qflex is NewRL's SAC with Q-guided flow exploration added. The critic,
+Gaussian actor, temperature, target networks, n-step replay, reward and
+observation normalization, value logging, Muon, capture options and prior data
+are SAC's, with the same defaults and option names. A flow velocity field then
+transports each Gaussian sample toward higher Q:
 
-`algo.update_every * algo.utd_ratio` complete updates run per collection block.
-Each update trains all three networks on the same minibatch. Set
-`algo.capture_updates=true` to capture the critic, reference, and flow update
-stages separately; replay sampling and random input generation stay outside the
-graphs. The normalization warmup counters remain GPU tensors during replay.
-Qflex supports the same `prior_data`, `prior_data_ratio`, `prior_fraction`, and
-`prior_fraction_seed` options below. Prior returns are prepared by the shared
-replay buffer but are not used in Qflex's loss. Multi-GPU normalization/capture
-and learning convergence have not been validated.
+1. Each actor update takes the Gaussian sample `a0` used for the actor loss and
+   improves it by `algo.ascent_steps` (default 10) gradient-ascent steps on the
+   online critic's actor objective, giving `a*`.
+2. Each step moves `algo.ascent_step_size * g / rms(|g|)` (default 0.05) in
+   action units. The RMS gradient norm is taken over the batch, so the step does
+   not depend on reward scale, while states with steeper Q still move further.
+   Total displacement per sample is capped at `algo.max_displacement`
+   (default 0.5, L2 norm).
+3. The flow is fit by straight-line flow matching from `a0` to `a*`.
 
-The Torch implementation is adapted from LNSGroup/Qflex; see
-[its license](../third_party/Qflex-LICENSE). It uses Torch network initialization
-and fresh normalization statistics rather than Haiku's dummy-input initialization.
+Acting samples the Gaussian (or takes its mean when deterministic) and integrates
+the flow with `algo.flow_steps` (default 10) Euler steps. The flow head starts at
+zero, so an untrained flow executes the Gaussian unchanged. Bellman targets keep
+SAC's target-actor Gaussian. `algo.flow=false` reproduces SAC exactly.
+`algo.entropy=false` removes the entropy bonus and temperature update, as in the
+reference Qflex. Set `algo.flow_architecture` and `algo.flow_hidden` like the
+actor's. `algo.capture_actor_update=true` captures the actor, temperature and
+flow update together.
+
+Qflex logs SAC's metrics plus:
+
+- `flow/loss` and `flow/grad_norm`.
+- `flow/ascent_gain` and `flow/ascent_displacement`: the value improvement and
+  L2 distance from `a0` to the ascent target `a*`.
+- `flow/sample_gain` and `flow/sample_displacement`: the same for the learned
+  flow's own transport of `a0`. This directly shows whether the executed
+  policy improves on the Gaussian.
+
+Gains use SAC's value-logging units, raw reward times `1 - gamma`. With prior
+data, `prior/online_advantage` evaluates the executed flow action. Multi-GPU
+training is not supported.
+
+The flow-exploration idea is adapted from LNSGroup/Qflex; see
+[its license](../third_party/Qflex-LICENSE) and the
+[port notes](algorithms/qflex.md) for the differences from the reference.
 
 SAC defaults to plain LayerNorm MLPs. Set `algo.actor_architecture=residual`
 and/or `algo.critic_architecture=residual` for AA's SAC-style networks: an

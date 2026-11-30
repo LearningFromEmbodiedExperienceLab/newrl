@@ -3,7 +3,21 @@
 Inputs have shape ``[N, T, 1]``. Reward scaling stays with the algorithm.
 """
 
+from typing import Literal
+
 import torch
+
+CriticAggregation = Literal["min", "mean"]
+CRITIC_AGGREGATIONS = ("min", "mean")
+
+
+def aggregate_critics(values: torch.Tensor, aggregation: CriticAggregation, dim: int = -2) -> torch.Tensor:
+    """Reduce an ensemble axis of critic values by its minimum or mean."""
+    if aggregation == "min":
+        return values.min(dim=dim).values
+    if aggregation == "mean":
+        return values.mean(dim=dim)
+    raise ValueError(f"Unknown critic aggregation {aggregation!r}")
 
 
 def n_step_return(

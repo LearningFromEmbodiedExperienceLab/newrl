@@ -1,178 +1,85 @@
-# Qflex: paper, official implementation, and NewRL port
+# Qflex: reference algorithm and the NewRL SAC-based variant
 
-Last reviewed: 2026-11-30. This is a comparison of observed behavior, not a
-claim of numerical or learning-performance equivalence. Update this note when
-changing the port, its defaults, or the reference revision.
+Last reviewed: 2026-11-30. Update this note when changing the learner, its
+defaults, or the reference revision. It compares behavior; it does not claim
+numerical or learning-performance equivalence with the paper.
 
-## Sources and scope
+## Sources
 
 - **Paper:** [arXiv:2601.19707v1](https://arxiv.org/html/2601.19707v1), especially
-  Algorithm 1, §5.2, §6, and Appendix B.1. Section references below refer to this
-  version. “Unspecified” means the cited algorithm/implementation description
-  does not settle that detail, not that the choice is prohibited.
+  Algorithm 1, §5.2, §6 and Appendix B.1.
 - **Official repository:** [LNSGroup/Qflex, commit
-  `a028cfa`](https://github.com/LNSGroup/Qflex/tree/a028cfa76525a62bfb90d76c6f1535f697121383).
-  The inspected checkout was clean. Only the `--alg qflex` execution path is
-  treated as authoritative; unused helpers and other algorithms are not Qflex
-  features.
-- **NewRL:** [qflex.py](../../src/newrl/algos/qflex.py), initially reviewed at commit
-  `911001fedd780e4e16ece061fd6bac60fca5d165`; the current defaults below include
-  the subsequent alignment to three hidden layers and the scaled action box.
-  See [tests](../../tests/test_qflex.py) and [training usage](../training.md).
+  `a028cfa`](https://github.com/LNSGroup/Qflex/tree/a028cfa76525a62bfb90d76c6f1535f697121383),
+  `--alg qflex` path: [update](https://github.com/LNSGroup/Qflex/blob/a028cfa76525a62bfb90d76c6f1535f697121383/relax/algorithm/flow_exp.py)
+  and [policy](https://github.com/LNSGroup/Qflex/blob/a028cfa76525a62bfb90d76c6f1535f697121383/relax/network/flow.py).
+- **NewRL:** [qflex.py](../../src/newrl/algos/qflex.py),
+  [tests](../../tests/test_qflex.py), and [training usage](../training.md).
 
-Official source references:
+## Why NewRL builds Qflex on SAC
 
-- [Update](https://github.com/LNSGroup/Qflex/blob/a028cfa76525a62bfb90d76c6f1535f697121383/relax/algorithm/flow_exp.py): `FlowExp`.
-- [Policy](https://github.com/LNSGroup/Qflex/blob/a028cfa76525a62bfb90d76c6f1535f697121383/relax/network/flow.py): `FlowNet`, `create_flow_net`.
-- [Normalization/networks](https://github.com/LNSGroup/Qflex/blob/a028cfa76525a62bfb90d76c6f1535f697121383/relax/network/blocks.py): `BatchRenorm`, `PolicyNetBN`, `mlp_with_bn*`.
-- [Integrator](https://github.com/LNSGroup/Qflex/blob/a028cfa76525a62bfb90d76c6f1535f697121383/relax/utils/flow_matching.py): `simple_euler`, `FlowMatching`.
-- [Entry point](https://github.com/LNSGroup/Qflex/blob/a028cfa76525a62bfb90d76c6f1535f697121383/scripts/train.py),
-  [trainer](https://github.com/LNSGroup/Qflex/blob/a028cfa76525a62bfb90d76c6f1535f697121383/relax/trainer/off_policy.py),
-  [environment wrapper](https://github.com/LNSGroup/Qflex/blob/a028cfa76525a62bfb90d76c6f1535f697121383/relax/env/__init__.py), and
-  [experience schema](https://github.com/LNSGroup/Qflex/blob/a028cfa76525a62bfb90d76c6f1535f697121383/relax/utils/experience.py).
+A first port followed the official implementation closely. It used twin scalar
+critics with batch renormalization and no Bellman target network, a reference
+Gaussian with no entropy, Adam with β₁=0.5, and a bounded action box. It did not
+learn on G1LocoFlat, and it differed from the validated SAC in too many ways at
+once to isolate the cause. Failures seen along the way:
 
-## Action bound
+- Unbounded actions ran away, so the simulator produced NaNs.
+- With normalized rewards, the gradient ascent stopped moving actions.
+- The reference Gaussian's entropy collapsed.
 
-Qflex samples, clips and warms up in the box `[-B,B]^action_dim` with
-`B = algo.action_bound` (default 2.0), measured in the MDP's action units.
-`B=1` reproduces the official action handling. NewRL action scales are
-target-conversion scales, not declared action limits, so the bound is a
-task-dependent learner setting.
+The current learner is a copy of NewRL SAC with only Qflex's central idea added:
+Q-gradient action improvement distilled into a flow. `algo.flow=false` reproduces
+SAC exactly. A test verifies this on identical weights and batches.
 
-| Setting | NewRL with bound `B` | Official (`B=1`) |
+## Algorithm
+
+1. **Critic:** SAC's C51 ensemble with target networks, n-step returns, per-group
+   return-std reward normalization times `1 - gamma`, and an entropy-regularized
+   Bellman target from the target-actor Gaussian.
+2. **Gaussian actor:** SAC's actor loss, temperature and soft mean bound.
+3. **Ascent target:** start from the actor-loss sample `a0` and take
+   `ascent_steps` steps of `ascent_step_size * g / rms_batch(|g|)` on the online
+   critic's actor objective. The objective is the ensemble aggregation set by
+   `policy_q_aggregation`, summed over groups. Each sample's total displacement
+   is projected onto an L2 ball of radius `max_displacement`.
+4. **Flow matching:** regress `v(s, a0 + t(a* - a0), t)` onto `a* - a0` with
+   `t ~ U(0, 1)`.
+5. **Acting:** Gaussian sample (or mean when deterministic), then `flow_steps`
+   left-endpoint Euler steps. The zero-initialized flow head makes the untrained
+   flow the identity.
+
+## Differences from the reference
+
+| Detail | Official Qflex | NewRL |
 | --- | --- | --- |
-| Reference samples, including Bellman targets | `B * tanh(mean + std * noise)` | `tanh(mean + std * noise)` |
-| Applied action | Clip to `[-B,B]` | Clip to `[-1,1]` |
-| Per-ascent-step displacement cap | Box diameter `2*B*sqrt(action_dim)` | `2*sqrt(action_dim)` |
-| Warmup | Uniform `[-B,B]` | Uniform `[-1,1]` |
+| Critic | Twin scalar critics, batch renormalization, no Bellman target network | SAC's C51 ensemble (or scalar or classification), target networks, n-step returns |
+| Base Gaussian | Tanh-squashed, trained to maximize Q with no entropy | SAC's unsquashed Gaussian with entropy and a learned temperature (`entropy=false` drops both) |
+| Bellman action | Reference Gaussian at the successor | Target-actor Gaussian at the n-step successor, plus SAC's target smoothing |
+| States for the flow and ascent | Replay `next_obs` | Replay decision states, the actor update's batch |
+| Ascent step | `min(eta, 2*sqrt(d)/(|g|+1e-6)) * g`; scales with Q | `eta * g / rms_batch(|g|)`; independent of reward scale; L2 cap on total displacement |
+| Ascent critic | Previous-update parameter snapshot | Online critic with parameters held out |
+| Euler grid | Right endpoints `1/N..1`, velocity clipped to `[-N, N]` | Left endpoints `0..(N-1)/N`, no velocity clipping |
+| Action bounds | Clip to `[-1, 1]` | None; SAC's soft mean bound, and flow displacement is limited by the ascent cap |
+| Rewards and inputs | Raw rewards, `reward_scale` multiplier | SAC's normalization and value logging (raw reward times `1 - gamma`) |
+| Optimizer | Adam, betas `(0.5, 0.999)`, lr 3e-4 | SAC's AdamW or Muon, lr 5e-4, gradient clipping |
+| Defaults | 20 ascent and 20 Euler steps | 10 and 10 |
+| Diagnostics | Flow superiority, entropy, gradient statistics | SAC's metrics plus `flow/ascent_gain`, `flow/sample_gain` and their displacements |
 
-An earlier unbounded mode (unsquashed Gaussian, no clipping) was removed. On
-G1LocoFlat, maximizing Q without entropy or a bound drove reference means to
-±30 and the std to its upper clamp within five updates. The simulator then
-produced NaN states in some worlds. The trained G1 SAC policy keeps 99.9% of
-action components below 2.2 in magnitude, which motivated the default `B=2`.
-The official per-coordinate Euler velocity cap `[-N,N]` is retained; it limits
-each integration increment to ±1. Learned Gaussian log-std limits remain `[-20,2]`.
+`flow/sample_gain` measures the learned flow's own improvement over the Gaussian
+sample it transports. `flow/ascent_gain` measures only the targets. A sample gain
+near zero means the flow adds nothing beyond SAC.
 
-## Algorithm comparison
+## Validation
 
-| Detail | Paper | Official execution path | NewRL port / status |
-| --- | --- | --- | --- |
-| Bellman action | Generic policy expectation, Eq. 5. | Sample the reference Gaussian at successor observations, not the flow. | Same. One-step return, no entropy term. |
-| Critic target | No target Q-network, §5.2. | Bellman targets use online critics on concatenated current/successor batches. Separate parameter snapshots still serve Gaussian improvement and action ascent. | Same distinction; `critic_target` is a policy-improvement snapshot, not a Bellman target network. |
-| Update ordering | Critic, Gaussian, flow; Algorithm 1. | Improve Gaussian/flow using previous-update critic parameters and newly updated critic statistics. Copy parameters at update end; default `tau=1`. | Preserved. Configurable `tau<1` changes this behavior to smoothed snapshots. |
-| Flow fitting states | Current state notation, Algorithm 1. | Construct endpoints and fit flow at replay `next_obs`; Gaussian loss uses `obs`. | Preserved, including asymmetric policy/critic observation selection. |
-| Source actions | Learned Gaussian, §5.2. | Sample `tanh(mean + std * noise)`; clamp log standard deviation to `[-20, 2]`. | Same squashing scaled by `action_bound`, including Bellman and flow initializer samples. Log-std limits retained. |
-| Action ascent | Diameter-capped displacement, Eq. 14. | Step size `min(eta, 2*sqrt(action_dim)/(gradient_norm + 1e-6))`; no projection. | Same with the scaled box diameter `2*B*sqrt(action_dim)`. Endpoints are not projected. |
-| Flow fitting | Straight interpolation, Eqs. 15–17. | Detached endpoint; uniform interpolation time; squared displacement regression averaged across samples and action coordinates. | Preserved. No second-order differentiation through ascent. |
-| Sampling | Twenty Euler steps, §6. | Evaluate times `1/N,...,1`, clipping velocity components to `[-N,N]`; no action projection during integration. | Preserved, including the right-endpoint time grid. |
-| Normalization | Critic batch normalization, §5.2. | Batch **renormalization**, also in reference and flow networks, at inputs and after hidden activations. | Same placement and correction formula; initialization differs below. |
-| Entropy | No target entropy, Table 2. | No entropy bonus or temperature update despite unused temperature fields/helpers. | Unused machinery omitted. |
-| Reward representation | Scalar Q/reward, Eqs. 5–6. | Two scalar critics. | One output per reward group in each critic; extension, not equivalent in general. |
+Unit tests cover:
 
-### Important interpretations
+- exact SAC parity with `flow=false`;
+- the identity of the untrained flow, and the Euler grid;
+- scale-free ascent and the displacement projection;
+- the flow-matching loss, and learning a constant improvement direction;
+- disabled entropy;
+- checkpoint continuation and eager/captured parity;
+- an environment, prior-data and playback smoke test.
 
-The displacement cap limits how far an ascent step travels; it does **not**
-constrain its endpoint to the action box. For example, an action of `0.9` and
-an outward step of `0.2` reaches `1.1`. We preserve this behavior rather than
-interpreting the cap as projection. The finite-step learned implementation
-should not be treated as having an unconditional monotonic-improvement guarantee.
-
-For multiple reward groups, NewRL improves actions using
-`sum_g min_i Q[i,g]`. This differs from `min_i sum_g Q[i,g]`, and from training
-two critics directly on summed rewards. Critic loss averages over groups and
-samples, then sums over the two critics; policy improvement sums group values.
-Use a single reward group when isolating other port differences.
-
-The official `log_alpha`, entropy configuration, unused ascent-noise array,
-and likelihood helpers are not evidence that the active algorithm performs
-maximum-entropy RL or Langevin exploration. NewRL does neither.
-
-## Runtime and data differences
-
-| Detail | Official repository | NewRL |
-| --- | --- | --- |
-| Applied action | `RelaxWrapper.step` clips to `[-1,1]`, then rescales if the environment uses different bounds. | Clips to `[-B,B]`. MDP action mappings and scales are unchanged. No extra Gym bounds rescaling. |
-| Replay action | Trainer stores the proposed action; wrapper clipping operates on a new array. Proposed and applied normalized actions can differ. | Stores the clipped action actually passed to `env.step`. |
-| Episode endings | `Experience.done` is assigned **terminated**, not terminated-or-truncated. | Bootstraps through truncation, masks on `terminated`; retains separate `done` for collection/reset. Same bootstrap semantics. |
-| Flow activation | `exp_prob=0` initially, then `1` after the first update. | `updates>0` selects flow; uniform warmup in `[-B,B]`. No learned exploration-mixture probability. |
-| Deterministic evaluation | `FlowNet.get_deterministic_action` integrates a fixed-key random sample. The separate `FlowExp.get_deterministic_action` method contains `jnp.random.key` and calls the stochastic function; these paths must not be conflated. | Zero latent noise, then flow integration after training begins. Batch-independent for identical observations/statistics. Intentional change. |
-| Nonfinite inputs | Update replaces NaN/Inf observations, actions, and rewards with zero. | Never replaced. The trainer's NaN guard (on by default) raises at the first non-finite policy output, environment step, or update; with `nan_guard=false`, invalid inputs can propagate to losses. |
-| RNG | JAX keys, including reused reference key within an update. | Torch RNG; one fresh Gaussian noise tensor reused across the three update stages and fresh uniform flow times. No cross-framework seed equivalence. |
-| Initialization | Haiku linear defaults and dummy-input normalization initialization. | Torch `nn.Linear` defaults; initial normalization mean 0, variance 1, EMA accumulators/count 0. Numerical trajectories differ immediately. |
-| Normalization state | Haiku explicitly returns state; only selected returned states are retained. | Explicit `update_stats` arguments. Frozen statistics for sampling and action ascent; updated statistics for the three fitting stages. |
-| Prior data | No prior loading in the inspected Qflex trainer path. | Shared replay supports archives, world subsets, and online/prior mixing. Prepared prior returns do not enter Qflex losses. |
-| Acceleration | JAX JIT. | Torch eager or three optional CUDA graphs; replay sampling and random-input generation remain outside capture. |
-| Diagnostics | Includes sampled-flow superiority, reference entropy, gradient statistics, and endpoint improvement. | Currently losses, endpoint Q gain/displacement, and replay occupancy. `flow/q_gain` measures ascent endpoints, **not** sampled learned-flow superiority. |
-
-## Defaults and experiment comparability
-
-Paper settings in this table come from [§6 and Appendix B.1](https://arxiv.org/html/2601.19707v1#A2).
-Official defaults come from the entry point and `FlowExp`/trainer constructors,
-not inferred from benchmark outcomes.
-
-| Setting | Paper | Official defaults | NewRL defaults |
-| --- | --- | --- | --- |
-| Hidden layers | 3 | 3 | 3; `hidden=(256,256,256)` |
-| Hidden width | 256; 1024 for MS-Human-700 | 256; README overrides for MS-Human-700 | 256 |
-| Discount / batch / learning rate | 0.99 / 256 / 3e-4 | Same | Same |
-| Optimizer | Adam | Adam, betas `(0.5,0.999)` for all three trained components | Same betas; no weight decay |
-| Ascent steps / step size | 20 / 0.01 | Same | Same |
-| Euler steps | 20 | 20 | 20 |
-| Normalization decay / epsilon | 0.99 / 1e-5 | Same; renorm correction starts after ten calls | Same constants; different initialization |
-| Replay capacity | 1,000,000 | 1,000,000 transitions | `2000 * num_envs` transitions |
-| Random warmup | Unspecified here | Fill at least 30,000 transitions | 200 vector steps, i.e. `200 * num_envs` transitions |
-| Update schedule | One update per parallel sampling step | Same | Default same; `update_every * utd_ratio` full updates after `update_every` vector steps |
-
-Network depth now matches the reference: three hidden layers in the Gaussian,
-critics, and flow. The initial port used two layers; that mismatch is resolved.
-Changing world count also changes replay capacity, warmup volume,
-and transitions collected per update. Match these quantities explicitly before
-comparing sample efficiency. The existing NewRL tasks and reward definitions are
-not the reference benchmark tasks.
-
-The main benchmark environment counts in [Appendix B.1, Table 1](https://arxiv.org/html/2601.19707v1#A2.T1) are:
-
-| Benchmark | Parallel environments |
-| --- | ---: |
-| Unitree H1 | 70 |
-| SMPL Humanoid | 80 |
-| MyoHand | 80 |
-| MyoLeg | 80 |
-| Ostrich | 80 |
-| MS-Human-700 | 224 |
-
-These are experiment settings, not the official CLI's default of 8 environments.
-Appendix C's FlowRL comparison uses a single environment as a separate setting.
-
-## Validation and follow-up
-
-Verified during the initial port: normalization and frozen-state behavior,
-action ascent, Euler velocity clipping and final action clipping,
-terminal targets, update ordering, checkpoint continuation, prior mixing,
-environment rollout/playback, and eager/captured parity across normalization
-warmup. The full suite passed 176 tests; a short CLI run captured/replayed all
-three updates. These checks do not establish JAX/Torch numerical equivalence or
-paper-result reproduction. Multi-GPU normalization/capture remains unvalidated.
-
-The action-bound revision passed all nine Qflex tests: scaled reference samples,
-uniform warmup in the box, Euler and environment clipping, the diameter ascent
-cap, unprojected ascent endpoints, checkpoint continuation, an environment/prior
-smoke test, and eager/captured parity. On G1LocoFlat (4096 worlds, default
-settings, `B=2`), 5000 updates (about 20M transitions) ran with the NaN guard
-enabled and raised nothing. Mean episode length rose from 56 to about 95 steps
-and return from -84 to about 80. A 1500-update run at `B=1` reached a similar
-episode length (about 125 steps) sooner. SAC on the same task reaches full
-1000-step episodes by about 17M transitions, so Qflex is stable here but not yet
-competitive.
-
-Priority follow-ups:
-
-1. Compare on a shared task with matched observations, action mapping, rewards,
-   warmup, replay capacity, and update budget.
-2. Add sampled-flow superiority and out-of-bounds rates for ascent endpoints;
-   endpoint Q gain alone does not validate flow sampling.
-3. If differences matter, isolate replay-action clipping, initialization,
-   deterministic evaluation, and grouped-Q aggregation one at a time.
-4. Sweep `action_bound` per task together with the update-to-data ratio and
-   reward scale before drawing performance conclusions.
+Learning performance on NewRL tasks has not yet been compared with SAC.
+Multi-GPU training is not supported.

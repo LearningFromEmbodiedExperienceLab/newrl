@@ -443,7 +443,7 @@ def _velocity_locomotion(
                 "action_rate": ActionRate(weight=0.01),
                 "joint_energy1": JointEnergy1(weight=0.0002),
                 # "joint_acc2": JointAcc2(weight=0.00001),
-                "joint_vel2": JointVel2(weight=0.002),
+                "joint_vel2": JointVel2(weight=0.0002),
                 **(
                     {
                         "feet_air_time": FeetAirTime(sensor="feet_ground", weight=0.2),
