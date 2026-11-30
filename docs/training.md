@@ -80,43 +80,54 @@ Select Q-guided flow exploration with `algo=qflex`:
 newrl train task=AS2WLocoFlat algo=qflex
 ```
 
-Qflex is NewRL's SAC with Q-guided flow exploration added. The critic,
-Gaussian actor, temperature, target networks, n-step replay, reward and
-observation normalization, value logging, Muon, capture options and prior data
-are SAC's, with the same defaults and option names. A flow velocity field then
-transports each Gaussian sample toward higher Q:
+Qflex is NewRL's SAC with Q-guided exploration added. The critic, Gaussian
+actor, temperature, target networks, n-step replay, reward and observation
+normalization, value logging, Muon, residual networks, capture options and prior
+data are SAC's, with the same defaults and option names. Gaussian samples `a0`
+are improved toward higher Q:
 
-1. Each actor update takes the Gaussian sample `a0` used for the actor loss and
-   improves it by `algo.ascent_steps` (default 10) gradient-ascent steps on the
-   online critic's actor objective, giving `a*`.
-2. Each step moves `algo.ascent_step_size * g / rms(|g|)` (default 0.05) in
+1. Take `algo.ascent_steps` (default 10) gradient-ascent steps on the online
+   critic's actor objective, giving `a*`.
+2. Each step moves `algo.ascent_step_size * g / rms(|g|)` (default 0.1) in
    action units. The RMS gradient norm is taken over the batch, so the step does
    not depend on reward scale, while states with steeper Q still move further.
    Total displacement per sample is capped at `algo.max_displacement`
-   (default 0.5, L2 norm).
-3. The flow is fit by straight-line flow matching from `a0` to `a*`.
+   (default 1.0, L2 norm).
 
-Acting samples the Gaussian (or takes its mean when deterministic) and integrates
-the flow with `algo.flow_steps` (default 10) Euler steps. The flow head starts at
-zero, so an untrained flow executes the Gaussian unchanged. Bellman targets keep
-SAC's target-actor Gaussian. `algo.flow=false` reproduces SAC exactly.
-`algo.entropy=false` removes the entropy bonus and temperature update, as in the
-reference Qflex. Set `algo.flow_architecture` and `algo.flow_hidden` like the
-actor's. `algo.capture_actor_update=true` captures the actor, temperature and
-flow update together.
+`algo.exploration` selects how the improvement reaches the environment:
 
-Qflex logs SAC's metrics plus:
+| Mode | Acting (stochastic) | Acting (deterministic) | Training addition |
+| --- | --- | --- | --- |
+| `gaussian` | `a0` | Gaussian mean | none; exactly SAC |
+| `flow` (default) | Euler transport of `a0` by the flow, `algo.flow_steps` steps (default 10) | flow transport of the mean | flow matching from `a0` to `a*` |
+| `ascent` | `a*`, computed while acting | Gaussian mean | none |
 
-- `flow/loss` and `flow/grad_norm`.
-- `flow/ascent_gain` and `flow/ascent_displacement`: the value improvement and
-  L2 distance from `a0` to the ascent target `a*`.
-- `flow/sample_gain` and `flow/sample_displacement`: the same for the learned
-  flow's own transport of `a0`. This directly shows whether the executed
-  policy improves on the Gaussian.
+- **`flow`:** the flow head starts at zero, so an untrained flow executes the
+  Gaussian unchanged. Configure it with `algo.flow_architecture` and
+  `algo.flow_hidden`.
+- **`ascent`:** uses the critic and its observation groups while acting, but
+  deterministic playback needs neither. While acting, the RMS normalization is
+  taken over the worlds stepped together.
+- **All modes:** Bellman targets keep SAC's target-actor Gaussian.
+  `algo.entropy=false` removes the entropy bonus and temperature update, as in
+  the reference Qflex. `algo.capture_actor_update=true` captures the actor,
+  temperature and flow updates together.
 
-Gains use SAC's value-logging units, raw reward times `1 - gamma`. With prior
-data, `prior/online_advantage` evaluates the executed flow action. Multi-GPU
-training is not supported.
+Every actor update logs the following, in SAC's value units (raw reward times
+`1 - gamma`), on the actor-loss sample `a0`:
+
+- `explore/noise_cost`: `Q(mean) - Q(a0)`, the value the Gaussian noise gives
+  up. This is logged in every mode, including `gaussian`, so SAC runs with
+  different entropy targets can be matched on it.
+- `explore/ascent_gain` and `explore/ascent_displacement` (`flow` and
+  `ascent`): `Q(a*) - Q(a0)` and the L2 distance from `a0` to `a*`.
+- `explore/flow_gain` and `explore/flow_displacement` (`flow`): the same for the
+  flow's own transport of `a0`, plus `flow/loss` and `flow/grad_norm`.
+
+Q varies little with a single control step's action, so these gains are small
+next to `critic/value_mean`. Compare them with `explore/noise_cost` instead.
+With prior data, `prior/online_advantage` evaluates the action the mode would
+execute. Multi-GPU training is not supported.
 
 The flow-exploration idea is adapted from LNSGroup/Qflex; see
 [its license](../third_party/Qflex-LICENSE) and the
@@ -124,8 +135,10 @@ The flow-exploration idea is adapted from LNSGroup/Qflex; see
 
 SAC defaults to plain LayerNorm MLPs. Set `algo.actor_architecture=residual`
 and/or `algo.critic_architecture=residual` for AA's SAC-style networks: an
-input projection, RMSNorm residual blocks with two SiLU linear layers each,
-and a final RMSNorm before the output head. `actor_hidden` and `critic_hidden`
+input projection, pre-norm residual blocks with two SiLU linear layers each,
+and a final norm before the output head. `algo.residual_norm` selects `rms`
+(default, AA's RMSNorm) or `layer` (LayerNorm). The shared `ResidualMLP` and
+`build_body` modules in `algos/common/modules.py` also serve Qflex. `actor_hidden` and `critic_hidden`
 select the block width and count: e.g. `[384,384]` means two blocks of width
 384. Each tuple must contain equal widths when its architecture is residual.
 The default actor/critic widths give AA's 384/512 widths and two blocks.

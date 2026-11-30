@@ -66,10 +66,9 @@ class QflexTests(unittest.TestCase):
         shared = {item.name: getattr(small(), item.name) for item in fields(SACConfig) if item.name != "name"}
         torch.manual_seed(0)
         sac = SAC(SACConfig(**shared), 3, 3, 2, ("one", "two"), 2)
-        agent = Qflex(replace(small(), flow=False), 3, 3, 2, ("one", "two"), 2)
-        missing, unexpected = agent.load_state_dict(sac.state_dict(), strict=False)
-        self.assertEqual(unexpected, [])
-        self.assertTrue(all(key.startswith("flow.") for key in missing))
+        agent = Qflex(replace(small(), exploration="gaussian"), 3, 3, 2, ("one", "two"), 2)
+        # Gaussian exploration builds no flow, so the state matches SAC key for key.
+        agent.load_state_dict(sac.state_dict())
         for step in range(3):
             torch.testing.assert_close(agent._update_critic_batch(critic_batch(step)),
                                        sac._update_critic_batch(critic_batch(step)))
@@ -81,8 +80,7 @@ class QflexTests(unittest.TestCase):
             torch.testing.assert_close(actual["executed_action"], expected["action"])
         state = sac.state_dict()
         for key, value in agent.state_dict().items():
-            if not key.startswith("flow."):
-                torch.testing.assert_close(value, state[key])
+            torch.testing.assert_close(value, state[key])
         td = TensorDict({"observation": {"obs": torch.randn(5, 3)}}, [5])
         torch.testing.assert_close(agent.act(td.clone(), deterministic=True)["action"],
                                    sac.act(td.clone(), deterministic=True)["action"])
@@ -142,11 +140,12 @@ class QflexTests(unittest.TestCase):
         velocity = before.flow(obs, initial.lerp(endpoint, time), time)
         expected = (velocity - (endpoint - initial)).square().sum(-1).mean()
         torch.testing.assert_close(metrics["flow/loss"], expected)
-        self.assertGreater(metrics["flow/ascent_displacement"].item(), 0)
-        self.assertGreater(metrics["flow/ascent_gain"].item(), 0)
+        self.assertGreater(metrics["explore/ascent_displacement"].item(), 0)
+        self.assertGreater(metrics["explore/ascent_gain"].item(), 0)
         self.assertFalse(all(torch.equal(a, b) for a, b in zip(agent.flow.parameters(), before.flow.parameters())))
-        self.assertTrue({"flow/loss", "flow/grad_norm", "flow/ascent_gain", "flow/ascent_displacement",
-                         "flow/sample_gain", "flow/sample_displacement", "executed_action"}.issubset(metrics.keys()))
+        self.assertTrue({"flow/loss", "flow/grad_norm", "explore/noise_cost", "explore/ascent_gain",
+                         "explore/ascent_displacement", "explore/flow_gain", "explore/flow_displacement",
+                         "executed_action"}.issubset(metrics.keys()))
 
     def test_flow_learns_constant_improvement(self):
         torch.manual_seed(0)
@@ -163,6 +162,38 @@ class QflexTests(unittest.TestCase):
             initial = distribution.mean + distribution.stddev * batch["policy_noise"]
             moved = agent.flow.integrate(obs, initial, agent.cfg.flow_steps) - initial
         torch.testing.assert_close(moved, (0.5 * direction).expand(8, -1), atol=0.05, rtol=0)
+
+    def test_exploration_modes(self):
+        weights = torch.tensor([[0.6, 0.8]])
+        td = TensorDict({"observation": {"obs": torch.randn(5, 3)}}, [5])
+        gaussian = learner(exploration="gaussian")
+        self.assertIsNone(gaussian.flow)
+        self.assertNotIn("flow_optimizer", gaussian.training_state_dict())
+        ascent = learner(exploration="ascent")
+        ascent.load_state_dict(gaussian.state_dict())
+        ascent._policy_value = LinearValue(weights)
+        obs = td["observation", "obs"]
+        # Deterministic acting returns the Gaussian mean, deployable without the critic.
+        torch.testing.assert_close(ascent.act(td.clone(), deterministic=True)["action"], ascent.actor(obs)[0])
+        torch.manual_seed(3)
+        sample = gaussian.act(td.clone())["action"]
+        torch.manual_seed(3)
+        guided = ascent.act(td.clone())["action"]
+        torch.testing.assert_close(guided, ascent._improve_actions(obs, sample))
+        self.assertGreater((guided - sample).norm(dim=-1).min().item(), 0)
+        metrics = ascent._update_actor_batch(actor_batch())
+        self.assertTrue({"explore/noise_cost", "explore/ascent_gain", "explore/ascent_displacement"}.issubset(metrics.keys()))
+        self.assertFalse(any(key.startswith("flow/") for key in metrics.keys()))
+        metrics = gaussian._update_actor_batch(actor_batch())
+        self.assertIn("explore/noise_cost", metrics.keys())
+        self.assertFalse(any(key.startswith("explore/ascent") for key in metrics.keys()))
+        with self.assertRaises(ValueError):
+            QflexConfig(exploration="langevin")
+
+    def test_ascent_accumulates_no_parameter_gradients(self):
+        agent = learner(exploration="ascent")
+        agent._improve_actions(torch.randn(8, 3), torch.randn(8, 2))
+        self.assertTrue(all(p.grad is None for p in agent.critic.parameters()))
 
     def test_entropy_can_be_disabled(self):
         agent = learner(entropy=False)
@@ -232,6 +263,31 @@ class QflexEnvironmentTests(unittest.TestCase):
                 captured.load_training_state_dict(captured.training_state_dict())
                 self.assertIsNone(captured._actor_update.graph)
 
+    def test_compiled_ascent_acting(self):
+        from newrl.configs import AS2WLocomotion
+        from newrl.env import StatefulEnvironment
+
+        cfg = QflexConfig(exploration="ascent", num_atoms=11, actor_hidden=(32,), critic_hidden=(32,),
+                          ascent_steps=3, warmup_steps=2, buffer_steps=4, batch_size=8, n_steps=1)
+        env = StatefulEnvironment(AS2WLocomotion(num_envs=4, graph_capture=False))
+        agent = cfg.build(env)
+        carry = env.reset()
+        # The trainer compiles act with fullgraph=True; ascent must trace without breaks.
+        action = torch.compile(agent.act, fullgraph=True)(carry.clone())["action"]
+        self.assertEqual(action.shape, (4, env.action_dim))
+        # Compiled sampling uses its own RNG, so compare the ascent on fixed inputs.
+        obs = torch.randn(4, agent.critic_norm.sum.numel(), device=env.device)
+        initial = torch.randn(4, env.action_dim, device=env.device)
+        with torch.no_grad():
+            compiled = torch.compile(agent._improve_actions, fullgraph=True)(obs, initial)
+        torch.testing.assert_close(compiled, agent._improve_actions(obs, initial), atol=1e-5, rtol=1e-5)
+        self.assertGreater((compiled - initial).norm(dim=-1).min().item(), 0)
+        for mode in ("gaussian", "ascent"):
+            other = replace(cfg, exploration=mode).build(env)
+            batch, _ = other.warmup(env, carry)
+            metrics = other.train_op(batch)
+            self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in metrics.values()))
+
     def test_rollout_prior_update_and_checkpoint(self):
         from newrl.configs import AS2WLocomotion
         from newrl.env import StatefulEnvironment
@@ -245,7 +301,7 @@ class QflexEnvironmentTests(unittest.TestCase):
         metrics = agent.train_op(batch)
         self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in metrics.values()))
         self.assertTrue({"actor/entropy", "critic/value_mean", "reward/scale", "flow/loss",
-                         "flow/sample_gain", "flow/ascent_gain"}.issubset(metrics))
+                         "explore/flow_gain", "explore/ascent_gain", "explore/noise_cost"}.issubset(metrics))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "prior.pt"
             torch.save({"version": 1, "transitions": batch.to_dict()}, path)

@@ -1,4 +1,4 @@
-"""MLP and diagonal Gaussian policy.
+"""MLP, residual trunks, and diagonal Gaussian policy.
 
 Linear layers use explicit input sizes. The first hidden linear and the actor
 mean are marked ``_non_muon`` so a later Muon optimizer can leave them on AdamW.
@@ -7,9 +7,15 @@ mean are marked ``_non_muon`` so a later Muon optimizer can leave them on AdamW.
 import math
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import Literal
 
 import torch
 import torch.nn as nn
+
+BodyArchitecture = Literal["mlp", "residual"]
+ResidualNorm = Literal["rms", "layer"]
+BODY_ARCHITECTURES = ("mlp", "residual")
+RESIDUAL_NORMS = ("rms", "layer")
 
 
 @contextmanager
@@ -68,6 +74,71 @@ class MLP(nn.Module):
                 nn.init.orthogonal_(module.weight, gain)
                 nn.init.zeros_(module.bias)
         return self
+
+
+def _norm(kind: ResidualNorm, width: int) -> nn.Module:
+    if kind == "rms":
+        return nn.RMSNorm(width)
+    if kind == "layer":
+        return nn.LayerNorm(width)
+    raise ValueError(f"Unknown residual norm {kind!r}")
+
+
+class ResidualBlock(nn.Module):
+    """Pre-norm residual block: x + SiLU(W2 SiLU(W1 norm(x)))."""
+
+    def __init__(self, width: int, norm: ResidualNorm = "rms") -> None:
+        super().__init__()
+        self.norm = _norm(norm, width)
+        self.layers = nn.Sequential(nn.Linear(width, width), nn.SiLU(),
+                                    nn.Linear(width, width), nn.SiLU())
+
+    def forward(self, values: torch.Tensor) -> torch.Tensor:
+        return values + self.layers(self.norm(values))
+
+
+class ResidualMLP(nn.Module):
+    """Input projection, ``blocks`` residual blocks of equal width, and a final norm.
+
+    Block linears are orthogonally initialized with zero bias, as in AA's SAC
+    networks. ``orthogonal_input`` applies the same initialization to the input
+    projection (AA's critic); otherwise it keeps the PyTorch default (AA's actor).
+    The input projection is marked ``_non_muon``.
+    """
+
+    def __init__(self, input_dim: int, width: int, blocks: int, *,
+                 norm: ResidualNorm = "rms", orthogonal_input: bool = True) -> None:
+        super().__init__()
+        if min(input_dim, width, blocks) < 1:
+            raise ValueError("Residual MLP sizes must be positive")
+        self.input = nn.Linear(input_dim, width)
+        self.input.weight._non_muon = True
+        self.blocks = nn.Sequential(*(ResidualBlock(width, norm) for _ in range(blocks)))
+        self.norm = _norm(norm, width)
+        for module in self.modules() if orthogonal_input else self.blocks.modules():
+            if isinstance(module, nn.Linear):
+                nn.init.orthogonal_(module.weight)
+                nn.init.zeros_(module.bias)
+
+    def forward(self, values: torch.Tensor) -> torch.Tensor:
+        return self.norm(self.blocks(self.input(values)))
+
+
+def build_body(input_dim: int, hidden: tuple[int, ...], architecture: BodyArchitecture, *,
+               residual_norm: ResidualNorm = "rms", orthogonal_input: bool = True) -> nn.Module:
+    """Hidden trunk without a head: a SiLU ``MLP`` or a ``ResidualMLP``.
+
+    For ``residual``, ``hidden`` gives one equal width per block, e.g. ``(384, 384)``
+    is two blocks of width 384. ``orthogonal_input`` applies only to ``residual``.
+    """
+    if architecture == "residual":
+        if len(set(hidden)) != 1:
+            raise ValueError("Residual hidden widths must be equal")
+        return ResidualMLP(input_dim, hidden[0], len(hidden), norm=residual_norm,
+                           orthogonal_input=orthogonal_input)
+    if architecture == "mlp":
+        return MLP((input_dim, *hidden), activation=nn.SiLU, first_non_muon=True)
+    raise ValueError(f"Unknown body architecture {architecture!r}")
 
 
 def _bounded_std_raw(min_std: float, max_std: float) -> float:

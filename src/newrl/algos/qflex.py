@@ -1,21 +1,29 @@
-"""SAC with Q-guided flow exploration, after LNSGroup/Qflex (Apache-2.0).
+"""SAC with Q-guided exploration, after LNSGroup/Qflex (Apache-2.0).
 
 The critic, Gaussian actor, temperature, replay, reward/observation normalization
-and target networks are NewRL's validated SAC. Qflex's idea is added on top: a
-flow velocity field transports Gaussian samples toward higher Q. Each actor
-update draws a Gaussian sample a0, improves it by gradient ascent on the online
-critic to a*, and fits the flow by straight-line flow matching from a0 to a*.
-Actions are executed by Euler integration of the flow from a Gaussian sample
-(or from the mean when deterministic). Bellman targets keep SAC's target-actor
-Gaussian, so the critic evaluates the Gaussian while behavior follows the flow.
+and target networks are NewRL's validated SAC. Qflex's idea is added on top:
+Gaussian samples a0 are moved toward higher Q by gradient ascent on the online
+critic's actor objective, giving a*. ``exploration`` selects how this reaches
+the environment:
+
+- ``gaussian``: execute a0 unchanged; this is exactly SAC.
+- ``flow``: fit a flow velocity field by straight-line flow matching from a0 to
+  a* during actor updates, and execute the flow's Euler transport of a0 (of the
+  mean when deterministic).
+- ``ascent``: run the ascent while acting and execute a*. Deterministic acting
+  returns the Gaussian mean, so deployment does not need the critic or its
+  observations.
+
+Bellman targets keep SAC's target-actor Gaussian, so the critic evaluates the
+Gaussian while behavior follows the guided actions.
 
 Ascent steps are scale-free: each step moves ascent_step_size * g / rms(|g|)
 in action units, where the root-mean-square gradient norm is taken over the
 batch, so states with steeper Q still move further. The total displacement of
-each sample is projected onto an L2 ball of radius max_displacement. The flow
-head starts at zero, so an untrained flow executes the Gaussian unchanged;
-flow=false recovers SAC. entropy=false removes the entropy bonus and the
-temperature update, as in the reference Qflex.
+each sample is projected onto an L2 ball of radius max_displacement. When
+acting, the RMS is taken over the worlds stepped together. The flow head starts
+at zero, so an untrained flow executes the Gaussian unchanged. entropy=false
+removes the entropy bonus and the temperature update, as in the reference Qflex.
 """
 
 import copy
@@ -29,7 +37,9 @@ from torch import nn
 
 from newrl.algos.common.batch import group_width, stack_groups
 from newrl.algos.common.capture import CapturedUpdate
-from newrl.algos.common.modules import MLP, hold_out_net
+from newrl.algos.common.modules import (
+    BODY_ARCHITECTURES, RESIDUAL_NORMS, BodyArchitecture, ResidualNorm, build_body, hold_out_net,
+)
 from newrl.algos.common.normalization import EmpiricalNormalization, RewardNormalization, step_reward_bound
 from newrl.algos.common.optimizer import build_optimizer
 from newrl.algos.common.policy_evaluation import (
@@ -76,18 +86,19 @@ class QflexConfig:
     num_atoms: int = 101
     v_range: tuple[float, float] = (-0.5, 5.0)
     sigma_ratio: float = 0.75
-    actor_architecture: Literal["mlp", "residual"] = "mlp"
-    critic_architecture: Literal["mlp", "residual"] = "mlp"
+    actor_architecture: BodyArchitecture = "mlp"
+    critic_architecture: BodyArchitecture = "mlp"
+    residual_norm: ResidualNorm = "rms"
     actor_hidden: tuple[int, ...] = (384, 384)
     critic_hidden: tuple[int, ...] = (512, 512)
-    # Q-guided flow exploration.
-    flow: bool = True
-    flow_architecture: Literal["mlp", "residual"] = "mlp"
+    # Q-guided exploration; the flow settings apply to exploration=flow.
+    exploration: Literal["gaussian", "flow", "ascent"] = "flow"
+    flow_architecture: BodyArchitecture = "mlp"
     flow_hidden: tuple[int, ...] = (384, 384)
     flow_steps: int = 10
     ascent_steps: int = 10
-    ascent_step_size: float = 0.05
-    max_displacement: float = 0.5
+    ascent_step_size: float = 0.1
+    max_displacement: float = 1.0
     normalize_reward: bool = True
     policy_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
     critic_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
@@ -120,12 +131,16 @@ class QflexConfig:
         for architecture, hidden in ((self.actor_architecture, self.actor_hidden),
                                      (self.critic_architecture, self.critic_hidden),
                                      (self.flow_architecture, self.flow_hidden)):
-            if architecture not in ("mlp", "residual"):
+            if architecture not in BODY_ARCHITECTURES:
                 raise ValueError("Unknown Qflex network architecture")
             if not hidden or min(hidden) < 1:
                 raise ValueError("Qflex networks require positive hidden widths")
             if architecture == "residual" and len(set(hidden)) != 1:
                 raise ValueError("Residual Qflex hidden widths must be equal")
+        if self.residual_norm not in RESIDUAL_NORMS:
+            raise ValueError("Unknown Qflex residual norm")
+        if self.exploration not in ("gaussian", "flow", "ascent"):
+            raise ValueError("Qflex exploration must be gaussian, flow, or ascent")
         if not 0 <= self.prior_data_ratio <= 1 or not 0 < self.prior_fraction <= 1:
             raise ValueError("Invalid prior sampling ratio or fraction")
 
@@ -144,51 +159,12 @@ class QflexConfig:
 cs.store(QflexConfig.algo_id, QflexConfig(), group="algo")
 
 
-class ResidualBlock(nn.Module):
-    """AA SAC's unconditional RMS-normalized residual block."""
-
-    def __init__(self, width: int) -> None:
-        super().__init__()
-        self.norm = nn.RMSNorm(width)
-        self.layers = nn.Sequential(nn.Linear(width, width), nn.SiLU(),
-                                    nn.Linear(width, width), nn.SiLU())
-
-    def forward(self, values: torch.Tensor) -> torch.Tensor:
-        return values + self.layers(self.norm(values))
-
-
-class ResidualBody(nn.Module):
-    """Input projection followed by AA-style blocks and final RMSNorm."""
-
-    def __init__(self, input_dim: int, hidden: tuple[int, ...], *, critic: bool) -> None:
-        super().__init__()
-        self.input = nn.Linear(input_dim, hidden[0])
-        self.input.weight._non_muon = True
-        self.blocks = nn.Sequential(*(ResidualBlock(hidden[0]) for _ in hidden))
-        self.norm = nn.RMSNorm(hidden[0])
-        # AA initializes the critic projection as well as both residual trunks;
-        # its actor input projection retains the framework default initialization.
-        modules = self.modules() if critic else self.blocks.modules()
-        for module in modules:
-            if isinstance(module, nn.Linear):
-                nn.init.orthogonal_(module.weight)
-                nn.init.zeros_(module.bias)
-
-    def forward(self, values: torch.Tensor) -> torch.Tensor:
-        return self.norm(self.blocks(self.input(values)))
-
-
-def _body(input_dim: int, hidden: tuple[int, ...], architecture: str, *, critic: bool) -> nn.Module:
-    if architecture == "residual":
-        return ResidualBody(input_dim, hidden, critic=critic)
-    return MLP((input_dim, *hidden), activation=nn.SiLU, first_non_muon=True)
-
-
 class Actor(nn.Module):
     def __init__(self, obs_dim: int, action_dim: int, hidden: tuple[int, ...],
-                 architecture: str = "mlp") -> None:
+                 architecture: BodyArchitecture = "mlp", residual_norm: ResidualNorm = "rms") -> None:
         super().__init__()
-        self.body = _body(obs_dim, hidden, architecture, critic=False)
+        # AA's actor input projection keeps the default initialization.
+        self.body = build_body(obs_dim, hidden, architecture, residual_norm=residual_norm, orthogonal_input=False)
         self.head = nn.Linear(hidden[-1], 2 * action_dim)
         self.head.weight._non_muon = True
         nn.init.zeros_(self.head.weight)
@@ -208,9 +184,10 @@ class Flow(nn.Module):
     """Velocity field v(obs, action, t). The zero head makes the initial flow the identity."""
 
     def __init__(self, obs_dim: int, action_dim: int, hidden: tuple[int, ...],
-                 architecture: str = "mlp") -> None:
+                 architecture: BodyArchitecture = "mlp", residual_norm: ResidualNorm = "rms") -> None:
         super().__init__()
-        self.body = _body(obs_dim + action_dim + 1, hidden, architecture, critic=False)
+        self.body = build_body(obs_dim + action_dim + 1, hidden, architecture,
+                               residual_norm=residual_norm, orthogonal_input=False)
         self.head = nn.Linear(hidden[-1], action_dim)
         self.head.weight._non_muon = True
         nn.init.zeros_(self.head.weight)
@@ -237,7 +214,8 @@ class Critic(nn.Module):
         self.target_aggregation = cfg.target_q_aggregation
         self.register_buffer("support", torch.linspace(*cfg.v_range, cfg.num_atoms))
         self.nets = nn.ModuleList([
-            nn.Sequential(_body(obs_dim + action_dim, cfg.critic_hidden, cfg.critic_architecture, critic=True),
+            nn.Sequential(build_body(obs_dim + action_dim, cfg.critic_hidden, cfg.critic_architecture,
+                                     residual_norm=cfg.residual_norm),
                           nn.Linear(cfg.critic_hidden[-1], groups * self.atoms))
             for _ in range(cfg.num_critics)
         ])
@@ -306,9 +284,11 @@ class Qflex(nn.Module):
         super().__init__()
         self.cfg, self.reward_groups, self.num_envs = cfg, reward_groups, num_envs
         self.action_dim = action_dim
-        self.actor = Actor(policy_dim, action_dim, cfg.actor_hidden, cfg.actor_architecture)
+        self.actor = Actor(policy_dim, action_dim, cfg.actor_hidden, cfg.actor_architecture, cfg.residual_norm)
         self.critic = Critic(cfg, critic_dim, action_dim, len(reward_groups))
-        self.flow = Flow(policy_dim, action_dim, cfg.flow_hidden, cfg.flow_architecture)
+        self.flow = Flow(
+            policy_dim, action_dim, cfg.flow_hidden, cfg.flow_architecture, cfg.residual_norm,
+        ) if cfg.exploration == "flow" else None
         self.actor_target = copy.deepcopy(self.actor).requires_grad_(False)
         self.critic_target = copy.deepcopy(self.critic).requires_grad_(False)
         self.policy_norm = EmpiricalNormalization(policy_dim)
@@ -326,7 +306,9 @@ class Qflex(nn.Module):
         optimizer_kind = "muon" if cfg.muon else "adamw"
         self.actor_optimizer = build_optimizer(self.actor, lr=cfg.lr, kind=optimizer_kind, capturable=capture_actor)
         self.critic_optimizer = build_optimizer(self.critic, lr=cfg.lr, kind=optimizer_kind, capturable=capture_critic)
-        self.flow_optimizer = build_optimizer(self.flow, lr=cfg.lr, kind=optimizer_kind, capturable=capture_actor)
+        self.flow_optimizer = build_optimizer(
+            self.flow, lr=cfg.lr, kind=optimizer_kind, capturable=capture_actor,
+        ) if self.flow is not None else None
         self.alpha_optimizer = torch.optim.Adam([self.log_alpha], lr=cfg.alpha_lr, capturable=capture_actor)
         self.target_entropy = 0.5 * action_dim * math.log(
             2 * math.pi * math.e * cfg.target_entropy_sigma ** 2
@@ -340,7 +322,7 @@ class Qflex(nn.Module):
         actor_optimizers = [self.actor_optimizer]
         if cfg.entropy:
             actor_optimizers.append(self.alpha_optimizer)
-        if cfg.flow:
+        if self.flow_optimizer is not None:
             actor_optimizers.append(self.flow_optimizer)
         self._actor_update = CapturedUpdate(
             self._update_actor_batch, self, actor_optimizers, capture_actor, label="Qflex actor/flow",
@@ -356,16 +338,19 @@ class Qflex(nn.Module):
         return alpha if self.cfg.entropy else torch.zeros_like(alpha)
 
     def training_state_dict(self) -> dict:
-        return {"policy": self.state_dict(), "actor_optimizer": self.actor_optimizer.state_dict(),
-                "critic_optimizer": self.critic_optimizer.state_dict(),
-                "flow_optimizer": self.flow_optimizer.state_dict(),
-                "alpha_optimizer": self.alpha_optimizer.state_dict()}
+        state = {"policy": self.state_dict(), "actor_optimizer": self.actor_optimizer.state_dict(),
+                 "critic_optimizer": self.critic_optimizer.state_dict(),
+                 "alpha_optimizer": self.alpha_optimizer.state_dict()}
+        if self.flow_optimizer is not None:
+            state["flow_optimizer"] = self.flow_optimizer.state_dict()
+        return state
 
     def load_training_state_dict(self, state: dict) -> None:
         self.load_state_dict(state["policy"])
         self.actor_optimizer.load_state_dict(state["actor_optimizer"])
         self.critic_optimizer.load_state_dict(state["critic_optimizer"])
-        self.flow_optimizer.load_state_dict(state["flow_optimizer"])
+        if self.flow_optimizer is not None:
+            self.flow_optimizer.load_state_dict(state["flow_optimizer"])
         self.alpha_optimizer.load_state_dict(state["alpha_optimizer"])
         self._critic_update.reset()
         self._actor_update.reset()
@@ -376,8 +361,11 @@ class Qflex(nn.Module):
         normalized = self.policy_norm.normalize(obs)
         distribution = self.actor.distribution(normalized)
         action = distribution.mean if deterministic else distribution.sample()
-        if self.cfg.flow:
+        if self.flow is not None:
             action = self.flow.integrate(normalized, action, self.cfg.flow_steps)
+        elif self.cfg.exploration == "ascent" and not deterministic:
+            critic_obs = self.critic_norm.normalize(stack_groups(tensordict["observation"], self.cfg.critic_obs_keys))
+            action = self._improve_actions(critic_obs, action)
         tensordict["action"] = action
         return tensordict
 
@@ -494,20 +482,23 @@ class Qflex(nn.Module):
     def _improve_actions(self, critic_obs: torch.Tensor, initial: torch.Tensor) -> torch.Tensor:
         """Scale-free gradient ascent on the actor objective, projected to max_displacement.
 
-        Call with critic parameters held out; gradients flow only to the actions.
+        ``torch.func.grad`` differentiates only the actions, never accumulates
+        parameter gradients, and works under ``no_grad`` and ``torch.compile``.
         """
         cfg = self.cfg
-        initial = initial.detach()
+        critic_obs, initial = critic_obs.detach(), initial.detach()
+
+        def objective(action: torch.Tensor) -> torch.Tensor:
+            return self._policy_value(critic_obs, action).sum()
+
         action = initial
         for _ in range(cfg.ascent_steps):
-            action = action.detach().requires_grad_(True)
-            value = self._policy_value(critic_obs, action).sum()
-            gradient, = torch.autograd.grad(value, action)
+            gradient = torch.func.grad(objective)(action)
             rms = gradient.square().sum(-1).mean().sqrt().clamp_min(1e-12)
-            displacement = action.detach() + cfg.ascent_step_size * gradient / rms - initial
+            displacement = action + cfg.ascent_step_size * gradient / rms - initial
             norm = displacement.norm(dim=-1, keepdim=True).clamp_min(1e-12)
             action = initial + displacement * (cfg.max_displacement / norm).clamp_max(1)
-        return action.detach()
+        return action
 
     def _update_actor(self, *, diagnostics: bool = False) -> dict[str, torch.Tensor]:
         cfg = self.cfg
@@ -554,13 +545,11 @@ class Qflex(nn.Module):
             average_gradients(self.actor.parameters())
             actor_grad = nn.utils.clip_grad_norm_(self.actor.parameters(), cfg.max_grad_norm)
             self.actor_optimizer.step()
-            metrics = {"actor/loss": loss.detach(), "actor/alpha": self._alpha(),
-                       "actor/entropy": entropy.detach(), "actor/grad_norm": actor_grad}
-            if cfg.flow:
-                # The flow transports the same pre-update Gaussian sample.
-                metrics.update(self._update_flow(policy_obs, critic_obs, action.detach(), batch["flow_time"]))
-            else:
-                metrics["executed_action"] = action.detach()
+        metrics = {"actor/loss": loss.detach(), "actor/alpha": self._alpha(),
+                   "actor/entropy": entropy.detach(), "actor/grad_norm": actor_grad}
+        # Guided exploration uses the same pre-update Gaussian sample and mean.
+        metrics.update(self._explore(policy_obs.detach(), critic_obs.detach(), mean.detach(),
+                                     action.detach(), batch["flow_time"]))
         if cfg.entropy:
             alpha_loss = -(self.log_alpha.exp() * (log_prob.detach() + self.target_entropy)).mean()
             self.alpha_optimizer.zero_grad(set_to_none=True)
@@ -572,36 +561,47 @@ class Qflex(nn.Module):
                 target_param.lerp_(source, cfg.tau_actor)
         return TensorDict(metrics, batch_size=[])
 
-    def _update_flow(self, policy_obs: torch.Tensor, critic_obs: torch.Tensor,
-                     initial: torch.Tensor, time: torch.Tensor) -> dict[str, torch.Tensor]:
-        """Fit straight-line flow matching from Gaussian samples to their ascent endpoints."""
+    def _explore(self, policy_obs: torch.Tensor, critic_obs: torch.Tensor, mean: torch.Tensor,
+                 initial: torch.Tensor, time: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Fit the flow when enabled and report the guided-exploration diagnostics.
+
+        Values use the logging units, raw reward times 1 - gamma summed over groups.
+        ``executed_action`` is the action this mode would execute for ``initial``.
+        """
         cfg = self.cfg
-        policy_obs = policy_obs.detach()
-        endpoint = self._improve_actions(critic_obs, initial)
-        velocity = self.flow(policy_obs, initial.lerp(endpoint, time), time)
-        loss = (velocity - (endpoint - initial)).square().sum(-1).mean()
-        self.flow_optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        average_gradients(self.flow.parameters())
-        flow_grad = nn.utils.clip_grad_norm_(self.flow.parameters(), cfg.max_grad_norm)
-        self.flow_optimizer.step()
+        metrics = {}
+        executed = initial
+        if cfg.exploration != "gaussian":
+            endpoint = self._improve_actions(critic_obs, initial)
+            executed = endpoint
+        if self.flow is not None:
+            # Straight-line flow matching from Gaussian samples to their ascent endpoints.
+            velocity = self.flow(policy_obs, initial.lerp(endpoint, time), time)
+            loss = (velocity - (endpoint - initial)).square().sum(-1).mean()
+            self.flow_optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            average_gradients(self.flow.parameters())
+            metrics["flow/grad_norm"] = nn.utils.clip_grad_norm_(self.flow.parameters(), cfg.max_grad_norm)
+            self.flow_optimizer.step()
+            metrics["flow/loss"] = loss.detach()
         with torch.no_grad():
-            sample = self.flow.integrate(policy_obs, initial, cfg.flow_steps)
             scale = self._reward_scale()
 
             def logged(action: torch.Tensor) -> torch.Tensor:
-                # Raw reward units times 1 - gamma, summed over groups.
                 return (self._policy_value(critic_obs, action) * scale).sum(-1)
 
             base = logged(initial)
-            return {
-                "flow/loss": loss.detach(), "flow/grad_norm": flow_grad,
-                "flow/ascent_gain": (logged(endpoint) - base).mean(),
-                "flow/ascent_displacement": (endpoint - initial).norm(dim=-1).mean(),
-                "flow/sample_gain": (logged(sample) - base).mean(),
-                "flow/sample_displacement": (sample - initial).norm(dim=-1).mean(),
-                "executed_action": sample,
-            }
+            # Value the Gaussian noise gives up relative to the mean.
+            metrics["explore/noise_cost"] = (logged(mean) - base).mean()
+            if cfg.exploration != "gaussian":
+                metrics["explore/ascent_gain"] = (logged(endpoint) - base).mean()
+                metrics["explore/ascent_displacement"] = (endpoint - initial).norm(dim=-1).mean()
+            if self.flow is not None:
+                executed = self.flow.integrate(policy_obs, initial, cfg.flow_steps)
+                metrics["explore/flow_gain"] = (logged(executed) - base).mean()
+                metrics["explore/flow_displacement"] = (executed - initial).norm(dim=-1).mean()
+        metrics["executed_action"] = executed
+        return metrics
 
     def train_op(self, batch: TensorDict) -> dict[str, float]:
         for _ in range(self.cfg.update_every * self.cfg.utd_ratio):

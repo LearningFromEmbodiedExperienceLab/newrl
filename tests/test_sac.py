@@ -68,14 +68,18 @@ class SACCriticTests(unittest.TestCase):
             torch.testing.assert_close(expected, actual)
 
     def test_residual_architecture_and_config(self):
-        from newrl.algos.sac import ResidualBody
-        for kind in ("scalar", "c51", "classification"):
-            for muon in (False, True):
+        from newrl.algos.common.modules import ResidualMLP
+        for kind, muon, norm in (("scalar", False, "rms"), ("c51", True, "rms"), ("classification", False, "layer"),
+                                 ("c51", False, "layer"), ("scalar", True, "layer"), ("classification", True, "rms")):
+            with self.subTest(critic=kind, muon=muon, norm=norm):
                 cfg = SACConfig(critic=kind, muon=muon, actor_architecture="residual",
                                 critic_architecture="residual", actor_hidden=(8, 8),
-                                critic_hidden=(8, 8), num_atoms=11)
+                                critic_hidden=(8, 8), num_atoms=11, residual_norm=norm)
                 agent = SAC(cfg, 3, 4, 2, ("a", "b"), 2)
-                self.assertIsInstance(agent.actor.body, ResidualBody)
+                self.assertIsInstance(agent.actor.body, ResidualMLP)
+                norm_type = torch.nn.RMSNorm if norm == "rms" else torch.nn.LayerNorm
+                self.assertIsInstance(agent.actor.body.norm, norm_type)
+                self.assertIsInstance(agent.critic.nets[0][0].blocks[0].norm, norm_type)
                 self.assertEqual(len(agent.actor.body.blocks), 2)
                 obs, action = torch.randn(7, 4), torch.randn(7, 2)
                 prediction = agent.critic(obs, action)
@@ -96,6 +100,8 @@ class SACCriticTests(unittest.TestCase):
             SACConfig(actor_architecture="residual", actor_hidden=(8, 16))
         with self.assertRaisesRegex(ValueError, "architecture"):
             SACConfig(critic_architecture="unknown")
+        with self.assertRaisesRegex(ValueError, "norm"):
+            SACConfig(residual_norm="batch")
 
     def test_hold_out_restores_flags_and_preserves_input_gradients(self):
         module = torch.nn.Linear(2, 1)

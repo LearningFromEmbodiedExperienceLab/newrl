@@ -11,7 +11,9 @@ from torch import nn
 
 from newrl.algos.common.batch import group_width, stack_groups
 from newrl.algos.common.capture import CapturedUpdate
-from newrl.algos.common.modules import MLP, hold_out_net
+from newrl.algos.common.modules import (
+    BODY_ARCHITECTURES, RESIDUAL_NORMS, BodyArchitecture, ResidualNorm, build_body, hold_out_net,
+)
 from newrl.algos.common.normalization import EmpiricalNormalization, RewardNormalization, step_reward_bound
 from newrl.algos.common.optimizer import build_optimizer
 from newrl.algos.common.policy_evaluation import (
@@ -57,8 +59,9 @@ class SACConfig:
     num_atoms: int = 101
     v_range: tuple[float, float] = (-0.5, 5.0)
     sigma_ratio: float = 0.75
-    actor_architecture: Literal["mlp", "residual"] = "mlp"
-    critic_architecture: Literal["mlp", "residual"] = "mlp"
+    actor_architecture: BodyArchitecture = "mlp"
+    critic_architecture: BodyArchitecture = "mlp"
+    residual_norm: ResidualNorm = "rms"
     actor_hidden: tuple[int, ...] = (384, 384)
     critic_hidden: tuple[int, ...] = (512, 512)
     normalize_reward: bool = True
@@ -90,12 +93,14 @@ class SACConfig:
             raise ValueError("Invalid SAC optimization parameter")
         for architecture, hidden in ((self.actor_architecture, self.actor_hidden),
                                      (self.critic_architecture, self.critic_hidden)):
-            if architecture not in ("mlp", "residual"):
+            if architecture not in BODY_ARCHITECTURES:
                 raise ValueError("Unknown SAC network architecture")
             if not hidden or min(hidden) < 1:
                 raise ValueError("SAC networks require positive hidden widths")
             if architecture == "residual" and len(set(hidden)) != 1:
                 raise ValueError("Residual SAC hidden widths must be equal")
+        if self.residual_norm not in RESIDUAL_NORMS:
+            raise ValueError("Unknown SAC residual norm")
         if not 0 <= self.prior_data_ratio <= 1 or not 0 < self.prior_fraction <= 1:
             raise ValueError("Invalid prior sampling ratio or fraction")
 
@@ -114,51 +119,12 @@ class SACConfig:
 cs.store(SACConfig.algo_id, SACConfig(), group="algo")
 
 
-class ResidualBlock(nn.Module):
-    """AA SAC's unconditional RMS-normalized residual block."""
-
-    def __init__(self, width: int) -> None:
-        super().__init__()
-        self.norm = nn.RMSNorm(width)
-        self.layers = nn.Sequential(nn.Linear(width, width), nn.SiLU(),
-                                    nn.Linear(width, width), nn.SiLU())
-
-    def forward(self, values: torch.Tensor) -> torch.Tensor:
-        return values + self.layers(self.norm(values))
-
-
-class ResidualBody(nn.Module):
-    """Input projection followed by AA-style blocks and final RMSNorm."""
-
-    def __init__(self, input_dim: int, hidden: tuple[int, ...], *, critic: bool) -> None:
-        super().__init__()
-        self.input = nn.Linear(input_dim, hidden[0])
-        self.input.weight._non_muon = True
-        self.blocks = nn.Sequential(*(ResidualBlock(hidden[0]) for _ in hidden))
-        self.norm = nn.RMSNorm(hidden[0])
-        # AA initializes the critic projection as well as both residual trunks;
-        # its actor input projection retains the framework default initialization.
-        modules = self.modules() if critic else self.blocks.modules()
-        for module in modules:
-            if isinstance(module, nn.Linear):
-                nn.init.orthogonal_(module.weight)
-                nn.init.zeros_(module.bias)
-
-    def forward(self, values: torch.Tensor) -> torch.Tensor:
-        return self.norm(self.blocks(self.input(values)))
-
-
-def _body(input_dim: int, hidden: tuple[int, ...], architecture: str, *, critic: bool) -> nn.Module:
-    if architecture == "residual":
-        return ResidualBody(input_dim, hidden, critic=critic)
-    return MLP((input_dim, *hidden), activation=nn.SiLU, first_non_muon=True)
-
-
 class Actor(nn.Module):
     def __init__(self, obs_dim: int, action_dim: int, hidden: tuple[int, ...],
-                 architecture: str = "mlp") -> None:
+                 architecture: BodyArchitecture = "mlp", residual_norm: ResidualNorm = "rms") -> None:
         super().__init__()
-        self.body = _body(obs_dim, hidden, architecture, critic=False)
+        # AA's actor input projection keeps the default initialization.
+        self.body = build_body(obs_dim, hidden, architecture, residual_norm=residual_norm, orthogonal_input=False)
         self.head = nn.Linear(hidden[-1], 2 * action_dim)
         self.head.weight._non_muon = True
         nn.init.zeros_(self.head.weight)
@@ -183,7 +149,8 @@ class Critic(nn.Module):
         self.target_aggregation = cfg.target_q_aggregation
         self.register_buffer("support", torch.linspace(*cfg.v_range, cfg.num_atoms))
         self.nets = nn.ModuleList([
-            nn.Sequential(_body(obs_dim + action_dim, cfg.critic_hidden, cfg.critic_architecture, critic=True),
+            nn.Sequential(build_body(obs_dim + action_dim, cfg.critic_hidden, cfg.critic_architecture,
+                                     residual_norm=cfg.residual_norm),
                           nn.Linear(cfg.critic_hidden[-1], groups * self.atoms))
             for _ in range(cfg.num_critics)
         ])
@@ -252,7 +219,7 @@ class SAC(nn.Module):
         super().__init__()
         self.cfg, self.reward_groups, self.num_envs = cfg, reward_groups, num_envs
         self.action_dim = action_dim
-        self.actor = Actor(policy_dim, action_dim, cfg.actor_hidden, cfg.actor_architecture)
+        self.actor = Actor(policy_dim, action_dim, cfg.actor_hidden, cfg.actor_architecture, cfg.residual_norm)
         self.critic = Critic(cfg, critic_dim, action_dim, len(reward_groups))
         self.actor_target = copy.deepcopy(self.actor).requires_grad_(False)
         self.critic_target = copy.deepcopy(self.critic).requires_grad_(False)

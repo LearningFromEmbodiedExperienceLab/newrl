@@ -28,8 +28,16 @@ once to isolate the cause. Failures seen along the way:
 - The reference Gaussian's entropy collapsed.
 
 The current learner is a copy of NewRL SAC with only Qflex's central idea added:
-Q-gradient action improvement distilled into a flow. `algo.flow=false` reproduces
-SAC exactly. A test verifies this on identical weights and batches.
+Q-gradient action improvement. `algo.exploration` selects whether that
+improvement is distilled into a flow (`flow`, as in the reference), applied
+directly while acting (`ascent`), or omitted (`gaussian`, which reproduces SAC
+exactly; a test verifies this on identical weights and batches).
+
+The `ascent` mode tests whether the flow is needed at all. During training the
+critic and its privileged observations are available, so direct ascent is exact
+and has no lagging target. The flow only approximates the ascent map that keeps
+changing as the critic and the Gaussian move. On a G1 checkpoint the flow
+recovered about half of the direct ascent's gain.
 
 ## Algorithm
 
@@ -44,9 +52,10 @@ SAC exactly. A test verifies this on identical weights and batches.
    is projected onto an L2 ball of radius `max_displacement`.
 4. **Flow matching:** regress `v(s, a0 + t(a* - a0), t)` onto `a* - a0` with
    `t ~ U(0, 1)`.
-5. **Acting:** Gaussian sample (or mean when deterministic), then `flow_steps`
-   left-endpoint Euler steps. The zero-initialized flow head makes the untrained
-   flow the identity.
+5. **Acting:** in `flow` mode, Gaussian sample (or mean when deterministic),
+   then `flow_steps` left-endpoint Euler steps. The zero-initialized flow head
+   makes the untrained flow the identity. In `ascent` mode, step 3 applied to
+   the sample; deterministic acting uses the mean.
 
 ## Differences from the reference
 
@@ -62,18 +71,20 @@ SAC exactly. A test verifies this on identical weights and batches.
 | Action bounds | Clip to `[-1, 1]` | None; SAC's soft mean bound, and flow displacement is limited by the ascent cap |
 | Rewards and inputs | Raw rewards, `reward_scale` multiplier | SAC's normalization and value logging (raw reward times `1 - gamma`) |
 | Optimizer | Adam, betas `(0.5, 0.999)`, lr 3e-4 | SAC's AdamW or Muon, lr 5e-4, gradient clipping |
-| Defaults | 20 ascent and 20 Euler steps | 10 and 10 |
-| Diagnostics | Flow superiority, entropy, gradient statistics | SAC's metrics plus `flow/ascent_gain`, `flow/sample_gain` and their displacements |
+| Defaults | 20 ascent and 20 Euler steps | 10 and 10; step size 0.1, displacement cap 1.0 |
+| Executed action | Flow transport | `exploration`: flow transport, direct ascent, or the Gaussian sample |
+| Diagnostics | Flow superiority, entropy, gradient statistics | SAC's metrics plus `explore/noise_cost`, `explore/ascent_gain`, `explore/flow_gain` and their displacements |
 
-`flow/sample_gain` measures the learned flow's own improvement over the Gaussian
-sample it transports. `flow/ascent_gain` measures only the targets. A sample gain
-near zero means the flow adds nothing beyond SAC.
+`explore/flow_gain` measures the learned flow's own improvement over the Gaussian
+sample it transports. `explore/ascent_gain` measures the ascent targets. Both are
+best read against `explore/noise_cost`, the value the Gaussian noise gives up.
 
 ## Validation
 
 Unit tests cover:
 
-- exact SAC parity with `flow=false`;
+- exact SAC parity with `exploration=gaussian`;
+- ascent-mode acting, including compilation with `fullgraph=True`;
 - the identity of the untrained flow, and the Euler grid;
 - scale-free ascent and the displacement projection;
 - the flow-matching loss, and learning a constant improvement direction;
