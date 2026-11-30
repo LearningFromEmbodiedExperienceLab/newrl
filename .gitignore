@@ -27,3 +27,5 @@ wheels/
 .codex/
 /viewer/node_modules/
 /src/newrl/visualizations/browser_assets/
+
+/data/

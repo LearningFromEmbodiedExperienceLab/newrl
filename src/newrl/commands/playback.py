@@ -66,6 +66,11 @@ def build_playback(
         raise ValueError("Specify task=<preset> or checkpoint=<path>")
     if num_envs is not None:
         task = replace(task, num_envs=num_envs)
+    if task.name == "G1WeaveRobotTracking":
+        from .weave_playback import Smalltable, WeavePlaybackMDP
+
+        task = replace(task, objects={**task.objects, "smalltable": Smalltable()},
+                       mdp=WeavePlaybackMDP.from_tracking(task.mdp))
     prepare_task = getattr(algo, "prepare_task", None)
     if prepare_task is not None:
         task = prepare_task(task)
