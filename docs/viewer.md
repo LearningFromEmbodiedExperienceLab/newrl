@@ -57,7 +57,10 @@ to descend and **E** to ascend. Hold **Shift** to move faster or **Ctrl** to
 move more slowly. **X** also slows movement when the viewport has focus,
 including for keys that Chrome reserves as Ctrl shortcuts.
 Press **Space** in the viewport or click **Pause simulation** to stop
-simulation stepping. The camera and recording remain active while paused.
+simulation stepping. **Reset selected** restores the followed world;
+**Reset all** restores every world. Reset is available only in live playback,
+including while paused at the latest step, and is disabled while scrubbing the
+timeline. The camera and recording remain active while paused.
 Use `viewer.port` to select the preferred port. The **Scene** panel toggles
 ground, robot visuals, collision geometry, camera frustums, and individual
 Gaussian clouds. Frustums follow the selected world and remain available

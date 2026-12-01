@@ -67,7 +67,11 @@ def play_timeline(cfg: TimelinePlayConfig) -> None:
                 tick = branch.tick
                 publish(tick, carry, jump=True)
                 viewer.set_paused(False)
+            requested = viewer.take_reset_ids(env.device)
             if not viewer.should_step():
+                if requested is not None:
+                    carry = env.reset(requested)
+                    publish(tick, carry, jump=True, episode_split=True)
                 viewer.camera_previews.sample()
                 sleep(0.02)
                 continue
@@ -80,6 +84,8 @@ def play_timeline(cfg: TimelinePlayConfig) -> None:
             transition = env.step(decision)
             tick += 1
             finished = transition["done"].squeeze(-1).nonzero(as_tuple=True)[0]
+            if requested is not None:
+                finished = torch.unique(torch.cat((finished, requested))) if finished.numel() else requested
             if finished.numel():
                 publish(tick, None)
                 carry = env.reset(finished)

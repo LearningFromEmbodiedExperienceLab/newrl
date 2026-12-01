@@ -61,9 +61,11 @@ def play(cfg: PlayConfig) -> None:
         carry = env.reset()
         steps = resets = 0
         marker_step = None
+        take_reset = getattr(viewer, "take_reset_ids", None)
         while (cfg.steps is None or steps < cfg.steps) and (
             viewer is None or viewer.is_running()
         ):
+            requested = take_reset(env.device) if take_reset is not None else None
             if viewer is None or viewer.should_step():
                 decision = carry.clone()
                 if policy is not None:
@@ -89,8 +91,22 @@ def play(cfg: PlayConfig) -> None:
                 finished = transition["done"].squeeze(-1).nonzero(as_tuple=True)[0]
             else:
                 finished = None
+            ids = [
+                group for group in (finished, requested)
+                if group is not None and group.numel()
+            ]
+            if len(ids) == 1:
+                ids = ids[0]
+            elif ids:
+                ids = torch.unique(torch.cat(ids))
+            else:
+                ids = None
+            if ids is not None:
+                reset = env.reset(ids)
+                carry[ids] = reset.select(*carry.keys())[ids]
+                resets += ids.numel()
             if viewer is not None:
-                viewer.begin_frame(steps * env.control_dt)
+                viewer.begin_frame(steps * env.control_dt, jump=requested is not None)
                 if task_playback is not None and marker_step != steps:
                     task_playback.update()
                     marker_step = steps
@@ -98,10 +114,6 @@ def play(cfg: PlayConfig) -> None:
                 if viser_playback is not None:
                     viser_playback.update(env.state)
                 viewer.end_frame()
-            if finished is not None and finished.numel():
-                reset = env.reset(finished)
-                carry[finished] = reset.select(*carry.keys())[finished]
-                resets += finished.numel()
         print(f"worlds={env.num_envs} control_steps={steps} world_resets={resets}")
     except KeyboardInterrupt:
         pass
