@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from time import perf_counter
 
 import warp as wp
 from dataclasses import dataclass, field
@@ -11,6 +12,7 @@ import torch
 from newrl.commands.playback import PlaybackConfig, build_playback
 from newrl.projects import load_projects
 from newrl.utils.config import main as config_main
+from newrl.utils.status import StatusBoard, playback_rows, quiet_simulator_logs, viewer_url
 from newrl.visualizations.configs import BrowserViewerConfig, GLViewerConfig, ViserViewerConfig, viewer_world_offsets
 from newrl.visualizations.task import TaskVisualizationPlayback
 
@@ -30,10 +32,23 @@ class PlayConfig(PlaybackConfig):
             raise ValueError("num_envs must be positive")
 
 
+def _end_reason(transition, finished) -> str:
+    reasons = [
+        name
+        for group in ("termination_terms", "truncation_terms")
+        for name, flag in transition[group].items()
+        if bool(flag[finished].any())
+    ]
+    return ", ".join(reasons) or "reset"
+
+
 @config_main(PlayConfig, defaults={"task.num_envs": 4})
 def play(cfg: PlayConfig) -> None:
+    if cfg.status:
+        quiet_simulator_logs()
     viewer = None
     log = None
+    board = StatusBoard() if cfg.status else None
     try:
         env, policy = build_playback(
             cfg, default_worlds=4, num_envs=cfg.num_envs,
@@ -61,7 +76,27 @@ def play(cfg: PlayConfig) -> None:
         carry = env.reset()
         steps = resets = 0
         marker_step = None
+        last = None
+        shown = 0.0
+        url = viewer_url(viewer)
         take_reset = getattr(viewer, "take_reset_ids", None)
+
+        def show(force: bool = False) -> None:
+            nonlocal shown
+            if board is None:
+                return
+            now = perf_counter()
+            if not force and now - shown < 0.5:
+                return
+            paused = viewer.is_paused() if viewer is not None and hasattr(viewer, "is_paused") else None
+            board.update(playback_rows(
+                name=env.config.name, worlds=env.num_envs, step=steps,
+                time_s=steps * env.control_dt, paused=paused, resets=resets,
+                last=last, url=url,
+            ))
+            shown = now
+
+        show(force=True)
         while (cfg.steps is None or steps < cfg.steps) and (
             viewer is None or viewer.is_running()
         ):
@@ -102,9 +137,14 @@ def play(cfg: PlayConfig) -> None:
             else:
                 ids = None
             if ids is not None:
+                if finished is not None and finished.numel() and transition is not None:
+                    last = _end_reason(transition, finished)
+                elif requested is not None:
+                    last = "viewer"
                 reset = env.reset(ids)
                 carry[ids] = reset.select(*carry.keys())[ids]
                 resets += ids.numel()
+                show(force=True)
             if viewer is not None:
                 viewer.begin_frame(steps * env.control_dt, jump=requested is not None)
                 if task_playback is not None and marker_step != steps:
@@ -114,10 +154,17 @@ def play(cfg: PlayConfig) -> None:
                 if viser_playback is not None:
                     viser_playback.update(env.state)
                 viewer.end_frame()
-        print(f"worlds={env.num_envs} control_steps={steps} world_resets={resets}")
+            show()
+        summary = f"worlds={env.num_envs} control_steps={steps} world_resets={resets}"
+        if board is None:
+            print(summary)
+        else:
+            board.event(summary)
     except KeyboardInterrupt:
         pass
     finally:
+        if board is not None:
+            board.close()
         if log is not None:
             log.close()
         if viewer is not None:

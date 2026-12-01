@@ -8,6 +8,8 @@ Play a trained on-policy learner with the task saved in its checkpoint.
 newrl play checkpoint=path/to/checkpoint.pt
 ```
 
+Playback prints a short status board (task, step, resets, viewer URL) and hides
+Warp's per-kernel load lines. Set `status=false` for the previous logs.
 Playback defaults to four worlds and deterministic actions. Use `num_envs=1`
 for a single world, `deterministic=false` to sample actions, or
 `viewer=none steps=100` for a headless run.

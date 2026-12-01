@@ -1,12 +1,13 @@
 """Run a single world in the custom viewer with rewind and branching."""
 
 from dataclasses import dataclass, field
-from time import monotonic, sleep
+from time import monotonic, perf_counter, sleep
 
 import torch
 
 from newrl.commands.playback import PlaybackConfig, build_playback
 from newrl.projects import load_projects
+from newrl.utils.status import StatusBoard, playback_rows, quiet_simulator_logs, viewer_url
 from newrl.visualizations.timeline import Timeline
 from newrl.utils.config import main as config_main
 from newrl.visualizations.configs import BrowserViewerConfig
@@ -30,6 +31,9 @@ class TimelinePlayConfig(PlaybackConfig):
 
 @config_main(TimelinePlayConfig, defaults={"task.num_envs": 1})
 def play_timeline(cfg: TimelinePlayConfig) -> None:
+    if cfg.status:
+        quiet_simulator_logs()
+    board = StatusBoard() if cfg.status else None
     env, policy = build_playback(
         cfg, default_worlds=1, num_envs=1,
         task_visualizations=cfg.viewer.task_visualizations,
@@ -58,7 +62,27 @@ def play_timeline(cfg: TimelinePlayConfig) -> None:
         viewer.set_world_offsets((0.0, 0.0, 0.0))
         carry = env.reset()
         tick = 0
+        resets = 0
+        last = None
+        shown = 0.0
+        url = viewer_url(viewer)
+
+        def show(force: bool = False) -> None:
+            nonlocal shown
+            if board is None:
+                return
+            now = perf_counter()
+            if not force and now - shown < 0.5:
+                return
+            board.update(playback_rows(
+                name=env.config.name, worlds=1, step=tick,
+                time_s=tick * env.control_dt, paused=viewer.is_paused(),
+                resets=resets, last=last, url=url,
+            ))
+            shown = now
+
         publish(tick, carry)
+        show(force=True)
         while viewer.is_running():
             if (branch := timeline.take_branch()) is not None:
                 assert branch.checkpoint is not None
@@ -70,9 +94,13 @@ def play_timeline(cfg: TimelinePlayConfig) -> None:
             requested = viewer.take_reset_ids(env.device)
             if not viewer.should_step():
                 if requested is not None:
+                    last = "viewer"
+                    resets += requested.numel()
                     carry = env.reset(requested)
                     publish(tick, carry, jump=True, episode_split=True)
+                    show(force=True)
                 viewer.camera_previews.sample()
+                show()
                 sleep(0.02)
                 continue
             deadline = monotonic() + env.control_dt
@@ -87,17 +115,31 @@ def play_timeline(cfg: TimelinePlayConfig) -> None:
             if requested is not None:
                 finished = torch.unique(torch.cat((finished, requested))) if finished.numel() else requested
             if finished.numel():
+                reasons = [
+                    name
+                    for group in ("termination_terms", "truncation_terms")
+                    for name, flag in transition[group].items()
+                    if bool(flag[finished].any())
+                ]
+                last = ", ".join(reasons) or "reset"
+                if requested is not None:
+                    last = f"{last}, viewer" if reasons else "viewer"
+                resets += finished.numel()
                 publish(tick, None)
                 carry = env.reset(finished)
                 publish(tick, carry, jump=True, episode_split=True)
+                show(force=True)
             else:
                 carry = transition.select(*carry.keys())
                 publish(tick, carry)
+                show()
             if (remaining := deadline - monotonic()) > 0:
                 sleep(remaining)
     except KeyboardInterrupt:
         pass
     finally:
+        if board is not None:
+            board.close()
         viewer.close()
 
 

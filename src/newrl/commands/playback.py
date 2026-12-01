@@ -28,6 +28,7 @@ class PlaybackConfig:
     algo: LearnerConfig | None = field(default=None, metadata={"preset_group": "algo"})
     discard_unused_obs: bool = False
     randomize_hiking_spawns: bool = False
+    status: bool = True
 
     def __post_init__(self) -> None:
         if self.episode_steps < 1:

@@ -1,0 +1,133 @@
+"""A few status rows for an interactive terminal.
+
+A TTY rewrites the rows in place. Any other stream prints one compact line per
+update. Events scroll above the rows. ``status=false`` on a command skips this
+and keeps the previous log lines.
+"""
+
+from __future__ import annotations
+
+import shutil
+import sys
+from typing import TextIO
+
+
+def quiet_simulator_logs() -> None:
+    """Hide Warp's per-kernel load lines while a status board is active.
+
+    Leaves an explicit debug or warning threshold alone.
+    """
+    import warp as wp
+
+    if wp.config.log_level == wp.LOG_INFO:
+        wp.config.log_level = wp.LOG_WARNING
+
+
+def format_count(value: float) -> str:
+    magnitude = abs(value)
+    for scale, suffix in ((1e9, "B"), (1e6, "M"), (1e3, "k")):
+        if magnitude >= scale:
+            return f"{value / scale:.1f}{suffix}"
+    return f"{value:.0f}"
+
+
+def format_rate(value: float) -> str:
+    return f"{format_count(value)}/s"
+
+
+def viewer_url(viewer: object) -> str | None:
+    server = getattr(viewer, "server", None)
+    port = getattr(server, "server_port", None)
+    if port is None:
+        return None
+    return f"http://127.0.0.1:{port}"
+
+
+def playback_rows(
+    *,
+    name: str,
+    worlds: int,
+    step: int,
+    time_s: float,
+    paused: bool | None,
+    resets: int,
+    last: str | None,
+    url: str | None,
+) -> list[str]:
+    motion = "headless" if paused is None else ("paused" if paused else "running")
+    detail = f"resets {resets}"
+    if last:
+        detail += f"   last {last}"
+    rows = [
+        f"{name}   worlds {worlds}   step {step}   {time_s:.1f} s   {motion}",
+        detail,
+    ]
+    if url:
+        rows.append(f"viewer  {url}")
+    return rows
+
+
+class StatusBoard:
+    """Rewrite a short status block, or print compact lines when not a TTY."""
+
+    def __init__(self, stream: TextIO | None = None) -> None:
+        self.stream = sys.stdout if stream is None else stream
+        self._rows: list[str] = []
+        self._drawn = 0
+
+    @property
+    def _tty(self) -> bool:
+        return bool(getattr(self.stream, "isatty", lambda: False)())
+
+    def __enter__(self) -> StatusBoard:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def update(self, rows: list[str]) -> None:
+        rows = [self._clip(row) for row in rows]
+        if not rows:
+            return
+        if not self._tty:
+            self.stream.write(" | ".join(rows) + "\n")
+            self.stream.flush()
+            self._rows = rows
+            return
+        if self._drawn:
+            self.stream.write(f"\x1b[{self._drawn}F")
+        for row in rows:
+            self.stream.write(f"\x1b[2K{row}\n")
+        extra = self._drawn - len(rows)
+        for _ in range(max(extra, 0)):
+            self.stream.write("\x1b[2K\n")
+        if extra > 0:
+            self.stream.write(f"\x1b[{extra}F")
+        self._drawn = len(rows)
+        self._rows = rows
+        self.stream.flush()
+
+    def event(self, message: str) -> None:
+        """Scroll a one-line notice above the status rows."""
+        if self._tty and self._drawn:
+            self.stream.write(f"\x1b[{self._drawn}F")
+            for _ in range(self._drawn):
+                self.stream.write("\x1b[2K\n")
+            self.stream.write(f"\x1b[{self._drawn}F")
+            self._drawn = 0
+        self.stream.write(message.rstrip() + "\n")
+        self.stream.flush()
+        if self._rows and self._tty:
+            self.update(self._rows)
+
+    def close(self) -> None:
+        if self._tty and self._drawn:
+            self.stream.write("\n")
+            self.stream.flush()
+        self._drawn = 0
+
+    def _clip(self, row: str) -> str:
+        if not self._tty:
+            return row
+        width = shutil.get_terminal_size(fallback=(80, 24)).columns
+        return row[:width]

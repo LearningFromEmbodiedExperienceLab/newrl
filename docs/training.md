@@ -2,8 +2,14 @@
 
 ## Logging, checkpoints, and distributed runs
 
+The terminal shows a three-line status board: iteration and ETA, rollout rate
+and update time, and return plus the highest-weighted reward terms. Checkpoint
+saves print above it. Set `status=false` to restore the full one-line metric
+log and Warp's per-kernel load messages. The same switch applies to `newrl play`
+and `newrl play-timeline`.
+
 Enable W&B with `logger.enabled=true`, or add `logger.mode=offline` to
-record locally. The trainer names runs `<index>-<task>-<algo>-<UTC timestamp>`,
+record locally. W&B still receives every metric when the status board is on. The trainer names runs `<index>-<task>-<algo>-<UTC timestamp>`,
 where `<index>` is W&B's project-wise run counter. It groups runs by task in
 W&B and stores logs under `outputs_train/<task>/wandb/` relative to the
 working directory. Use `logger.name` or `logger.group` to override the display

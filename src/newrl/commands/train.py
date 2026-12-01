@@ -22,6 +22,7 @@ from newrl.projects import load_projects
 from newrl.utils.config import dump, main
 from newrl.utils.logging import RunLogger, WandbConfig
 from newrl.utils.nan_guard import check_metrics_finite, check_module_finite
+from newrl.utils.status import StatusBoard, format_count, format_rate, quiet_simulator_logs
 from newrl.utils.memory import CudaMemoryProfiler, replay_bytes, write_memory_chart
 from newrl.utils.distributed import broadcast_module, max_times, rank, reduce_sum, training_process, world_size
 
@@ -41,6 +42,7 @@ class TrainConfig:
     memory_profile_warmup: int = 2
     discard_unused_obs: bool = True
     nan_guard: bool = True
+    status: bool = True
 
     def __post_init__(self) -> None:
         if self.checkpoint_interval < 0:
@@ -189,7 +191,35 @@ def train(cfg: TrainConfig) -> None:
         _train(cfg)
 
 
+def _status_rows(cfg: TrainConfig, env: StatefulEnvironment, metrics: dict, *, iteration: int, frames: int, eta: str) -> list[str]:
+    if "train/return" in metrics:
+        score = f"return {metrics['train/return']:.2f}"
+    else:
+        score = f"reward {metrics['train/reward_mean']:.3f}"
+    ranked = []
+    for group, reward_group in env.mdp.rewards.items():
+        for name, term in reward_group.terms:
+            weight = getattr(term, "weight", None)
+            key = f"train/reward_terms/{group}/{name}"
+            if weight is None or key not in metrics:
+                continue
+            ranked.append((abs(float(weight)), name, metrics[key]))
+    ranked.sort(reverse=True)
+    terms = "   ".join(f"{name} {value:.2f}" for _, name, value in ranked[:3])
+    return [
+        f"{cfg.task.name}   iter {iteration + 1}/{cfg.iterations}   ETA {eta}",
+        (
+            f"rollout {format_rate(metrics['performance/rollout_fps'])}"
+            f"   update {metrics['performance/training_time'] * 1000:.0f} ms"
+            f"   frames {format_count(frames)}"
+        ),
+        f"{score}   {terms}".rstrip(),
+    ]
+
+
 def _train(cfg: TrainConfig) -> None:
+    if cfg.status:
+        quiet_simulator_logs()
     title = f"{cfg.task.name}-{cfg.algo.name}-ETA:"
     setproctitle(f"{title}--:--:--")
     run_id = token_hex(4)
@@ -243,11 +273,16 @@ def _train(cfg: TrainConfig) -> None:
     if logger is not None and logger.name is not None:
         title = f"{logger.name}-ETA:"
         setproctitle(f"{title}--:--:--")
+    board = StatusBoard() if cfg.status and primary else None
     try:
         if world_size() > 1:
             dist.barrier()
             if primary:
-                print(f"All {world_size()} workers ready. Starting rollout collection.", flush=True)
+                message = f"All {world_size()} workers ready. Starting rollout collection."
+                if board is None:
+                    print(message, flush=True)
+                else:
+                    board.event(message)
         frames = 0
 
         # Optional warmup phase
@@ -311,28 +346,43 @@ def _train(cfg: TrainConfig) -> None:
             frames += rollout_frames
             if logger is not None:
                 logger.log(metrics, step=iteration)
-            summary = " ".join(f"{key}={value:.4f}" for key, value in metrics.items())
-            if primary:
-                print(f"iter={iteration} env_frames={frames} {summary}", flush=True)
             completed = iteration + 1
+            remaining = round(
+                (perf_counter() - loop_start) / completed * (cfg.iterations - completed)
+            )
+            hours, remainder = divmod(remaining, 3600)
+            minutes, seconds = divmod(remainder, 60)
+            eta = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+            setproctitle(f"{title}{eta}")
+            if primary and board is not None:
+                board.update(_status_rows(
+                    cfg, env, metrics, iteration=iteration, frames=frames, eta=eta,
+                ))
+            elif primary:
+                summary = " ".join(f"{key}={value:.4f}" for key, value in metrics.items())
+                print(f"iter={iteration} env_frames={frames} {summary}", flush=True)
             if memory_samples and completed == memory_profile_end:
                 chart_path = (
                     _task_output_dir(cfg.task.name)
                     / "profiles" / run_id / "gpu_memory.svg"
                 )
                 write_memory_chart(chart_path, memory_samples)
-                print(f"Saved GPU memory chart to {chart_path}", flush=True)
+                message = f"Saved GPU memory chart to {chart_path}"
+                if board is None:
+                    print(message, flush=True)
+                else:
+                    board.event(message)
             if logger is not None and checkpoint_dir is not None and (completed % cfg.checkpoint_interval == 0 or completed == cfg.iterations):
                 path = _save_checkpoint(checkpoint_dir, policy, cfg, completed, frames)
                 logger.save_checkpoint(path)
-                print(f"Saved checkpoint {path}", flush=True)
-            remaining = round(
-                (perf_counter() - loop_start) / completed * (cfg.iterations - completed)
-            )
-            hours, remainder = divmod(remaining, 3600)
-            minutes, seconds = divmod(remainder, 60)
-            setproctitle(f"{title}{hours:02d}:{minutes:02d}:{seconds:02d}")
+                message = f"Saved checkpoint {path}"
+                if board is None:
+                    print(message, flush=True)
+                else:
+                    board.event(message)
     finally:
+        if board is not None:
+            board.close()
         if logger is not None:
             logger.finish()
 
