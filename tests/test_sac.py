@@ -193,6 +193,38 @@ class SACCriticTests(unittest.TestCase):
         torch.testing.assert_close(metrics["critic/value_terminated"], expected_terminated)
         self.assertFalse(torch.allclose(metrics["critic/value_terminated"], metrics["critic/value_mean"]))
 
+    def test_nstep_diagnostics(self):
+        cfg = SACConfig(critic="scalar", actor_hidden=(8,), critic_hidden=(8,),
+                        policy_obs_keys=("obs",), critic_obs_keys=("obs",), batch_size=4, n_steps=3)
+        learner = SAC(cfg, 2, 2, 3, ("a", "b"), 1)
+        obs = torch.randn(4, 3, 2)
+        with torch.no_grad():
+            mean, std = learner.actor(learner.policy_norm.normalize(obs))
+        # Replayed actions one standard deviation away in every coordinate give z = 1.
+        action = mean + std
+        valid = torch.tensor([[True, True, True], [True, True, False], [True, False, False], [True, True, True]])
+        batch = TensorDict({"observation": {"obs": obs}, "action": action,
+                            "valid": valid.unsqueeze(-1)}, [4, 3])
+        torch.manual_seed(7)
+        metrics = learner._nstep_diagnostics(batch)
+        torch.testing.assert_close(metrics["critic/action_mismatch_z"], torch.tensor(1.))
+        torch.manual_seed(7)
+        later = obs[:, 1:]
+        with torch.no_grad():
+            distribution = learner.actor.distribution(learner.policy_norm.normalize(later))
+            fresh = distribution.sample()
+            scale = learner._reward_scale()
+
+            def value(sample):
+                return (learner.critic.values(learner.critic(later, sample)).mean(-2) * scale).sum(-1)
+
+            advantage = value(action[:, 1:]) - value(fresh)
+        bias = (advantage * torch.tensor([0.99, 0.99 ** 2]) * valid[:, 1:].float()).sum(-1)
+        torch.testing.assert_close(metrics["critic/nstep_bias"], bias.mean())
+        torch.testing.assert_close(metrics["critic/nstep_bias_abs"], bias.abs().mean())
+        # Rows whose window ends after the first transition contribute no bias.
+        self.assertEqual(bias[2].item(), 0.)
+
     def test_replay_window_stops_at_episode_boundary(self):
         replay = ReplayBuffer(3, 1, "cpu")
         for step, done in ((0, False), (1, True), (0, False)):
@@ -352,7 +384,12 @@ class SACEnvironmentTests(unittest.TestCase):
                 self.assertTrue({
                     "actor/entropy", "actor/grad_norm", "critic/grad_norm",
                     "critic/value_mean", "critic/value_terminated", "reward/scale",
+                    "critic/action_mismatch_z", "critic/nstep_bias", "critic/nstep_bias_abs",
                 }.issubset(metrics))
+                from newrl.utils.memory import replay_bytes
+                storage = learner.replay.storage
+                expected = sum(value.untyped_storage().nbytes() for value in storage.values(True, True))
+                self.assertEqual(replay_bytes(learner), expected)
                 checkpoint = learner.training_state_dict()
                 other = replace(cfg).build(env)
                 other.load_training_state_dict(checkpoint)

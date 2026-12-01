@@ -416,13 +416,53 @@ class Qflex(nn.Module):
         ))
         return transition.exclude("physical_state", ("next", "physical_state"))
 
-    def _update(self) -> dict[str, torch.Tensor]:
+    def _update(self, *, diagnostics: bool = False) -> dict[str, torch.Tensor]:
         cfg = self.cfg
-        batch, _ = sample_replay_mix(self.replay, self.prior, cfg.batch_size, cfg.prior_data_ratio, cfg.n_steps)
+        batch, online_count = sample_replay_mix(
+            self.replay, self.prior, cfg.batch_size, cfg.prior_data_ratio, cfg.n_steps,
+        )
         noise_shape = (cfg.batch_size, self.action_dim)
         batch["target_action_noise"] = torch.randn(noise_shape, device=self.device).unsqueeze(1).expand(-1, cfg.n_steps, -1)
         batch["target_smoothing_noise"] = torch.randn(noise_shape, device=self.device).unsqueeze(1).expand(-1, cfg.n_steps, -1)
-        return dict(self._critic_update(batch).items())
+        metrics = dict(self._critic_update(batch).items())
+        if diagnostics and cfg.n_steps > 1 and online_count:
+            # Prior rows follow the online rows and are excluded.
+            metrics.update(self._nstep_diagnostics(batch[:online_count]))
+        return metrics
+
+    @torch.no_grad()
+    def _nstep_diagnostics(self, batch: TensorDict) -> dict[str, torch.Tensor]:
+        """Off-policy gap of replayed n-step targets, on online [batch, n_steps] windows.
+
+        ``action_mismatch_z`` is |(a - mean) / std| / sqrt(action_dim) for replayed
+        actions at t+1..t+n-1 under the current actor: about one for fresh data,
+        larger as the replay ages. ``nstep_bias`` estimates the target's off-policy
+        bias, sum_k gamma^k * A(s_k, a_k), with the critic's advantage of each
+        replayed action over a fresh actor sample, in value-logging units (raw
+        reward times 1 - gamma). ``nstep_bias_abs`` averages its per-window magnitude.
+        """
+        cfg = self.cfg
+        later = batch[:, 1:]
+        valid = later["valid"].squeeze(-1).to(torch.float32)
+        policy_obs = self.policy_norm.normalize(stack_groups(later["observation"], cfg.policy_obs_keys))
+        critic_obs = self.critic_norm.normalize(stack_groups(later["observation"], cfg.critic_obs_keys))
+        distribution = self.actor.distribution(policy_obs)
+        action = later["action"]
+        mismatch = ((action - distribution.mean) / distribution.stddev).norm(dim=-1) / math.sqrt(self.action_dim)
+        scale = self._reward_scale()
+
+        def value(sample: torch.Tensor) -> torch.Tensor:
+            q = aggregate_critics(self.critic.values(self.critic(critic_obs, sample)), cfg.policy_q_aggregation)
+            return (q * scale).sum(-1)
+
+        advantage = value(action) - value(distribution.sample())
+        discount = cfg.gamma ** torch.arange(1, cfg.n_steps, device=self.device, dtype=advantage.dtype)
+        bias = (advantage * discount * valid).sum(-1)
+        return {
+            "critic/action_mismatch_z": (mismatch * valid).sum() / valid.sum().clamp_min(1),
+            "critic/nstep_bias": bias.mean(),
+            "critic/nstep_bias_abs": bias.abs().mean(),
+        }
 
     def _reward_scale(self) -> torch.Tensor:
         if not self.cfg.normalize_reward:
@@ -604,8 +644,9 @@ class Qflex(nn.Module):
         return metrics
 
     def train_op(self, batch: TensorDict) -> dict[str, float]:
-        for _ in range(self.cfg.update_every * self.cfg.utd_ratio):
-            metrics = self._update()
+        updates = self.cfg.update_every * self.cfg.utd_ratio
+        for index in range(updates):
+            metrics = self._update(diagnostics=index == updates - 1)
         for iteration in range(self.cfg.update_every):
             metrics.update(self._update_actor(diagnostics=iteration == self.cfg.update_every - 1))
         values = torch.stack(tuple(metrics.values())).cpu().tolist()

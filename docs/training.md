@@ -21,6 +21,9 @@ W&B groups training metrics into three sections.
 throughput covers collection. Training throughput includes collection, episode
 statistics, and the update, excluding W&B logging and checkpoint saves.
 
+Off-policy learners also log `performance/replay_mib` on every iteration: the
+GPU memory held by the online replay buffer and any GPU-resident prior archive.
+
 In the Performance section, you can overlay `rollout_ms` and `update_ms`
 in one panel. Use separate panels for the `*_peak_allocated_mib` series
 (PyTorch allocator peaks) and the `*_device_used_mib` series (whole-device
@@ -63,6 +66,21 @@ average raw reward per step, comparable across runs and with Qflex. Configure th
 categorical support with `algo.v_range` and `algo.num_atoms`. Replay stores
 `algo.buffer_steps` control steps per world and samples windows of
 `algo.n_steps` transitions.
+With `n_steps > 1`, the last critic update of each iteration logs the off-policy
+gap of the replayed n-step targets on online rows:
+
+- `critic/action_mismatch_z`: the replayed actions at t+1..t+n−1 measured in
+  current-actor standard deviations, `|(a − mean)/std| / sqrt(action_dim)`. It is
+  about 1 for fresh data and grows as replay ages. Unlike a raw L2 distance, it
+  does not count the exploration noise as drift.
+- `critic/nstep_bias` and `critic/nstep_bias_abs`: the mean and mean magnitude
+  of `sum_k gamma^k * A(s_k, a_k)`. `A` is the critic's advantage of each
+  replayed action over a fresh actor sample, in value-logging units. This
+  estimates how far the replayed target is from the current policy's n-step
+  target. It is about 0 for fresh data, even though the actions are noisy.
+
+Qflex logs the same diagnostics. Its guided behavior makes `nstep_bias` positive
+by design.
 `algo.target_q_aggregation` (default `min`) reduces the critic ensemble in
 Bellman targets; `algo.policy_q_aggregation` (default `mean`) reduces it in the
 actor objective and prior diagnostics. Each accepts `min` or `mean`. With C51,

@@ -18,6 +18,7 @@ _PERFORMANCE_METRICS = {
     "memory/update/torch_peak_mib": ("performance/update_peak_allocated_mib", 1),
     "memory/rollout/device_used_mib": ("performance/rollout_device_used_mib", 1),
     "memory/update/device_used_mib": ("performance/update_device_used_mib", 1),
+    "performance/replay_mib": ("performance/replay_mib", 1),
 }
 
 

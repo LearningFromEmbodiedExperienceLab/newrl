@@ -301,7 +301,8 @@ class QflexEnvironmentTests(unittest.TestCase):
         metrics = agent.train_op(batch)
         self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in metrics.values()))
         self.assertTrue({"actor/entropy", "critic/value_mean", "reward/scale", "flow/loss",
-                         "explore/flow_gain", "explore/ascent_gain", "explore/noise_cost"}.issubset(metrics))
+                         "explore/flow_gain", "explore/ascent_gain", "explore/noise_cost",
+                         "critic/action_mismatch_z", "critic/nstep_bias", "critic/nstep_bias_abs"}.issubset(metrics))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "prior.pt"
             torch.save({"version": 1, "transitions": batch.to_dict()}, path)

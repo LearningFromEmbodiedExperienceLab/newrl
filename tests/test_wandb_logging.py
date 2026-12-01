@@ -30,6 +30,7 @@ class WandbLoggingTests(unittest.TestCase):
                     "performance/train_steps_per_s": 2560,
                     "memory/rollout/torch_peak_mib": 48.5,
                     "memory/rollout/device_used_mib": 64,
+                    "performance/replay_mib": 1536.0,
                 },
                 step=0,
             )
@@ -45,6 +46,7 @@ class WandbLoggingTests(unittest.TestCase):
                     "performance/train_steps_per_s": 2560,
                     "performance/rollout_peak_allocated_mib": 48.5,
                     "performance/rollout_device_used_mib": 64,
+                    "performance/replay_mib": 1536.0,
                 },
                 step=0,
                 commit=True,

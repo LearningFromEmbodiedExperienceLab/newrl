@@ -22,7 +22,7 @@ from newrl.projects import load_projects
 from newrl.utils.config import dump, main
 from newrl.utils.logging import RunLogger, WandbConfig
 from newrl.utils.nan_guard import check_metrics_finite, check_module_finite
-from newrl.utils.memory import CudaMemoryProfiler, write_memory_chart
+from newrl.utils.memory import CudaMemoryProfiler, replay_bytes, write_memory_chart
 from newrl.utils.distributed import broadcast_module, max_times, rank, reduce_sum, training_process, world_size
 
 TRAIN_OUTPUT_DIR = Path("outputs_train")
@@ -291,6 +291,8 @@ def _train(cfg: TrainConfig) -> None:
                 (rollout_time, training_end - training_start, training_end - iteration_start), env.device
             )
             rollout_frames = batch.numel() * world_size()
+            if (replay := replay_bytes(policy)) is not None:
+                metrics["performance/replay_mib"] = replay / 2**20
             metrics.update(
                 {
                     "performance/rollout_fps": rollout_frames / rollout_time,

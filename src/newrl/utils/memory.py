@@ -49,6 +49,14 @@ def storage_bytes(*values: object, seen: set[int] | None  =  None) -> int:
     return total
 
 
+def replay_bytes(policy: object, seen: set[int] | None = None) -> int | None:
+    """CUDA bytes held by a learner's online replay and prior archive, or None without replay."""
+    if not hasattr(policy, "replay"):
+        return None
+    buffers = (getattr(policy, name, None) for name in ("replay", "prior"))
+    return storage_bytes(*(buffer.storage for buffer in buffers if buffer is not None), seen=seen)
+
+
 class CudaMemoryProfiler:
     def __init__(self, device: torch.device) -> None:
         torch.cuda.init()
@@ -125,9 +133,8 @@ class CudaMemoryProfiler:
             metrics["memory/buffers/optimizer_mib"] = (
                 storage_bytes(optimizer.state_dict(), seen=seen) / _MIB
             )
-        replay = getattr(policy, "replay", None)
-        if replay is not None:
-            metrics["memory/buffers/replay_mib"] = storage_bytes(replay.storage, seen=seen) / _MIB
+        if (replay := replay_bytes(policy, seen)) is not None:
+            metrics["memory/buffers/replay_mib"] = replay / _MIB
         optimizers = getattr(policy, "optimizers", ())
         if optimizers:
             metrics["memory/buffers/optimizer_mib"] = storage_bytes(
