@@ -8,6 +8,7 @@ button, select { font: inherit; }
 button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px solid #40c0ff; outline-offset: 2px; }
 summary > svg { width: 15px; height: 15px; vertical-align: -2px; }
 #controls > label { margin-right: 12px; }
+#playback-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 details, #status, #recording { margin-top: 10px; }
 #record-status { overflow-wrap: anywhere; }
 #timeline { padding: 8px 16px 10px; background: #14191f; border-top: 1px solid #434c58; }

@@ -1,4 +1,4 @@
-export function setupTimeline({setPaused, showFrame, showLive}) {
+export function setupTimeline({setPaused, showFrame, showLive, onViewModeChange}) {
   document.querySelector("#timeline").hidden = false;
   const branches = document.querySelector("#history-branch");
   const slider = document.querySelector("#history-position");
@@ -23,6 +23,21 @@ export function setupTimeline({setPaused, showFrame, showLive}) {
 
   const selectedRange = () => index?.branches.find(branch => branch.id === Number(branches.value));
   const seconds = time => `${time.toFixed(2)} s`;
+
+  function reportViewMode(history) {
+    fetch("/playback/view", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({history}),
+    }).catch(() => {});
+  }
+
+  function setHistorical(value) {
+    if (historical === value) return;
+    historical = value;
+    reportViewMode(value);
+    onViewModeChange?.(!value);
+  }
 
   // A reset adds one frame at the terminal frame's tick. Tabs and storage
   // still address distinct frame IDs while the ruler uses simulation ticks.
@@ -124,7 +139,7 @@ export function setupTimeline({setPaused, showFrame, showLive}) {
     const range = selectedRange();
     if (!range || id < range.first || id > range.last) return;
     const current = ++request;
-    historical = true;
+    setHistorical(true);
     cursorTick = tickAtFrame(range, id);
     selectedFrame = undefined;
     seekAbort?.abort();
@@ -199,7 +214,7 @@ export function setupTimeline({setPaused, showFrame, showLive}) {
   function returnToLive() {
     request++;
     seekAbort?.abort();
-    historical = false;
+    setHistorical(false);
     pause = undefined;
     selectedFrame = undefined;
     stopHistory();

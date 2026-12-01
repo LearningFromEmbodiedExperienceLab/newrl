@@ -430,12 +430,22 @@ async function main() {
     frames.push({time: performance.now(), frame});
     if (frames.length > 16) frames.shift();
   }
+  const resetSelectedButton = document.querySelector("#reset-selected");
+  const resetAllButton = document.querySelector("#reset-all");
+  function setResetEnabled(live) {
+    resetSelectedButton.disabled = !live;
+    resetAllButton.disabled = !live;
+    const title = live ? "" : "Reset is only available in live playback";
+    resetSelectedButton.title = title;
+    resetAllButton.title = title;
+  }
   const timeline = manifest.timeline ? setupTimeline({
     setPaused,
     showFrame,
     showLive: () => {
       if (liveFrame) showFrame(liveFrame, true);
     },
+    onViewModeChange: setResetEnabled,
   }) : null;
   const previewTexture = setupCameraPreview(
     manifest.cameras,
@@ -452,6 +462,39 @@ async function main() {
   }
   pauseButton.disabled = false;
   pauseButton.addEventListener("click", togglePause);
+  async function requestReset(scope) {
+    if (timeline?.isHistorical()) {
+      throw new Error("Reset is only available in live playback");
+    }
+    const world = manifest.targets[Number(targetSelect.value)]?.world;
+    if (scope === "selected" && world === undefined) {
+      throw new Error("Select a world to reset");
+    }
+    const response = await fetch("/playback/reset", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(scope === "all" ? {scope: "all"} : {scope: "selected", world}),
+    });
+    if (!response.ok) {
+      let detail = `HTTP ${response.status}`;
+      try {
+        detail = (await response.json()).error || detail;
+      } catch {
+      }
+      throw new Error(detail);
+    }
+  }
+  function bindReset(button, scope) {
+    button.addEventListener("click", () => {
+      if (button.disabled || timeline?.isHistorical()) return;
+      requestReset(scope).catch(error => {
+        status.textContent = `Could not reset. ${error.message}`;
+      });
+    });
+  }
+  setResetEnabled(!timeline?.isHistorical());
+  bindReset(resetSelectedButton, "selected");
+  bindReset(resetAllButton, "all");
   addEventListener("keydown", event => {
     if (event.code !== "Space" || event.ctrlKey || event.metaKey || event.altKey ||
         event.target.closest?.("button, input, select, textarea, summary, a, [contenteditable]")) return;

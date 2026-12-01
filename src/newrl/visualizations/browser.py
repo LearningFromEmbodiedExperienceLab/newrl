@@ -19,6 +19,7 @@ from uuid import uuid4
 
 import newton
 import numpy as np
+import torch
 from newton._src.viewer.utils import prepare_viewer_texture
 
 from newrl.sensors import DepthCamera, GaussianCamera
@@ -118,6 +119,10 @@ class BrowserViewer(newton.viewer.ViewerNull):
         self._paused = Event()
         if paused:
             self._paused.set()
+        self._reset_lock = Lock()
+        self._reset_all = False
+        self._reset_worlds = set()
+        self._history_viewing = False
         self.running = True
         self.timeline = timeline
         self.num_worlds = scene.model.world_count
@@ -207,13 +212,17 @@ class BrowserViewer(newton.viewer.ViewerNull):
                     if parts in (["playback", "pause"], ["playback", "resume"]):
                         viewer.set_paused(parts[1] == "pause")
                         result = {"paused": viewer.is_paused()}
+                    elif parts == ["playback", "reset"]:
+                        result = viewer._apply_reset_request(self._json_body())
+                    elif parts == ["playback", "view"]:
+                        result = viewer._apply_view_request(self._json_body())
                     elif timeline is not None and len(parts) == 3 and parts[:2] == ["timeline", "branch"]:
                         timeline.request_branch(int(parts[2]))
                     else:
                         result = self._recording_request(parts)
                 except KeyError:
                     status, result = 404, {"error": "Recording or timeline frame not found"}
-                except (ValueError, TimeoutError) as error:
+                except (ValueError, TimeoutError, json.JSONDecodeError) as error:
                     status, result = 400, {"error": str(error)}
                 except OSError as error:
                     status, result = 500, {"error": str(error)}
@@ -223,6 +232,17 @@ class BrowserViewer(newton.viewer.ViewerNull):
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
+
+            def _json_body(self):
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 <= size <= 4096:
+                    raise ValueError("Invalid request body size")
+                if size == 0:
+                    return {}
+                payload = json.loads(self.rfile.read(size))
+                if not isinstance(payload, dict):
+                    raise ValueError("Request body must be a JSON object")
+                return payload
 
             def _recording_request(self, parts):
                 if len(parts) != 3 or parts[0] != "recordings":
@@ -684,6 +704,70 @@ class BrowserViewer(newton.viewer.ViewerNull):
             self._paused.set()
         else:
             self._paused.clear()
+
+    def _apply_view_request(self, payload):
+        history = payload.get("history")
+        if history is not True and history is not False:
+            raise ValueError("View mode must set history to true or false")
+        self.set_history_viewing(history)
+        return {"history": self._history_viewing}
+
+    def set_history_viewing(self, viewing):
+        """Record whether the client is scrubbing timeline history."""
+        with self._reset_lock:
+            self._history_viewing = bool(viewing)
+            if self._history_viewing:
+                self._reset_all = False
+                self._reset_worlds.clear()
+
+    def is_history_viewing(self):
+        return self._history_viewing
+
+    def _apply_reset_request(self, payload):
+        scope = payload.get("scope")
+        if scope == "all":
+            self.request_reset()
+            return {"reset": "all"}
+        if scope != "selected":
+            raise ValueError("Reset scope must be selected or all")
+        world = payload.get("world")
+        if not isinstance(world, int) or isinstance(world, bool) or not 0 <= world < self.num_worlds:
+            raise ValueError("Reset selected requires a valid world index")
+        self.request_reset((world,))
+        return {"reset": "selected", "world": world}
+
+    def request_reset(self, worlds=None):
+        """Queue a reset of every world, or of the given world indices."""
+        with self._reset_lock:
+            if self._history_viewing:
+                raise ValueError("Reset is only available in live playback")
+            if worlds is None:
+                self._reset_all = True
+                self._reset_worlds.clear()
+                return
+            if self._reset_all:
+                return
+            for world in worlds:
+                if not 0 <= world < self.num_worlds:
+                    raise ValueError("Reset world index is out of range")
+                self._reset_worlds.add(int(world))
+
+    def take_reset_ids(self, device):
+        """Return queued viewer reset indices, or ``None`` if none are pending."""
+        with self._reset_lock:
+            if self._history_viewing:
+                self._reset_all = False
+                self._reset_worlds.clear()
+                return None
+            if self._reset_all:
+                self._reset_all = False
+                self._reset_worlds.clear()
+                return torch.arange(self.num_worlds, device=device)
+            if not self._reset_worlds:
+                return None
+            ids = torch.tensor(sorted(self._reset_worlds), dtype=torch.long, device=device)
+            self._reset_worlds.clear()
+            return ids
 
     def close(self):
         self.running = False
