@@ -5,6 +5,38 @@ from collections.abc import Mapping, Sequence
 import torch
 from torch import nn
 
+Partner = str | tuple[str, int]
+
+
+def mirrored(mapping: Mapping[str, Partner]) -> dict[str, tuple[str, int]]:
+    """Fill reverse partners for a one-sided left–right map.
+
+    Values are ``(partner, sign)``. A bare string is a body partner with
+    sign ``+1``. Reverse entries keep the same sign; self-pairs stay as
+    written. The input mapping is not mutated.
+    """
+    filled: dict[str, tuple[str, int]] = {}
+    for name, value in mapping.items():
+        if isinstance(value, str):
+            partner, sign = value, 1
+        else:
+            partner, sign = value
+            if sign not in (-1, 1):
+                raise ValueError(f"Symmetry sign for {name!r} must be -1 or 1")
+        pair = (partner, sign)
+        reverse = (name, sign)
+        existing = filled.get(name)
+        if existing is not None and existing != pair:
+            raise ValueError(f"Conflicting symmetry for {name!r}: {existing} vs {pair}")
+        filled[name] = pair
+        existing_reverse = filled.get(partner)
+        if existing_reverse is not None and existing_reverse != reverse:
+            raise ValueError(
+                f"Conflicting symmetry for {partner!r}: {existing_reverse} vs {reverse}"
+            )
+        filled[partner] = reverse
+    return filled
+
 
 class SymmetryTransform(nn.Module):
     def __init__(self, permutation: Sequence[int], signs: Sequence[int]) -> None:

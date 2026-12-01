@@ -3,6 +3,8 @@ from pathlib import Path
 import newton
 import yaml
 
+from newrl.utils.symmetry import mirrored
+
 from .config import RobotConfig
 
 
@@ -17,25 +19,17 @@ def newton_anymal_c() -> RobotConfig:
         stiffness=tuple(cfg["mjw_joint_stiffness"]),
         damping=tuple(cfg["mjw_joint_damping"]),
         armature=tuple(cfg["mjw_joint_armature"]),
-        joint_mirror={
+        joint_mirror=mirrored({
             "LF_HAA": ("RF_HAA", -1),
-            "RF_HAA": ("LF_HAA", -1),
             "LF_HFE": ("RF_HFE", 1),
-            "RF_HFE": ("LF_HFE", 1),
             "LF_KFE": ("RF_KFE", 1),
-            "RF_KFE": ("LF_KFE", 1),
             "LH_HAA": ("RH_HAA", -1),
-            "RH_HAA": ("LH_HAA", -1),
             "LH_HFE": ("RH_HFE", 1),
-            "RH_HFE": ("LH_HFE", 1),
             "LH_KFE": ("RH_KFE", 1),
-            "RH_KFE": ("LH_KFE", 1),
-        },
-        body_mirror={
-            "base": ("base", 1),
-            "LF_FOOT": ("RF_FOOT", 1),
-            "RF_FOOT": ("LF_FOOT", 1),
-            "LH_FOOT": ("RH_FOOT", 1),
-            "RH_FOOT": ("LH_FOOT", 1),
-        },
+        }),
+        body_mirror=mirrored({
+            "base": "base",
+            "LF_FOOT": "RF_FOOT",
+            "LH_FOOT": "RH_FOOT",
+        }),
     )

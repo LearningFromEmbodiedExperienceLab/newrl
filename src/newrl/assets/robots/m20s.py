@@ -14,6 +14,8 @@ from assetx import (
     Transform,
 )
 
+from newrl.utils.symmetry import mirrored
+
 from ..cooking import cooked_robot, cooked_usd, robot_model_dir
 from .config import ActuatorGroup, RobotConfig, RoundedWheel
 
@@ -90,29 +92,19 @@ def assetx_m20s() -> RobotConfig:
                 friction=0.01,
             ),
         ),
-        joint_mirror={
+        joint_mirror=mirrored({
             "fl_hipx_joint": ("fr_hipx_joint", -1),
-            "fr_hipx_joint": ("fl_hipx_joint", -1),
             "fl_hipy_joint": ("fr_hipy_joint", 1),
-            "fr_hipy_joint": ("fl_hipy_joint", 1),
             "fl_knee_joint": ("fr_knee_joint", 1),
-            "fr_knee_joint": ("fl_knee_joint", 1),
             "fl_wheel_joint": ("fr_wheel_joint", 1),
-            "fr_wheel_joint": ("fl_wheel_joint", 1),
             "hl_hipx_joint": ("hr_hipx_joint", -1),
-            "hr_hipx_joint": ("hl_hipx_joint", -1),
             "hl_hipy_joint": ("hr_hipy_joint", 1),
-            "hr_hipy_joint": ("hl_hipy_joint", 1),
             "hl_knee_joint": ("hr_knee_joint", 1),
-            "hr_knee_joint": ("hl_knee_joint", 1),
             "hl_wheel_joint": ("hr_wheel_joint", 1),
-            "hr_wheel_joint": ("hl_wheel_joint", 1),
-        },
-        body_mirror={
-            "base_link": ("base_link", 1),
-            "fl_wheel": ("fr_wheel", 1),
-            "fr_wheel": ("fl_wheel", 1),
-            "hl_wheel": ("hr_wheel", 1),
-            "hr_wheel": ("hl_wheel", 1),
-        },
+        }),
+        body_mirror=mirrored({
+            "base_link": "base_link",
+            "fl_wheel": "fr_wheel",
+            "hl_wheel": "hr_wheel",
+        }),
     )

@@ -12,6 +12,8 @@ from assetx import (
     RemoveSensors,
 )
 
+from newrl.utils.symmetry import mirrored
+
 from ..cooking import cooked_robot, cooked_usd, robot_model_dir
 from .config import ActuatorGroup, RobotConfig
 
@@ -53,36 +55,28 @@ _G1_LIMB_MIRROR_SIGNS = (
 
 
 def g1_joint_mirror() -> dict[str, tuple[str, int]]:
-    mapping = {
-        f"{side}_{name}_joint": (f"{other}_{name}_joint", sign)
-        for name, sign in _G1_LIMB_MIRROR_SIGNS
-        for side, other in (("left", "right"), ("right", "left"))
-    }
-    mapping.update(
-        {
-            "waist_yaw_joint": ("waist_yaw_joint", -1),
-            "waist_roll_joint": ("waist_roll_joint", -1),
-            "waist_pitch_joint": ("waist_pitch_joint", 1),
-        }
-    )
-    return mapping
+    return mirrored({
+        **{
+            f"left_{name}_joint": (f"right_{name}_joint", sign)
+            for name, sign in _G1_LIMB_MIRROR_SIGNS
+        },
+        "waist_yaw_joint": ("waist_yaw_joint", -1),
+        "waist_roll_joint": ("waist_roll_joint", -1),
+        "waist_pitch_joint": ("waist_pitch_joint", 1),
+    })
 
 
 def g1_body_mirror() -> dict[str, tuple[str, int]]:
-    mapping = {
-        f"{side}_{name}_link": (f"{other}_{name}_link", 1)
-        for name, _ in _G1_LIMB_MIRROR_SIGNS
-        for side, other in (("left", "right"), ("right", "left"))
-    }
-    mapping.update(
-        {
-            "pelvis": ("pelvis", 1),
-            "torso_link": ("torso_link", 1),
-            "waist_yaw_link": ("waist_yaw_link", 1),
-            "waist_roll_link": ("waist_roll_link", 1),
-        }
-    )
-    return mapping
+    return mirrored({
+        **{
+            f"left_{name}_link": f"right_{name}_link"
+            for name, _ in _G1_LIMB_MIRROR_SIGNS
+        },
+        "pelvis": "pelvis",
+        "torso_link": "torso_link",
+        "waist_yaw_link": "waist_yaw_link",
+        "waist_roll_link": "waist_roll_link",
+    })
 
 
 def g1_actuators() -> tuple[ActuatorGroup, ...]:

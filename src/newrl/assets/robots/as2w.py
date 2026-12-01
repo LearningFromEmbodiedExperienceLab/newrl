@@ -16,6 +16,8 @@ from assetx import (
 )
 from assetx.conversion.urdf2mjcf import urdf_to_mjcf
 
+from newrl.utils.symmetry import mirrored
+
 from ..cooking import cooked_robot, cooked_usd, robot_model_dir
 from .config import ActuatorGroup, RobotConfig, RoundedWheel
 
@@ -105,31 +107,21 @@ def assetx_as2w(*, wheel_geometry: Literal["rounded", "mesh", "sphere"] = "round
                 friction=0.01,
             ),
         ),
-        joint_mirror={
+        joint_mirror=mirrored({
             "FL_hip": ("FR_hip", -1),
-            "FR_hip": ("FL_hip", -1),
             "FL_thigh": ("FR_thigh", 1),
-            "FR_thigh": ("FL_thigh", 1),
             "FL_calf": ("FR_calf", 1),
-            "FR_calf": ("FL_calf", 1),
             "FL_foot": ("FR_foot", 1),
-            "FR_foot": ("FL_foot", 1),
             "RL_hip": ("RR_hip", -1),
-            "RR_hip": ("RL_hip", -1),
             "RL_thigh": ("RR_thigh", 1),
-            "RR_thigh": ("RL_thigh", 1),
             "RL_calf": ("RR_calf", 1),
-            "RR_calf": ("RL_calf", 1),
             "RL_foot": ("RR_foot", 1),
-            "RR_foot": ("RL_foot", 1),
-        },
-        body_mirror={
-            "base_link": ("base_link", 1),
-            "FL_foot": ("FR_foot", 1),
-            "FR_foot": ("FL_foot", 1),
-            "RL_foot": ("RR_foot", 1),
-            "RR_foot": ("RL_foot", 1),
-        },
+        }),
+        body_mirror=mirrored({
+            "base_link": "base_link",
+            "FL_foot": "FR_foot",
+            "RL_foot": "RR_foot",
+        }),
     )
 
 

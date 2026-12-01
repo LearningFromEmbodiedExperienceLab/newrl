@@ -12,6 +12,8 @@ from assetx import (
     ReplaceCylinderWithCapsule,
 )
 
+from newrl.utils.symmetry import mirrored
+
 from ..cooking import cooked_robot, cooked_usd, robot_model_dir
 from .config import ActuatorGroup, RobotConfig
 
@@ -89,25 +91,17 @@ def assetx_as2() -> RobotConfig:
                 friction=0.01,
             ),
         ),
-        joint_mirror={
+        joint_mirror=mirrored({
             "FL_hip_joint": ("FR_hip_joint", -1),
-            "FR_hip_joint": ("FL_hip_joint", -1),
             "FL_thigh_joint": ("FR_thigh_joint", 1),
-            "FR_thigh_joint": ("FL_thigh_joint", 1),
             "FL_calf_joint": ("FR_calf_joint", 1),
-            "FR_calf_joint": ("FL_calf_joint", 1),
             "RL_hip_joint": ("RR_hip_joint", -1),
-            "RR_hip_joint": ("RL_hip_joint", -1),
             "RL_thigh_joint": ("RR_thigh_joint", 1),
-            "RR_thigh_joint": ("RL_thigh_joint", 1),
             "RL_calf_joint": ("RR_calf_joint", 1),
-            "RR_calf_joint": ("RL_calf_joint", 1),
-        },
-        body_mirror={
-            "base_link": ("base_link", 1),
-            "FL_foot": ("FR_foot", 1),
-            "FR_foot": ("FL_foot", 1),
-            "RL_foot": ("RR_foot", 1),
-            "RR_foot": ("RL_foot", 1),
-        },
+        }),
+        body_mirror=mirrored({
+            "base_link": "base_link",
+            "FL_foot": "FR_foot",
+            "RL_foot": "RR_foot",
+        }),
     )

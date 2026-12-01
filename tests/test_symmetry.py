@@ -9,10 +9,38 @@ from newrl.algos.genpo import GenPOConfig
 from newrl.algos.ppo_symaug import PPOSymAugConfig
 from newrl.mdp.base import ObservationGroup
 from newrl.mdp.observations import velocity_command
-from newrl.utils.symmetry import SymmetryTransform
+from newrl.utils.symmetry import SymmetryTransform, mirrored
 
 
 class SymmetryTests(unittest.TestCase):
+    def test_mirrored_fills_reverse_partners(self):
+        source = {
+            "fl_hx": ("fr_hx", -1),
+            "fl_hy": ("fr_hy", 1),
+            "arm_sh0": ("arm_sh0", -1),
+            "base_link": "base_link",
+            "fl_foot": "fr_foot",
+        }
+        filled = mirrored(source)
+        self.assertEqual(
+            filled,
+            {
+                "fl_hx": ("fr_hx", -1),
+                "fr_hx": ("fl_hx", -1),
+                "fl_hy": ("fr_hy", 1),
+                "fr_hy": ("fl_hy", 1),
+                "arm_sh0": ("arm_sh0", -1),
+                "base_link": ("base_link", 1),
+                "fl_foot": ("fr_foot", 1),
+                "fr_foot": ("fl_foot", 1),
+            },
+        )
+        self.assertNotIn("fr_hx", source)
+
+    def test_mirrored_rejects_conflicts(self):
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            mirrored({"a": ("b", 1), "b": ("a", -1)})
+
     def test_name_pairs_expand_in_observation_order(self):
         feet = SymmetryTransform.from_names(
             ("robot/RF_FOOT", "robot/LF_FOOT"),

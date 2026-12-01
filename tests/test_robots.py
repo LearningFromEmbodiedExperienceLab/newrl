@@ -9,7 +9,9 @@ import newton
 
 from newrl.configs import AS2Locomotion, G1Locomotion, SpotLocomotion
 from newrl.mdp.actions import ActionLayout
-from newrl.assets.robots import ActuatorGroup, RobotConfig, assetx_as2, assetx_g1, assetx_spot, scalar_joints
+from newrl.assets.robots import (
+    ActuatorGroup, RobotConfig, assetx_as2, assetx_g1, assetx_spot, assetx_spot_arm, scalar_joints,
+)
 from newrl.utils.symmetry import SymmetryTransform
 
 
@@ -117,6 +119,20 @@ class ActuatorSpecTests(unittest.TestCase):
                 self.assertIn(hip_stiffness, stiffness)
                 self.assertIn(calf_armature, armature)
                 self.assertTrue(all(value is not None for value in effort))
+
+    def test_spot_arm_covers_legs_and_arm(self):
+        config = assetx_spot_arm()
+        builder = config.build()
+        joints = scalar_joints(builder)
+        labels = [builder.joint_label[joint].rsplit("/", 1)[-1] for joint in joints]
+        self.assertEqual(len(labels), 19)
+        self.assertTrue({"arm_sh0", "arm_f1x", "fl_hx"} <= set(labels))
+        self.assertEqual(set(labels), set(config.joint_mirror))
+        SymmetryTransform.from_names(labels, config.joint_mirror)
+        bodies = [label.rsplit("/", 1)[-1] for label in builder.body_label]
+        self.assertIn("grasp_point", bodies)
+        self.assertTrue(set(bodies) <= set(config.body_mirror))
+        SymmetryTransform.from_names(bodies, config.body_mirror)
 
 
 if __name__ == "__main__":
