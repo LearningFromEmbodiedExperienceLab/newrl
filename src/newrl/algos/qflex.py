@@ -67,10 +67,14 @@ class QflexConfig:
     gamma: float = 0.99
     lr: float = 5e-4
     muon: bool = False
-    capture_critic_update: bool = True
-    capture_actor_update: bool = True
+    capture_update: bool = True
     entropy: bool = True
+    # Temperature control: "adam" runs SAC v2's dual update on log alpha with Adam
+    # (alpha_lr); "log_proportional" steps log alpha by -alpha_gain times the
+    # per-dimension entropy gap after each actor update, independent of alpha's scale.
+    entropy_strategy: Literal["adam", "log_proportional"] = "adam"
     alpha_lr: float = 5e-4
+    alpha_gain: float = 0.01
     alpha_init: float = 0.004
     target_entropy_sigma: float = 0.15
     tau_actor: float = 0.02
@@ -83,6 +87,8 @@ class QflexConfig:
     # Ensemble reduction for Bellman targets and for the actor/flow objective.
     target_q_aggregation: CriticAggregation = "min"
     policy_q_aggregation: CriticAggregation = "mean"
+    # Critic differentiated by the actor loss: the live critic, or its Polyak-averaged target.
+    policy_q_source: Literal["online", "target"] = "online"
     num_atoms: int = 101
     v_range: tuple[float, float] = (-0.5, 5.0)
     sigma_ratio: float = 0.75
@@ -115,6 +121,8 @@ class QflexConfig:
             raise ValueError("n_steps cannot exceed buffer_steps")
         if self.critic not in ("scalar", "c51", "classification"):
             raise ValueError("Unknown Qflex critic")
+        if self.policy_q_source not in ("online", "target"):
+            raise ValueError(f"{self.algo_id} policy_q_source must be online or target")
         if {self.target_q_aggregation, self.policy_q_aggregation} - set(CRITIC_AGGREGATIONS):
             raise ValueError("Qflex critic aggregation must be min or mean")
         if (self.num_atoms < 3 or len(self.v_range) != 2
@@ -123,7 +131,9 @@ class QflexConfig:
             raise ValueError("Invalid categorical critic support")
         if not 0 <= self.gamma < 1 or not 0 < self.tau_actor <= 1 or not 0 < self.tau_critic <= 1:
             raise ValueError("Invalid Qflex discount or target update rate")
-        if min(self.lr, self.alpha_lr, self.alpha_init, self.target_entropy_sigma,
+        if self.entropy_strategy not in ("adam", "log_proportional"):
+            raise ValueError(f"{self.algo_id} entropy_strategy must be adam or log_proportional")
+        if min(self.lr, self.alpha_lr, self.alpha_gain, self.alpha_init, self.target_entropy_sigma,
                self.soft_bound, self.max_grad_norm) <= 0 or self.target_action_noise < 0:
             raise ValueError("Invalid Qflex optimization parameter")
         if not all(math.isfinite(x) and x > 0 for x in (self.ascent_step_size, self.max_displacement)):
@@ -285,7 +295,8 @@ class Qflex(nn.Module):
         self.cfg, self.reward_groups, self.num_envs = cfg, reward_groups, num_envs
         self.action_dim = action_dim
         self.actor = Actor(policy_dim, action_dim, cfg.actor_hidden, cfg.actor_architecture, cfg.residual_norm)
-        self.critic = Critic(cfg, critic_dim, action_dim, len(reward_groups))
+        # One head per reward group plus a final head for the soft entropy bonus.
+        self.critic = Critic(cfg, critic_dim, action_dim, len(reward_groups) + 1)
         self.flow = Flow(
             policy_dim, action_dim, cfg.flow_hidden, cfg.flow_architecture, cfg.residual_norm,
         ) if cfg.exploration == "flow" else None
@@ -301,15 +312,16 @@ class Qflex(nn.Module):
         ) if cfg.normalize_reward else nn.ModuleList()
         self.log_alpha = nn.Parameter(torch.tensor(math.log(cfg.alpha_init)))
         self.to(device)
-        capture_critic = cfg.capture_critic_update and self.device.type == "cuda"
-        capture_actor = cfg.capture_actor_update and self.device.type == "cuda"
+        capture = cfg.capture_update and self.device.type == "cuda"
         optimizer_kind = "muon" if cfg.muon else "adamw"
-        self.actor_optimizer = build_optimizer(self.actor, lr=cfg.lr, kind=optimizer_kind, capturable=capture_actor)
-        self.critic_optimizer = build_optimizer(self.critic, lr=cfg.lr, kind=optimizer_kind, capturable=capture_critic)
+        self.actor_optimizer = build_optimizer(self.actor, lr=cfg.lr, kind=optimizer_kind, capturable=capture)
+        self.critic_optimizer = build_optimizer(self.critic, lr=cfg.lr, kind=optimizer_kind, capturable=capture)
         self.flow_optimizer = build_optimizer(
-            self.flow, lr=cfg.lr, kind=optimizer_kind, capturable=capture_actor,
+            self.flow, lr=cfg.lr, kind=optimizer_kind, capturable=capture,
         ) if self.flow is not None else None
-        self.alpha_optimizer = torch.optim.Adam([self.log_alpha], lr=cfg.alpha_lr, capturable=capture_actor)
+        self.alpha_optimizer = torch.optim.Adam(
+            [self.log_alpha], lr=cfg.alpha_lr, capturable=capture,
+        ) if cfg.entropy_strategy == "adam" else None
         self.target_entropy = 0.5 * action_dim * math.log(
             2 * math.pi * math.e * cfg.target_entropy_sigma ** 2
         )
@@ -317,15 +329,15 @@ class Qflex(nn.Module):
         self.replay = None
         self.prior = None
         self._critic_update = CapturedUpdate(
-            self._update_critic_batch, self, self.critic_optimizer, capture_critic, label="Qflex critic",
+            self._update_critic_batch, self, self.critic_optimizer, capture, label="Qflex critic",
         )
         actor_optimizers = [self.actor_optimizer]
-        if cfg.entropy:
+        if cfg.entropy and self.alpha_optimizer is not None:
             actor_optimizers.append(self.alpha_optimizer)
         if self.flow_optimizer is not None:
             actor_optimizers.append(self.flow_optimizer)
         self._actor_update = CapturedUpdate(
-            self._update_actor_batch, self, actor_optimizers, capture_actor, label="Qflex actor/flow",
+            self._update_actor_batch, self, actor_optimizers, capture, label="Qflex actor/flow",
         )
 
     @property
@@ -340,7 +352,8 @@ class Qflex(nn.Module):
     def training_state_dict(self) -> dict:
         state = {"policy": self.state_dict(), "actor_optimizer": self.actor_optimizer.state_dict(),
                  "critic_optimizer": self.critic_optimizer.state_dict(),
-                 "alpha_optimizer": self.alpha_optimizer.state_dict()}
+                 **({"alpha_optimizer": self.alpha_optimizer.state_dict()}
+                   if self.alpha_optimizer is not None else {})}
         if self.flow_optimizer is not None:
             state["flow_optimizer"] = self.flow_optimizer.state_dict()
         return state
@@ -351,7 +364,8 @@ class Qflex(nn.Module):
         self.critic_optimizer.load_state_dict(state["critic_optimizer"])
         if self.flow_optimizer is not None:
             self.flow_optimizer.load_state_dict(state["flow_optimizer"])
-        self.alpha_optimizer.load_state_dict(state["alpha_optimizer"])
+        if self.alpha_optimizer is not None:
+            self.alpha_optimizer.load_state_dict(state["alpha_optimizer"])
         self._critic_update.reset()
         self._actor_update.reset()
 
@@ -453,7 +467,7 @@ class Qflex(nn.Module):
 
         def value(sample: torch.Tensor) -> torch.Tensor:
             q = aggregate_critics(self.critic.values(self.critic(critic_obs, sample)), cfg.policy_q_aggregation)
-            return (q * scale).sum(-1)
+            return (q[..., :-1] * scale).sum(-1)
 
         advantage = value(action) - value(distribution.sample())
         discount = cfg.gamma ** torch.arange(1, cfg.n_steps, device=self.device, dtype=advantage.dtype)
@@ -469,9 +483,13 @@ class Qflex(nn.Module):
             return torch.ones(len(self.reward_groups), device=self.device)
         return torch.stack([normalizer.scale() for normalizer in self.return_norm])
 
-    def _policy_value(self, critic_obs: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
-        """Normalized per-group values of the online critic, ensemble-reduced: [batch, groups]."""
-        return aggregate_critics(self.critic.values(self.critic(critic_obs, action)), self.cfg.policy_q_aggregation)
+    def _policy_value(self, critic_obs: torch.Tensor, action: torch.Tensor, critic: Critic | None = None) -> torch.Tensor:
+        """Normalized values of ``critic`` (default online), ensemble-reduced: [batch, groups + 1].
+
+        The last column is the entropy-bonus head; summing all columns gives the soft value.
+        """
+        critic = self.critic if critic is None else critic
+        return aggregate_critics(critic.values(critic(critic_obs, action)), self.cfg.policy_q_aggregation)
 
     def _update_critic_batch(self, batch: TensorDict) -> TensorDict:
         cfg = self.cfg
@@ -479,6 +497,8 @@ class Qflex(nn.Module):
         reward = torch.cat([
             batch["next", "reward", key].sum(-1, keepdim=True) for key in self.reward_groups
         ], -1) / scale * (1 - cfg.gamma)
+        # The entropy head earns no reward; it accumulates only the bootstrapped bonus.
+        reward = torch.cat((reward, torch.zeros_like(reward[..., :1])), -1)
         reward, discount, index = n_step_return(
             reward, batch["next", "terminated"], batch["next", "done"], batch["valid"],
             gamma=cfg.gamma,
@@ -492,10 +512,11 @@ class Qflex(nn.Module):
             distribution = self.actor_target.distribution(policy_next)
             action_next = distribution.mean + distribution.stddev * batch["target_action_noise"][:, 0]
             log_prob = distribution.log_prob(action_next).sum(-1, keepdim=True)
-            entropy = -self._alpha() * log_prob * self.entropy_scale / len(self.reward_groups)
+            entropy = -self._alpha() * log_prob * self.entropy_scale
+            bonus = torch.cat((torch.zeros_like(reward[..., :-1]), entropy), -1)
             noise = batch["target_smoothing_noise"][:, 0].clamp(-3, 3) * cfg.target_action_noise
             predictions = self.critic_target(critic_next, action_next + noise)
-            target = self.critic_target.target(predictions, reward + discount * entropy, discount)
+            target = self.critic_target.target(predictions, reward + discount * bonus, discount)
         predictions = self.critic(obs, batch["action"][:, 0])
         loss_q = self.critic.loss(predictions, target)
         self.critic_optimizer.zero_grad(set_to_none=True)
@@ -506,8 +527,11 @@ class Qflex(nn.Module):
         with torch.no_grad():
             for source, target_param in zip(self.critic.parameters(), self.critic_target.parameters(), strict=True):
                 target_param.lerp_(source, cfg.tau_critic)
-            # Raw reward units times 1 - gamma, summed over groups: [batch, critics].
-            value = (self.critic.values(predictions) * scale).sum(-1)
+            values = self.critic.values(predictions)
+            # Task heads in raw reward units times 1 - gamma, summed over groups: [batch, critics].
+            value = (values[..., :-1] * scale).sum(-1)
+            # The entropy head in the critic's own units; the bonus is not a reward.
+            entropy_value = values[..., -1]
             # Average over critics as well as terminated rows, matching value_mean.
             terminated = batch["next", "terminated"][:, 0].to(dtype=value.dtype).expand_as(value)
             value_terminated = (value * terminated).sum() / terminated.sum().clamp_min(1)
@@ -515,6 +539,7 @@ class Qflex(nn.Module):
             "critic/loss": loss_q.detach(),
             "critic/value_mean": value.mean(),
             "critic/value_terminated": value_terminated,
+            "critic/entropy_value_mean": entropy_value.mean(),
             "critic/grad_norm": critic_grad,
             "reward/scale": scale.mean(),
         }, batch_size=[])
@@ -557,7 +582,7 @@ class Qflex(nn.Module):
                 # Raw reward units times 1 - gamma, like the critic value logs.
                 returns = batch["return_to_go"][online_count:] * (1 - cfg.gamma)
                 complete = batch["return_complete"][online_count:].float()
-                advantage = group_q * self._reward_scale() - returns
+                advantage = group_q[..., :-1] * self._reward_scale() - returns
                 denominator = complete.sum().clamp_min(1)
                 metrics["prior/return_complete_fraction"] = complete.mean()
                 metrics["prior/online_advantage"] = (advantage.sum(-1, keepdim=True) * complete).sum() / denominator
@@ -575,8 +600,10 @@ class Qflex(nn.Module):
         action = distribution.mean + distribution.stddev * batch["policy_noise"]
         log_prob = distribution.log_prob(action).sum(-1, keepdim=True)
         entropy = distribution.entropy().sum(-1, keepdim=True).mean()
-        with hold_out_net(self.critic):
-            values = self._policy_value(critic_obs, action).sum(-1, keepdim=True)
+        # Ascent and diagnostics keep the online critic; only the actor loss can use the target.
+        critic = self.critic if cfg.policy_q_source == "online" else self.critic_target
+        with hold_out_net(critic):
+            values = self._policy_value(critic_obs, action, critic).sum(-1, keepdim=True)
             mean = distribution.mean
             loss = (self._alpha() * log_prob * self.entropy_scale - values
                     + 0.01 * (mean / cfg.soft_bound).pow(6).sum(-1, keepdim=True)).mean()
@@ -585,17 +612,23 @@ class Qflex(nn.Module):
             average_gradients(self.actor.parameters())
             actor_grad = nn.utils.clip_grad_norm_(self.actor.parameters(), cfg.max_grad_norm)
             self.actor_optimizer.step()
+        # Per-dimension gap between the exact Gaussian entropy and its target.
+        entropy_gap = (entropy.detach() - self.target_entropy) / self.action_dim
         metrics = {"actor/loss": loss.detach(), "actor/alpha": self._alpha(),
-                   "actor/entropy": entropy.detach(), "actor/grad_norm": actor_grad}
+                   "actor/entropy": entropy.detach(), "actor/entropy_gap": entropy_gap,
+                   "actor/grad_norm": actor_grad}
         # Guided exploration uses the same pre-update Gaussian sample and mean.
         metrics.update(self._explore(policy_obs.detach(), critic_obs.detach(), mean.detach(),
                                      action.detach(), batch["flow_time"]))
-        if cfg.entropy:
+        if cfg.entropy and cfg.entropy_strategy == "adam":
             alpha_loss = -(self.log_alpha.exp() * (log_prob.detach() + self.target_entropy)).mean()
             self.alpha_optimizer.zero_grad(set_to_none=True)
             alpha_loss.backward()
             average_gradients([self.log_alpha])
             self.alpha_optimizer.step()
+        elif cfg.entropy:
+            with torch.no_grad():
+                self.log_alpha.sub_(cfg.alpha_gain * entropy_gap)
         with torch.no_grad():
             for source, target_param in zip(self.actor.parameters(), self.actor_target.parameters(), strict=True):
                 target_param.lerp_(source, cfg.tau_actor)
@@ -628,7 +661,7 @@ class Qflex(nn.Module):
             scale = self._reward_scale()
 
             def logged(action: torch.Tensor) -> torch.Tensor:
-                return (self._policy_value(critic_obs, action) * scale).sum(-1)
+                return (self._policy_value(critic_obs, action)[..., :-1] * scale).sum(-1)
 
             base = logged(initial)
             # Value the Gaussian noise gives up relative to the mean.

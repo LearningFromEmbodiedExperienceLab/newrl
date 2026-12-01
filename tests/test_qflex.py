@@ -56,7 +56,7 @@ class LinearValue:
     def __init__(self, weights: torch.Tensor) -> None:
         self.weights = weights
 
-    def __call__(self, obs: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
+    def __call__(self, obs: torch.Tensor, action: torch.Tensor, critic=None) -> torch.Tensor:
         value = (self.weights * action).sum(-1, keepdim=True)
         return torch.cat((value, torch.zeros_like(value)), -1)
 
@@ -209,8 +209,42 @@ class QflexTests(unittest.TestCase):
         torch.testing.assert_close(agent._update_critic_batch(critic_batch())["critic/loss"],
                                    reference._update_critic_batch(critic_batch())["critic/loss"])
 
+    def test_log_proportional_entropy_strategy(self):
+        agent = learner(entropy_strategy="log_proportional", alpha_gain=0.05)
+        self.assertIsNone(agent.alpha_optimizer)
+        before = agent.log_alpha.detach().clone()
+        metrics = agent._update_actor_batch(actor_batch())
+        torch.testing.assert_close(agent.log_alpha.detach(), before - 0.05 * metrics["actor/entropy_gap"])
+        disabled = learner(entropy=False, entropy_strategy="log_proportional")
+        before = disabled.log_alpha.detach().clone()
+        disabled._update_actor_batch(actor_batch())
+        torch.testing.assert_close(disabled.log_alpha.detach(), before)
+
+    def test_policy_q_source(self):
+        losses = {}
+        for source in ("online", "target"):
+            torch.manual_seed(0)
+            agent = learner(policy_q_source=source, exploration="gaussian")
+            with torch.no_grad():
+                for parameter in agent.critic_target.parameters():
+                    parameter.add_(0.5 * torch.randn_like(parameter))
+            critic = agent.critic if source == "online" else agent.critic_target
+            batch = actor_batch()
+            with torch.no_grad():
+                obs = batch["observation", "obs"]
+                distribution = agent.actor.distribution(obs)
+                action = distribution.mean + distribution.stddev * batch["policy_noise"]
+                values = agent._policy_value(obs, action, critic).sum(-1, keepdim=True)
+                log_prob = distribution.log_prob(action).sum(-1, keepdim=True)
+                expected = (agent._alpha() * log_prob * agent.entropy_scale - values
+                            + 0.01 * (distribution.mean / agent.cfg.soft_bound).pow(6).sum(-1, keepdim=True)).mean()
+            losses[source] = agent._update_actor_batch(batch)["actor/loss"]
+            torch.testing.assert_close(losses[source], expected)
+            self.assertTrue(all(p.grad is None for p in agent.critic.parameters()))
+        self.assertFalse(torch.allclose(losses["online"], losses["target"]))
+
     def test_config_validation(self):
-        for kwargs in ({"ascent_steps": 0}, {"flow_steps": 0}, {"max_displacement": 0.},
+        for kwargs in ({"ascent_steps": 0}, {"flow_steps": 0}, {"max_displacement": 0.}, {"entropy_strategy": "sgd"}, {"policy_q_source": "ema"},
                        {"ascent_step_size": float("inf")}, {"policy_q_aggregation": "max"},
                        {"flow_architecture": "residual", "flow_hidden": (8, 16)}):
             with self.subTest(**kwargs), self.assertRaises(ValueError):
@@ -241,10 +275,10 @@ class QflexEnvironmentTests(unittest.TestCase):
                                   batch_size=8, n_steps=3, update_every=1, utd_ratio=1, num_atoms=11,
                                   actor_hidden=(16, 16), critic_hidden=(16, 16), flow_hidden=(16, 16),
                                   flow_steps=3, ascent_steps=3,
-                                  capture_actor_update=True, capture_critic_update=True)
+                                  capture_update=True)
                 env = StatefulEnvironment(AS2WLocomotion(num_envs=2, graph_capture=False))
                 captured = cfg.build(env)
-                eager = replace(cfg, capture_actor_update=False, capture_critic_update=False).build(env)
+                eager = replace(cfg, capture_update=False).build(env)
                 captured.warmup(env, env.reset())
                 eager.load_state_dict(captured.state_dict())
                 critic = captured.replay.sample_windows(cfg.batch_size, cfg.n_steps)
@@ -302,7 +336,8 @@ class QflexEnvironmentTests(unittest.TestCase):
         self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in metrics.values()))
         self.assertTrue({"actor/entropy", "critic/value_mean", "reward/scale", "flow/loss",
                          "explore/flow_gain", "explore/ascent_gain", "explore/noise_cost",
-                         "critic/action_mismatch_z", "critic/nstep_bias", "critic/nstep_bias_abs"}.issubset(metrics))
+                         "critic/action_mismatch_z", "critic/nstep_bias", "critic/nstep_bias_abs",
+                         "critic/entropy_value_mean"}.issubset(metrics))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "prior.pt"
             torch.save({"version": 1, "transitions": batch.to_dict()}, path)

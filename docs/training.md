@@ -56,7 +56,15 @@ using augmented KL.
 
 Select online SAC with `algo=sac`. Set `algo.critic=scalar`, `c51`, or
 `classification` to choose the critic loss. SAC maintains an ensemble with
-one value head per reward group. Replay stores raw rewards. Training scales
+one value head per reward group, plus a final head for the soft entropy bonus.
+Task heads learn their reward groups only. The entropy head earns no reward and
+accumulates the bootstrapped bonus `-alpha * log pi * entropy_scale`. The actor
+and Qflex's action ascent maximize the sum over all heads, the soft value.
+`critic/value_mean`, `critic/value_terminated`, prior advantages, `nstep_bias`
+and the `explore/*` gains cover task heads only. The entropy head is logged as
+`critic/entropy_value_mean` in the critic's own units; the bonus is not a
+reward, so no reward scale applies. The C51 support (`algo.v_range`) bounds
+this head as well. Replay stores raw rewards. Training scales
 each group by the SuperMimic return-std normalizer (MDP positive term bounds
 as the max-return safeguard), then by `1 - gamma`. Set
 `algo.normalize_reward=false` to skip the return-std scale. Logged values
@@ -86,11 +94,38 @@ Bellman targets; `algo.policy_q_aggregation` (default `mean`) reduces it in the
 actor objective and prior diagnostics. Each accepts `min` or `mean`. With C51,
 `min` projects the distribution of the critic with the smallest mean, and `mean`
 projects the equal-weight mixture of the critics' distributions.
+`algo.policy_q_source` selects the critic the actor loss differentiates:
+`online` (default) uses the live critic, and `target` uses its Polyak-averaged
+target (`algo.tau_critic`). The target is smoother but lags the online critic.
+Qflex applies it to the Gaussian actor's loss only. Its action ascent and logged
+diagnostics keep the online critic.
+
+The temperature `alpha` tracks a target entropy of a Gaussian with std
+`algo.target_entropy_sigma` per dimension. `algo.entropy_strategy` selects how it
+adapts:
+
+- `adam` (default): SAC v2's dual loss on `log alpha`, optimized by Adam with
+  `algo.alpha_lr`. Its gradient is proportional to `alpha`, so Adam's
+  normalization turns each update into a step of about `alpha_lr` in `log alpha`,
+  whatever the entropy gap. Correcting a poor `algo.alpha_init` takes about
+  `|log(alpha*/alpha_init)| / alpha_lr` actor updates.
+- `log_proportional`: after each actor update,
+  `log alpha -= algo.alpha_gain * (H - H_target) / action_dim`, using the
+  Gaussian's exact entropy. Steps are proportional to the per-dimension entropy
+  gap and independent of `alpha`'s scale, with no optimizer state. The default
+  gain of 0.01 closes a gap of 2 nats per dimension at 0.02 nats per update.
+
+Both log `actor/entropy_gap`, the per-dimension gap. A useful reference for
+`alpha_init`: the temperature settles near `alpha* = 2c/sqrt(action_dim)`, where
+`c` is the critic's noise cost `Q(mean) - E Q(sample)` at the target std, in
+normalized critic units. On G1LocoFlat this was about 3e-6, three orders of
+magnitude below the default `alpha_init`.
+
 Set `algo.muon=true` to use Muon for hidden weight matrices in both the actor
 and critic, with AdamW for input/output weights, biases, and normalization.
-Set `algo.capture_critic_update=true` and `algo.capture_actor_update=true`
-to capture the corresponding CUDA optimizer updates after warmup. Replay
-sampling and prior diagnostics run outside the captured graphs.
+Set `algo.capture_update=true` to capture the CUDA critic and actor optimizer
+updates after warmup. Replay sampling and prior diagnostics run outside the
+captured graphs.
 
 Select Q-guided flow exploration with `algo=qflex`:
 
@@ -128,8 +163,9 @@ are improved toward higher Q:
   taken over the worlds stepped together.
 - **All modes:** Bellman targets keep SAC's target-actor Gaussian.
   `algo.entropy=false` removes the entropy bonus and temperature update, as in
-  the reference Qflex. `algo.capture_actor_update=true` captures the actor,
-  temperature and flow updates together.
+  the reference Qflex. Otherwise `algo.entropy_strategy` works as in SAC.
+  `algo.capture_update=true` captures the critic, actor, temperature and flow
+  updates.
 
 Every actor update logs the following, in SAC's value units (raw reward times
 `1 - gamma`), on the actor-loss sample `a0`:

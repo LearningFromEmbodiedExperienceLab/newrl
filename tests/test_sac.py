@@ -83,7 +83,9 @@ class SACCriticTests(unittest.TestCase):
                 self.assertEqual(len(agent.actor.body.blocks), 2)
                 obs, action = torch.randn(7, 4), torch.randn(7, 2)
                 prediction = agent.critic(obs, action)
-                target = agent.critic.target(prediction.detach(), torch.randn(7, 2), torch.ones(7, 1) * 0.9)
+                # Two reward groups plus the entropy head.
+                self.assertEqual(prediction.shape[-2], 3)
+                target = agent.critic.target(prediction.detach(), torch.randn(7, 3), torch.ones(7, 1) * 0.9)
                 loss = agent.critic.loss(prediction, target)
                 agent.critic_optimizer.zero_grad()
                 loss.backward()
@@ -185,13 +187,76 @@ class SACCriticTests(unittest.TestCase):
         obs0 = learner.critic_norm.normalize(stack_groups(batch["observation"][:, 0], cfg.critic_obs_keys))
         with torch.no_grad():
             # Raw reward units times 1 - gamma; both critics are averaged, as in value_mean.
-            value = (learner.critic.values(learner.critic(obs0, batch["action"][:, 0]))
-                     * learner._reward_scale()).sum(-1)
+            values = learner.critic.values(learner.critic(obs0, batch["action"][:, 0]))
+            # Task heads only; the entropy head is logged separately.
+            value = (values[..., :-1] * learner._reward_scale()).sum(-1)
+            entropy_value = values[..., -1]
             expected_terminated = value[terminated[:, 0, 0]].mean()
         metrics = learner._update_critic_batch(batch)
         torch.testing.assert_close(metrics["critic/value_mean"], value.mean())
+        torch.testing.assert_close(metrics["critic/entropy_value_mean"], entropy_value.mean())
         torch.testing.assert_close(metrics["critic/value_terminated"], expected_terminated)
         self.assertFalse(torch.allclose(metrics["critic/value_terminated"], metrics["critic/value_mean"]))
+
+    def test_log_proportional_entropy_strategy(self):
+        for alpha_init, expected_sign in ((1e-3, -1.), (1e-3, 1.)):
+            cfg = SACConfig(critic="scalar", actor_hidden=(8,), critic_hidden=(8,),
+                            policy_obs_keys=("obs",), critic_obs_keys=("obs",), batch_size=4,
+                            n_steps=1, entropy_strategy="log_proportional", alpha_gain=0.05,
+                            alpha_init=alpha_init,
+                            # A tiny target sigma puts the entropy above target; a huge one below.
+                            target_entropy_sigma=1e-3 if expected_sign < 0 else 10.)
+            learner = SAC(cfg, 1, 1, 3, ("reward",), 1)
+            self.assertIsNone(learner.alpha_optimizer)
+            self.assertNotIn("alpha_optimizer", learner.training_state_dict())
+            batch = TensorDict({"observation": {"obs": torch.randn(4, 1)},
+                                "policy_noise": torch.randn(4, 3)}, [4])
+            with torch.no_grad():
+                entropy = learner.actor.distribution(learner.policy_norm.normalize(batch["observation", "obs"])).entropy()
+            gap = (entropy.sum(-1).mean() - learner.target_entropy) / 3
+            before = learner.log_alpha.detach().clone()
+            metrics = learner._update_actor_batch(batch)
+            torch.testing.assert_close(metrics["actor/entropy_gap"], gap)
+            torch.testing.assert_close(learner.log_alpha.detach(), before - 0.05 * gap)
+            self.assertEqual(torch.sign(learner.log_alpha.detach() - before).item(), expected_sign)
+            restored = SAC(cfg, 1, 1, 3, ("reward",), 1)
+            restored.load_training_state_dict(learner.training_state_dict())
+            torch.testing.assert_close(restored.log_alpha, learner.log_alpha)
+        with self.assertRaisesRegex(ValueError, "entropy_strategy"):
+            SACConfig(entropy_strategy="sgd")
+        with self.assertRaises(ValueError):
+            SACConfig(alpha_gain=0.)
+
+    def test_policy_q_source(self):
+        for source in ("online", "target"):
+            with self.subTest(source=source):
+                torch.manual_seed(0)
+                cfg = SACConfig(critic="c51", num_atoms=11, actor_hidden=(8,), critic_hidden=(8,),
+                                policy_obs_keys=("obs",), critic_obs_keys=("obs",), batch_size=4,
+                                n_steps=1, policy_q_source=source)
+                learner = SAC(cfg, 2, 2, 3, ("a", "b"), 1)
+                with torch.no_grad():
+                    for parameter in learner.critic_target.parameters():
+                        parameter.add_(0.5 * torch.randn_like(parameter))
+                batch = TensorDict({"observation": {"obs": torch.randn(4, 2)},
+                                    "policy_noise": torch.randn(4, 3)}, [4])
+                critic = learner.critic if source == "online" else learner.critic_target
+                with torch.no_grad():
+                    distribution = learner.actor.distribution(learner.policy_norm.normalize(batch["observation", "obs"]))
+                    action = distribution.mean + distribution.stddev * batch["policy_noise"]
+                    log_prob = distribution.log_prob(action).sum(-1, keepdim=True)
+                    values = critic.values(critic(batch["observation", "obs"], action)).mean(-2).sum(-1, keepdim=True)
+                    expected = (learner.log_alpha.exp() * log_prob * learner.entropy_scale - values
+                                + 0.01 * (distribution.mean / cfg.soft_bound).pow(6).sum(-1, keepdim=True)).mean()
+                target_before = [p.clone() for p in learner.critic_target.parameters()]
+                metrics = learner._update_actor_batch(batch)
+                torch.testing.assert_close(metrics["actor/loss"], expected)
+                self.assertTrue(all(p.grad is None for p in learner.critic.parameters()))
+                for before, after in zip(target_before, learner.critic_target.parameters()):
+                    torch.testing.assert_close(before, after)
+                    self.assertFalse(after.requires_grad)
+        with self.assertRaisesRegex(ValueError, "policy_q_source"):
+            SACConfig(policy_q_source="ema")
 
     def test_nstep_diagnostics(self):
         cfg = SACConfig(critic="scalar", actor_hidden=(8,), critic_hidden=(8,),
@@ -216,7 +281,7 @@ class SACCriticTests(unittest.TestCase):
             scale = learner._reward_scale()
 
             def value(sample):
-                return (learner.critic.values(learner.critic(later, sample)).mean(-2) * scale).sum(-1)
+                return (learner.critic.values(learner.critic(later, sample)).mean(-2)[..., :-1] * scale).sum(-1)
 
             advantage = value(action[:, 1:]) - value(fresh)
         bias = (advantage * torch.tensor([0.99, 0.99 ** 2]) * valid[:, 1:].float()).sum(-1)
@@ -224,6 +289,39 @@ class SACCriticTests(unittest.TestCase):
         torch.testing.assert_close(metrics["critic/nstep_bias_abs"], bias.abs().mean())
         # Rows whose window ends after the first transition contribute no bias.
         self.assertEqual(bias[2].item(), 0.)
+
+    def test_entropy_head_targets(self):
+        cfg = SACConfig(critic="scalar", actor_hidden=(8,), critic_hidden=(8,), num_critics=1,
+                        policy_obs_keys=("obs",), critic_obs_keys=("obs",), batch_size=4, n_steps=1,
+                        normalize_reward=False, gamma=0.5, target_action_noise=0.)
+        learner = SAC(cfg, 1, 1, 2, ("a", "b"), 1)
+        terminated = torch.tensor([False, True, False, False]).reshape(4, 1, 1)
+        batch = TensorDict({
+            "observation": {"obs": torch.randn(4, 1, 1)},
+            "action": torch.randn(4, 1, 2),
+            "valid": torch.ones(4, 1, 1, dtype=torch.bool),
+            "next": {"observation": {"obs": torch.randn(4, 1, 1)},
+                     "reward": {"a": torch.full((4, 1, 1), 2.), "b": torch.full((4, 1, 1), -4.)},
+                     "terminated": terminated, "done": terminated},
+            "target_action_noise": torch.randn(4, 1, 2),
+            "target_smoothing_noise": torch.zeros(4, 1, 2),
+        }, [4, 1])
+        with torch.no_grad():
+            next_obs = batch["next", "observation", "obs"][:, 0]
+            distribution = learner.actor_target.distribution(next_obs)
+            action = distribution.mean + distribution.stddev * batch["target_action_noise"][:, 0]
+            log_prob = distribution.log_prob(action).sum(-1, keepdim=True)
+            successor = learner.critic_target.values(learner.critic_target(next_obs, action))[:, 0]
+            discount = 0.5 * (~terminated[:, 0]).float()
+            bonus = -learner.log_alpha.exp() * log_prob * learner.entropy_scale
+            # Task heads see only their rewards (scaled by 1 - gamma); the entropy head only the bonus.
+            expected = torch.cat((
+                torch.tensor([[1., -2.]]) + discount * successor[:, :2],
+                discount * (bonus + successor[:, 2:]),
+            ), -1)
+            prediction = learner.critic(batch["observation", "obs"][:, 0], batch["action"][:, 0])
+            loss = learner.critic.loss(prediction, expected)
+        torch.testing.assert_close(learner._update_critic_batch(batch)["critic/loss"], loss)
 
     def test_replay_window_stops_at_episode_boundary(self):
         replay = ReplayBuffer(3, 1, "cpu")
@@ -308,11 +406,11 @@ class SACEnvironmentTests(unittest.TestCase):
                         critic=kind, muon=muon, warmup_steps=4, buffer_steps=12,
                         batch_size=8, n_steps=3, update_every=1, utd_ratio=1,
                         num_atoms=11, actor_hidden=(16, 16), critic_hidden=(16, 16),
-                        capture_actor_update=True, capture_critic_update=True,
+                        capture_update=True,
                     )
                     env = StatefulEnvironment(AS2WLocomotion(num_envs=2, graph_capture=False))
                     captured = cfg.build(env)
-                    eager = replace(cfg, capture_actor_update=False, capture_critic_update=False).build(env)
+                    eager = replace(cfg, capture_update=False).build(env)
                     captured.warmup(env, env.reset())
                     eager.load_state_dict(captured.state_dict())
                     critic_batch = captured.replay.sample_windows(cfg.batch_size, cfg.n_steps)
@@ -343,14 +441,16 @@ class SACEnvironmentTests(unittest.TestCase):
                     self.assertIsNotNone(captured._actor_update.graph)
 
     def test_residual_capture_matches_eager(self):
+        # Also covers the optimizer-free temperature update and the target-critic actor loss under capture.
         cfg = SACConfig(critic="c51", muon=True, warmup_steps=4, buffer_steps=12,
                         batch_size=8, n_steps=2, update_every=1, utd_ratio=1,
                         num_atoms=11, actor_hidden=(16, 16), critic_hidden=(16, 16),
                         actor_architecture="residual", critic_architecture="residual",
-                        capture_actor_update=True, capture_critic_update=True)
+                        entropy_strategy="log_proportional", policy_q_source="target",
+                        capture_update=True)
         env = StatefulEnvironment(AS2WLocomotion(num_envs=2, graph_capture=False))
         captured = cfg.build(env)
-        eager = replace(cfg, capture_actor_update=False, capture_critic_update=False).build(env)
+        eager = replace(cfg, capture_update=False).build(env)
         batch, _ = captured.warmup(env, env.reset())
         eager.load_state_dict(captured.state_dict())
         critic_batch = captured.replay.sample_windows(cfg.batch_size, cfg.n_steps)
