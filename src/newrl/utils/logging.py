@@ -48,6 +48,7 @@ class RunLogger:
         *,
         run_id: str | None = None,
         directory: Path | None = None,
+        name_suffix: str | None = None,
     ) -> None:
         self._run = None
         self._profile_table = None
@@ -63,11 +64,11 @@ class RunLogger:
             flush=True,
         )
         try:
+            # Leave name unset so W&B assigns its project-wise counter, then prefix.
             self._run = wandb.init(
                 project=cfg.project,
                 id=run_id,
                 dir=directory,
-                name=cfg.name,
                 group=cfg.group,
                 config=config_for_logging(config),
                 mode=cfg.mode,
@@ -76,12 +77,20 @@ class RunLogger:
         except Exception as error:
             print(f"W&B initialization failed: {error}", file=sys.stderr, flush=True)
             raise
+        suffix = cfg.name if cfg.name is not None else name_suffix
+        if suffix:
+            run_idx = str(self._run.name).rsplit("-", 1)[-1]
+            self._run.name = f"{run_idx}-{suffix}"
         self._run.define_metric("env_frames", hidden=True)
         self._run.define_metric("iteration", hidden=True)
         self._run.define_metric("learning/*", step_metric="env_frames", step_sync=False)
         self._run.define_metric("performance/*", step_metric="iteration", step_sync=False)
         self._run.define_metric("diagnostics/*", step_metric="iteration", step_sync=False)
         print("W&B initialized.", flush=True)
+
+    @property
+    def name(self) -> str | None:
+        return None if self._run is None else str(self._run.name)
 
     def log(self, metrics: dict[str, float], step: int) -> None:
         if self._run is None:

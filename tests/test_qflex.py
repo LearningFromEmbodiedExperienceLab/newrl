@@ -63,10 +63,12 @@ class LinearValue:
 
 class QflexTests(unittest.TestCase):
     def test_without_flow_matches_sac(self):
-        shared = {item.name: getattr(small(), item.name) for item in fields(SACConfig) if item.name != "name"}
+        cfg = small()
+        shared = {item.name: getattr(cfg, item.name) for item in fields(SACConfig)
+                  if item.name != "name" and hasattr(cfg, item.name)}
         torch.manual_seed(0)
         sac = SAC(SACConfig(**shared), 3, 3, 2, ("one", "two"), 2)
-        agent = Qflex(replace(small(), exploration="gaussian"), 3, 3, 2, ("one", "two"), 2)
+        agent = Qflex(replace(cfg, exploration="gaussian"), 3, 3, 2, ("one", "two"), 2)
         # Gaussian exploration builds no flow, so the state matches SAC key for key.
         agent.load_state_dict(sac.state_dict())
         for step in range(3):

@@ -20,7 +20,7 @@ from newrl.algos.common.policy_evaluation import (
     CRITIC_AGGREGATIONS, CriticAggregation, aggregate_critics, n_step_return,
 )
 from newrl.algos.rollout import collect_rollout
-from newrl.algos.common.replay import ReplayBuffer, sample_replay_mix
+from newrl.algos.common.replay import ReplayBuffer, sample_replay_batches, sample_replay_mix
 from newrl.utils.config import cs
 from newrl.utils.distributed import average_gradients
 
@@ -42,6 +42,8 @@ class SACConfig:
     lr: float = 5e-4
     muon: bool = True
     capture_update: bool = True
+    compile_update: bool = True
+    amp: str | None = "bf16"
     # Temperature control: "adam" runs SAC v2's dual update on log alpha with Adam
     # (alpha_lr); "log_proportional" steps log alpha by -alpha_gain times the
     # per-dimension entropy gap after each actor update, independent of alpha's scale.
@@ -111,6 +113,10 @@ class SACConfig:
                 raise ValueError("Residual SAC hidden widths must be equal")
         if self.residual_norm not in RESIDUAL_NORMS:
             raise ValueError("Unknown SAC residual norm")
+        if self.amp is None:
+            self.amp = "none"
+        if self.amp not in ("none", "bf16"):
+            raise ValueError("SAC amp must be 'none' or 'bf16'")
         if not 0 <= self.prior_data_ratio <= 1 or not 0 < self.prior_fraction <= 1:
             raise ValueError("Invalid prior sampling ratio or fraction")
 
@@ -257,6 +263,14 @@ class SAC(nn.Module):
         self.entropy_scale = 1 / math.sqrt(action_dim)
         self.replay = None
         self.prior = None
+        self._use_bf16 = cfg.amp == "bf16" and self.device.type == "cuda"
+        compile_opts = {"triton.cudagraphs": False}
+        if cfg.compile_update and self.device.type == "cuda":
+            self._critic_loss_fn = torch.compile(self._critic_loss, dynamic=False, options=compile_opts)
+            self._actor_loss_fn = torch.compile(self._actor_loss, dynamic=False, options=compile_opts)
+        else:
+            self._critic_loss_fn = self._critic_loss
+            self._actor_loss_fn = self._actor_loss
         self._critic_update = CapturedUpdate(
             self._update_critic_batch, self, self.critic_optimizer, capture, label="SAC critic",
         )
@@ -340,14 +354,22 @@ class SAC(nn.Module):
         ))
         return transition.exclude("physical_state", ("next", "physical_state"))
 
-    def _update(self, *, diagnostics: bool = False) -> dict[str, torch.Tensor]:
+    def _update(
+        self,
+        *,
+        diagnostics: bool = False,
+        sampled: tuple[TensorDict, int] | None = None,
+    ) -> dict[str, torch.Tensor]:
         cfg = self.cfg
-        batch, online_count = sample_replay_mix(
-            self.replay, self.prior, cfg.batch_size, cfg.prior_data_ratio, cfg.n_steps,
-        )
-        noise_shape = (cfg.batch_size, self.action_dim)
-        batch["target_action_noise"] = torch.randn(noise_shape, device=self.device).unsqueeze(1).expand(-1, cfg.n_steps, -1)
-        batch["target_smoothing_noise"] = torch.randn(noise_shape, device=self.device).unsqueeze(1).expand(-1, cfg.n_steps, -1)
+        if sampled is None:
+            batch, online_count = sample_replay_mix(
+                self.replay, self.prior, cfg.batch_size, cfg.prior_data_ratio, cfg.n_steps,
+            )
+            noise_shape = (cfg.batch_size, self.action_dim)
+            batch["target_action_noise"] = torch.randn(noise_shape, device=self.device).unsqueeze(1).expand(-1, cfg.n_steps, -1)
+            batch["target_smoothing_noise"] = torch.randn(noise_shape, device=self.device).unsqueeze(1).expand(-1, cfg.n_steps, -1)
+        else:
+            batch, online_count = sampled
         metrics = dict(self._critic_update(batch).items())
         if diagnostics and cfg.n_steps > 1 and online_count:
             # Prior rows follow the online rows and are excluded.
@@ -393,6 +415,35 @@ class SAC(nn.Module):
             return torch.ones(len(self.reward_groups), device=self.device)
         return torch.stack([normalizer.scale() for normalizer in self.return_norm])
 
+    def _critic_loss(
+        self,
+        obs: torch.Tensor,
+        action: torch.Tensor,
+        policy_next: torch.Tensor,
+        critic_next: torch.Tensor,
+        reward: torch.Tensor,
+        discount: torch.Tensor,
+        action_noise: torch.Tensor,
+        smoothing_noise: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        cfg = self.cfg
+        with torch.no_grad():
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16):
+                mean_next, std_next = self.actor_target(policy_next)
+            distribution = torch.distributions.Normal(mean_next.float(), std_next.float(), validate_args=False)
+            action_next = distribution.mean + distribution.stddev * action_noise
+            log_prob = distribution.log_prob(action_next).sum(-1, keepdim=True)
+            entropy = -self.log_alpha.exp() * log_prob * self.entropy_scale
+            bonus = torch.cat((torch.zeros_like(reward[..., :-1]), entropy), -1)
+            noise = smoothing_noise.clamp(-3, 3) * cfg.target_action_noise
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16):
+                target_predictions = self.critic_target(critic_next, action_next + noise)
+            target = self.critic_target.target(target_predictions.float(), reward + discount * bonus, discount)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16):
+            predictions = self.critic(obs, action)
+        predictions = predictions.float()
+        return self.critic.loss(predictions, target), predictions.detach()
+
     def _update_critic_batch(self, batch: TensorDict) -> TensorDict:
         cfg = self.cfg
         scale = self._reward_scale()
@@ -410,17 +461,10 @@ class SAC(nn.Module):
         obs = self.critic_norm.normalize(stack_groups(batch["observation"][:, 0], cfg.critic_obs_keys))
         policy_next = self.policy_norm.normalize(stack_groups(last["next", "observation"], cfg.policy_obs_keys))
         critic_next = self.critic_norm.normalize(stack_groups(last["next", "observation"], cfg.critic_obs_keys))
-        with torch.no_grad():
-            distribution = self.actor_target.distribution(policy_next)
-            action_next = distribution.mean + distribution.stddev * batch["target_action_noise"][:, 0]
-            log_prob = distribution.log_prob(action_next).sum(-1, keepdim=True)
-            entropy = -self.log_alpha.exp() * log_prob * self.entropy_scale
-            bonus = torch.cat((torch.zeros_like(reward[..., :-1]), entropy), -1)
-            noise = batch["target_smoothing_noise"][:, 0].clamp(-3, 3) * cfg.target_action_noise
-            predictions = self.critic_target(critic_next, action_next + noise)
-            target = self.critic_target.target(predictions, reward + discount * bonus, discount)
-        predictions = self.critic(obs, batch["action"][:, 0])
-        loss_q = self.critic.loss(predictions, target)
+        loss_q, predictions = self._critic_loss_fn(
+            obs, batch["action"][:, 0], policy_next, critic_next, reward, discount,
+            batch["target_action_noise"][:, 0], batch["target_smoothing_noise"][:, 0],
+        )
         self.critic_optimizer.zero_grad(set_to_none=True)
         loss_q.backward()
         average_gradients(self.critic.parameters())
@@ -446,11 +490,19 @@ class SAC(nn.Module):
             "reward/scale": scale.mean(),
         }, batch_size=[])
 
-    def _update_actor(self, *, diagnostics: bool = False) -> dict[str, torch.Tensor]:
+    def _update_actor(
+        self,
+        *,
+        diagnostics: bool = False,
+        sampled: tuple[TensorDict, int] | None = None,
+    ) -> dict[str, torch.Tensor]:
         cfg = self.cfg
-        batch, online_count = sample_replay_mix(self.replay, self.prior, cfg.batch_size, cfg.prior_data_ratio, 1)
-        batch = batch[:, 0]
-        batch["policy_noise"] = torch.randn(cfg.batch_size, self.action_dim, device=self.device)
+        if sampled is None:
+            batch, online_count = sample_replay_mix(self.replay, self.prior, cfg.batch_size, cfg.prior_data_ratio, 1)
+            batch = batch[:, 0]
+            batch["policy_noise"] = torch.randn(cfg.batch_size, self.action_dim, device=self.device)
+        else:
+            batch, online_count = sampled
         result = self._actor_update(batch)
         metrics = {key: result[key] for key in ("actor/loss", "actor/alpha", "actor/entropy",
                                                 "actor/entropy_gap", "actor/grad_norm")}
@@ -475,31 +527,43 @@ class SAC(nn.Module):
                     ).sum() / denominator
         return metrics
 
+    def _actor_loss(
+        self,
+        policy_obs: torch.Tensor,
+        critic_obs: torch.Tensor,
+        policy_noise: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        cfg = self.cfg
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16):
+            mean, std = self.actor(policy_obs)
+        distribution = torch.distributions.Normal(mean.float(), std.float(), validate_args=False)
+        action = distribution.mean + distribution.stddev * policy_noise
+        log_prob = distribution.log_prob(action).sum(-1, keepdim=True)
+        entropy = distribution.entropy().sum(-1, keepdim=True).mean()
+        critic = self.critic if cfg.policy_q_source == "online" else self.critic_target
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16):
+            q_predictions = critic(critic_obs, action)
+        values = aggregate_critics(critic.values(q_predictions.float()), cfg.policy_q_aggregation).sum(-1, keepdim=True)
+        loss = (self.log_alpha.exp().detach() * log_prob * self.entropy_scale - values
+                + 0.01 * (distribution.mean / cfg.soft_bound).pow(6).sum(-1, keepdim=True)).mean()
+        return loss, log_prob.detach(), entropy.detach(), action.detach()
+
     def _update_actor_batch(self, batch: TensorDict) -> TensorDict:
         cfg = self.cfg
         policy_obs = self.policy_norm.normalize(stack_groups(batch["observation"], cfg.policy_obs_keys))
         critic_obs = self.critic_norm.normalize(stack_groups(batch["observation"], cfg.critic_obs_keys))
-        distribution = self.actor.distribution(policy_obs)
-        action = distribution.mean + distribution.stddev * batch["policy_noise"]
-        log_prob = distribution.log_prob(action).sum(-1, keepdim=True)
-        entropy = distribution.entropy().sum(-1, keepdim=True).mean()
         critic = self.critic if cfg.policy_q_source == "online" else self.critic_target
         with hold_out_net(critic):
-            values = aggregate_critics(
-                critic.values(critic(critic_obs, action)), cfg.policy_q_aggregation,
-            ).sum(-1, keepdim=True)
-            mean = distribution.mean
-            loss = (self.log_alpha.exp().detach() * log_prob * self.entropy_scale - values
-                    + 0.01 * (mean / cfg.soft_bound).pow(6).sum(-1, keepdim=True)).mean()
+            loss, log_prob, entropy, action = self._actor_loss_fn(policy_obs, critic_obs, batch["policy_noise"])
             self.actor_optimizer.zero_grad(set_to_none=True)
             loss.backward()
             average_gradients(self.actor.parameters())
             actor_grad = nn.utils.clip_grad_norm_(self.actor.parameters(), cfg.max_grad_norm)
             self.actor_optimizer.step()
         # Per-dimension gap between the exact Gaussian entropy and its target.
-        entropy_gap = (entropy.detach() - self.target_entropy) / self.action_dim
+        entropy_gap = (entropy - self.target_entropy) / self.action_dim
         if cfg.entropy_strategy == "adam":
-            alpha_loss = -(self.log_alpha.exp() * (log_prob.detach() + self.target_entropy)).mean()
+            alpha_loss = -(self.log_alpha.exp() * (log_prob + self.target_entropy)).mean()
             self.alpha_optimizer.zero_grad(set_to_none=True)
             alpha_loss.backward()
             average_gradients([self.log_alpha])
@@ -511,15 +575,33 @@ class SAC(nn.Module):
             for source, target_param in zip(self.actor.parameters(), self.actor_target.parameters(), strict=True):
                 target_param.lerp_(source, cfg.tau_actor)
         return TensorDict({"actor/loss": loss.detach(), "actor/alpha": self.log_alpha.exp().detach(),
-                           "actor/entropy": entropy.detach(), "actor/entropy_gap": entropy_gap,
+                           "actor/entropy": entropy, "actor/entropy_gap": entropy_gap,
                            "actor/grad_norm": actor_grad,
-                           "action": action.detach()}, batch_size=[])
+                           "action": action}, batch_size=[])
 
     def train_op(self, batch: TensorDict) -> dict[str, float]:
-        updates = self.cfg.update_every * self.cfg.utd_ratio
-        for index in range(updates):
-            metrics = self._update(diagnostics=index == updates - 1)
-        for iteration in range(self.cfg.update_every):
-            metrics.update(self._update_actor(diagnostics=iteration == self.cfg.update_every - 1))
+        cfg = self.cfg
+        updates = cfg.update_every * cfg.utd_ratio
+        critic_batches, critic_online = sample_replay_batches(
+            self.replay, self.prior, cfg.batch_size, cfg.prior_data_ratio, cfg.n_steps, updates,
+        )
+        action_noises = torch.randn(updates, cfg.batch_size, 1, self.action_dim, device=self.device)
+        smoothing_noises = torch.randn(updates, cfg.batch_size, 1, self.action_dim, device=self.device)
+        for index, critic_batch in enumerate(critic_batches):
+            critic_batch["target_action_noise"] = action_noises[index].expand(-1, cfg.n_steps, -1)
+            critic_batch["target_smoothing_noise"] = smoothing_noises[index].expand(-1, cfg.n_steps, -1)
+            metrics = self._update(
+                diagnostics=index == updates - 1, sampled=(critic_batch, critic_online),
+            )
+        actor_batches, actor_online = sample_replay_batches(
+            self.replay, self.prior, cfg.batch_size, cfg.prior_data_ratio, 1, cfg.update_every,
+        )
+        policy_noises = torch.randn(cfg.update_every, cfg.batch_size, self.action_dim, device=self.device)
+        for iteration, actor_batch in enumerate(actor_batches):
+            actor_batch = actor_batch[:, 0]
+            actor_batch["policy_noise"] = policy_noises[iteration]
+            metrics.update(self._update_actor(
+                diagnostics=iteration == cfg.update_every - 1, sampled=(actor_batch, actor_online),
+            ))
         values = torch.stack(tuple(metrics.values())).cpu().tolist()
         return {**dict(zip(metrics, values, strict=True)), "replay/steps": float(self.replay.filled)}

@@ -91,7 +91,7 @@ def collect_metrics(
     rollout_metrics: dict[str, torch.Tensor],
 ) -> dict[str, float]:
     """Average the last epoch and transfer all tensor metrics together."""
-    keys = tuple(minibatch_metrics[0])
+    keys = tuple(minibatch_metrics[0].keys())
     rows = [torch.stack([info[key] for key in keys]) for info in minibatch_metrics]
     epoch_mean = torch.stack(rows).mean(dim=0)
     values = torch.cat((epoch_mean, torch.stack(tuple(rollout_metrics.values()))))

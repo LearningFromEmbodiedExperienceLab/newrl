@@ -104,6 +104,8 @@ class SACCriticTests(unittest.TestCase):
             SACConfig(critic_architecture="unknown")
         with self.assertRaisesRegex(ValueError, "norm"):
             SACConfig(residual_norm="batch")
+        with self.assertRaisesRegex(ValueError, "amp"):
+            SACConfig(amp="fp16")
 
     def test_hold_out_restores_flags_and_preserves_input_gradients(self):
         module = torch.nn.Linear(2, 1)
@@ -398,6 +400,31 @@ class SACCriticTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class SACEnvironmentTests(unittest.TestCase):
+    def test_batched_muon_matches_torch_muon(self):
+        from newrl.algos.common.optimizer import BatchedMuon
+        torch.manual_seed(0)
+        shapes = ((16, 16), (16, 16), (32, 16), (16, 32))
+        ref_params = [torch.nn.Parameter(torch.randn(s, device="cuda")) for s in shapes]
+        batched_params = [torch.nn.Parameter(p.detach().clone()) for p in ref_params]
+        ref_opt = torch.optim.Muon(ref_params, lr=5e-4, weight_decay=0.1, adjust_lr_fn="match_rms_adamw")
+        batched_opt = BatchedMuon(batched_params, lr=5e-4, weight_decay=0.1, adjust_lr_fn="match_rms_adamw")
+        for _ in range(5):
+            grads = [torch.randn_like(p) for p in ref_params]
+            for rp, bp, g in zip(ref_params, batched_params, grads, strict=True):
+                rp.grad = g.clone()
+                bp.grad = g.clone()
+            ref_opt.step()
+            batched_opt.step()
+        for rp, bp in zip(ref_params, batched_params, strict=True):
+            torch.testing.assert_close(bp, rp, atol=2e-4, rtol=1e-4)
+        # Checkpoint state_dict is interchangeable with torch.optim.Muon.
+        loaded = torch.optim.Muon(
+            [torch.nn.Parameter(p.detach().clone()) for p in batched_params],
+            lr=5e-4, weight_decay=0.1, adjust_lr_fn="match_rms_adamw",
+        )
+        loaded.load_state_dict(batched_opt.state_dict())
+        self.assertEqual(len(loaded.state), len(batched_params))
+
     def test_capture_matches_eager_and_resets_after_restore(self):
         for muon in (False, True):
             for kind in ("scalar", "c51", "classification"):

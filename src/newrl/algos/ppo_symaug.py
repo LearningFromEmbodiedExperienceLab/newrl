@@ -28,9 +28,10 @@ from .common.batch import (
     minibatches,
     stack_groups,
 )
+from .common.capture import CapturedUpdate
 from .common.modules import NormalActor, Value
 from .common.normalization import EmpiricalNormalization, ReturnNormalization
-from .common.optimizer import make_optimizer
+from .common.optimizer import build_optimizer
 from .common.policy_evaluation import clip_bounds, generalized_advantage
 from newrl.utils.config import cs  # noqa: E402
 from newrl.utils.profiling import StageProfiler
@@ -67,6 +68,8 @@ class PPOSymAugConfig:
     weight_decay: float = 0.01
     # Use Muon for eligible matrices and AdamW for the remaining parameters.
     muon: bool = False
+    # Capture each CUDA minibatch after warmup.
+    capture_update: bool = True
     # Per-step reward discount.
     gamma: float = 0.99
     # Generalized advantage estimation trace decay.
@@ -126,7 +129,8 @@ class PPOSymAugConfig:
             action_dim=env.action_dim,
             observation_mirror=env.observation_symmetry_transform(self.policy_obs_keys),
             action_mirror=env.scene.action_symmetry_transform(),
-        ).to(env.device)
+            device=env.device,
+        )
 
 
 cs.store(PPOSymAugConfig.algo_id, PPOSymAugConfig(), group="algo")
@@ -142,6 +146,7 @@ class PPOSymAug(nn.Module):
         action_dim: int,
         observation_mirror: SymmetryTransform,
         action_mirror: SymmetryTransform,
+        device: torch.device | str = "cpu",
     ) -> None:
         super().__init__()
         self.cfg = cfg
@@ -162,12 +167,16 @@ class PPOSymAug(nn.Module):
         self.critic_norm = EmpiricalNormalization(critic_dim)
         self.return_norm = ReturnNormalization(cfg.gamma)
         self._rollout_moments: tuple[torch.Tensor, ...] | None = None
-        self.optimizer = make_optimizer(
-            self.actor,
-            self.critic,
-            lr=cfg.lr,
-            weight_decay=cfg.weight_decay,
-            muon=cfg.muon,
+        self.to(device)
+        capture = cfg.capture_update and self.device.type == "cuda"
+        self.optimizer = build_optimizer(
+            self.actor, self.critic, lr=cfg.lr,
+            kind="muon" if cfg.muon else "adamw",
+            weight_decay=cfg.weight_decay, muon_weight_decay=cfg.weight_decay,
+            capturable=capture,
+        )
+        self._update = CapturedUpdate(
+            self._update_batch, self, self.optimizer, capture, label="PPO SymAug minibatch",
         )
 
     @property
@@ -188,6 +197,7 @@ class PPOSymAug(nn.Module):
         policy_state, optimizer_state = state["policy"], state["optimizer"]
         self.load_state_dict(policy_state)
         self.optimizer.load_state_dict(optimizer_state)
+        self._update.reset()
 
     @torch.no_grad()
     def act(self, tensordict: TensorDict, *, deterministic: bool = False) -> TensorDict:
@@ -281,13 +291,14 @@ class PPOSymAug(nn.Module):
                 batch_size=batch.batch_size,
                 device=self.device,
             )
-            last_epoch: list[dict[str, torch.Tensor]] = []
+            last_epoch: list[TensorDict] = []
             training["mirrored_policy_observation"] = batch["mirrored_policy_observation"]
+            stage = nullcontext if profiler is None else profiler.stage
             for _ in range(self.cfg.num_epochs):
-                last_epoch = [
-                    self._update(minibatch, profiler=profiler)
-                    for minibatch in minibatches(training, self.cfg.num_minibatches)
-                ]
+                last_epoch = []
+                for minibatch in minibatches(training, self.cfg.num_minibatches):
+                    with stage("update"):
+                        last_epoch.append(self._update(minibatch))
 
         rollout_metrics = {
             "critic/neg_rew_ratio": (raw_reward <= 0).float().mean(),
@@ -317,61 +328,52 @@ class PPOSymAug(nn.Module):
                     metrics[f"{prefix}/stream_ms"] = stream_ms
         return dict(sorted(metrics.items()))
 
-    def _update(
-        self, batch: TensorDict, *, profiler: StageProfiler | None = None
-    ) -> dict[str, torch.Tensor]:
-        stage = nullcontext if profiler is None else profiler.stage
-        with stage("forward_loss"):
-            observation = batch[POLICY_OBSERVATION]
-            distribution = self.actor.distribution(observation)
-            log_prob = distribution.log_prob(batch[ACTION]).sum(-1, keepdim=True)
-            log_ratio = log_prob - batch[ACTION_LOG_PROB]
-            ratio = log_ratio.exp()
-            advantage = batch["adv"]
-            lower, upper = self.clip_eps
-            clipped = ratio.clamp(1.0 - lower, 1.0 + upper)
-            policy_loss = -torch.min(ratio * advantage, clipped * advantage).mean()
-            entropy = distribution.entropy().sum(-1, keepdim=True).mean()
-            value = self.critic(self.critic_norm(batch[CRITIC_OBSERVATION]))
-            value_loss = (value - batch["ret"]).square().mean()
-            mirrored_observation = batch["mirrored_policy_observation"]
-            mirrored_mean = self.actor.mean(self.actor.backbone(mirrored_observation))
-            scale = self.actor.scale()
-            symmetry_loss = F.mse_loss(
-                mirrored_mean, self.action_mirror(distribution.mean)
-            ) + F.mse_loss(scale, self.action_mirror.permute(scale))
-            loss = (
-                policy_loss
-                + self.cfg.value_coef * value_loss
-                - self.cfg.entropy_coef * entropy
-                + self.cfg.symmetry_coef * symmetry_loss
-            )
-        with stage("backward"):
-            self.optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-        with stage("gradient_sync"):
-            average_gradients(self.parameters())
-        with stage("grad_clip"):
-            actor_grad = torch.nn.utils.clip_grad_norm_(
-                self.actor.parameters(), self.cfg.max_grad_norm
-            )
-            critic_grad = torch.nn.utils.clip_grad_norm_(
-                self.critic.parameters(), self.cfg.max_grad_norm
-            )
-        with stage("optimizer_step"):
-            self.optimizer.step()
-        with stage("metrics"):
-            detached_ratio = ratio.detach()
-            detached_log_ratio = log_ratio.detach()
-            return {
-                "actor/policy_loss": policy_loss.detach(),
-                "actor/symmetry_loss": symmetry_loss.detach(),
-                "actor/entropy": entropy.detach(),
-                "actor/grad_norm": actor_grad,
-                "actor/approx_kl": ((detached_ratio - 1.0) - detached_log_ratio).mean(),
-                "actor/clamp_pos": (detached_ratio > 1.0 + upper).float().mean(),
-                "actor/clamp_neg": (detached_ratio < 1.0 - lower).float().mean(),
-                "critic/value_loss": value_loss.detach(),
-                "critic/value_mean": value.mean().detach(),
-                "critic/grad_norm": critic_grad,
-            }
+    def _update_batch(self, batch: TensorDict) -> TensorDict:
+        observation = batch[POLICY_OBSERVATION]
+        distribution = self.actor.distribution(observation)
+        log_prob = distribution.log_prob(batch[ACTION]).sum(-1, keepdim=True)
+        log_ratio = log_prob - batch[ACTION_LOG_PROB]
+        ratio = log_ratio.exp()
+        advantage = batch["adv"]
+        lower, upper = self.clip_eps
+        clipped = ratio.clamp(1.0 - lower, 1.0 + upper)
+        policy_loss = -torch.min(ratio * advantage, clipped * advantage).mean()
+        entropy = distribution.entropy().sum(-1, keepdim=True).mean()
+        value = self.critic(self.critic_norm.normalize(batch[CRITIC_OBSERVATION]))
+        value_loss = (value - batch["ret"]).square().mean()
+        mirrored_observation = batch["mirrored_policy_observation"]
+        mirrored_mean = self.actor.mean(self.actor.backbone(mirrored_observation))
+        scale = self.actor.scale()
+        symmetry_loss = F.mse_loss(
+            mirrored_mean, self.action_mirror(distribution.mean)
+        ) + F.mse_loss(scale, self.action_mirror.permute(scale))
+        loss = (
+            policy_loss
+            + self.cfg.value_coef * value_loss
+            - self.cfg.entropy_coef * entropy
+            + self.cfg.symmetry_coef * symmetry_loss
+        )
+        self.optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        average_gradients(self.parameters())
+        actor_grad = torch.nn.utils.clip_grad_norm_(
+            self.actor.parameters(), self.cfg.max_grad_norm
+        )
+        critic_grad = torch.nn.utils.clip_grad_norm_(
+            self.critic.parameters(), self.cfg.max_grad_norm
+        )
+        self.optimizer.step()
+        detached_ratio = ratio.detach()
+        detached_log_ratio = log_ratio.detach()
+        return TensorDict({
+            "actor/policy_loss": policy_loss.detach(),
+            "actor/symmetry_loss": symmetry_loss.detach(),
+            "actor/entropy": entropy.detach(),
+            "actor/grad_norm": actor_grad,
+            "actor/approx_kl": ((detached_ratio - 1.0) - detached_log_ratio).mean(),
+            "actor/clamp_pos": (detached_ratio > 1.0 + upper).float().mean(),
+            "actor/clamp_neg": (detached_ratio < 1.0 - lower).float().mean(),
+            "critic/value_loss": value_loss.detach(),
+            "critic/value_mean": value.mean().detach(),
+            "critic/grad_norm": critic_grad,
+        }, batch_size=[])

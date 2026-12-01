@@ -2,6 +2,7 @@
 
 import io
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 import torch
@@ -283,6 +284,46 @@ class PPOTests(unittest.TestCase):
         self.assertTrue(torch.all(scale < 0.4))
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+class PPOCaptureTests(unittest.TestCase):
+    def test_capture_matches_eager_and_resets_after_restore(self):
+        for muon in (False, True):
+            with self.subTest(muon=muon):
+                cfg = PPOConfig(
+                    muon=muon, capture_update=True,
+                    actor_hidden=(16, 16), critic_hidden=(16, 16),
+                )
+                dims = dict(policy_dim=8, critic_dim=8, action_dim=4, device="cuda")
+                captured = PPO(cfg, **dims)
+                eager = PPO(replace(cfg, capture_update=False), **dims)
+                eager.load_state_dict(captured.state_dict())
+                batch = _update_batch(captured)
+                for _ in range(6):
+                    torch.testing.assert_close(
+                        captured._update(batch), eager._update(batch), atol=1e-5, rtol=1e-5,
+                    )
+                    for expected, actual in zip(eager.parameters(), captured.parameters(), strict=True):
+                        torch.testing.assert_close(expected, actual, atol=2e-5, rtol=2e-5)
+                self.assertIsNotNone(captured._update.graph)
+                captured.load_training_state_dict(captured.training_state_dict())
+                self.assertIsNone(captured._update.graph)
+                self.assertEqual(captured._update.warmup, 3)
+                for _ in range(4):
+                    captured._update(batch)
+                self.assertIsNotNone(captured._update.graph)
+
+    def test_capture_survives_reward_normalization(self):
+        cfg = PPOConfig(
+            capture_update=True, normalize_reward=True, num_epochs=1, num_minibatches=4,
+            actor_hidden=(8,), critic_hidden=(8,),
+        )
+        policy = PPO(cfg, policy_dim=3, critic_dim=3, action_dim=2, device="cuda")
+        batch = _random_batch(num_envs=4, steps=4, policy_dim=3, action_dim=2).to("cuda")
+        self.assertTrue(all(torch.isfinite(torch.tensor(value)) for value in policy.train_op(batch).values()))
+        self.assertTrue(all(torch.isfinite(torch.tensor(value)) for value in policy.train_op(batch).values()))
+        self.assertIsNotNone(policy._update.graph)
+
+
 class _RecordingPolicy:
     """Write the same fields PPO would, without knowing about the collector."""
 
@@ -352,6 +393,25 @@ class _ScriptedEnvironment:
             },
             batch_size=[self.num_envs],
         )
+
+
+def _update_batch(policy, n=8):
+    device = policy.device
+    policy_dim = policy.policy_norm.sum.numel()
+    critic_dim = policy.critic_norm.sum.numel()
+    action_dim = policy.actor.mean.out_features
+    return TensorDict(
+        {
+            "policy_observation": torch.randn(n, policy_dim, device=device),
+            "critic_observation": torch.randn(n, critic_dim, device=device),
+            "action": torch.randn(n, action_dim, device=device),
+            "action_log_prob": torch.zeros(n, 1, device=device),
+            "adv": torch.randn(n, 1, device=device),
+            "ret": torch.randn(n, 1, device=device),
+        },
+        batch_size=[n],
+        device=device,
+    )
 
 
 def _random_batch(num_envs, steps, policy_dim, action_dim):

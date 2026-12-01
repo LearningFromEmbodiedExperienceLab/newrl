@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 
 import torch
@@ -81,3 +82,64 @@ class SymmetryTests(unittest.TestCase):
                 restored = cfg.build(env)
                 restored.load_training_state_dict(policy.training_state_dict())
                 torch.testing.assert_close(restored.state_dict(), policy.state_dict())
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+class PPOSymAugCaptureTests(unittest.TestCase):
+    def test_capture_matches_eager_and_resets_after_restore(self):
+        env = _symmetry_env(torch.device("cuda"))
+        cfg = PPOSymAugConfig(
+            policy_obs_keys=("command",), critic_obs_keys=("command",),
+            actor_hidden=(16, 16), critic_hidden=(16, 16),
+            capture_update=True, symmetry_coef=1.0,
+        )
+        captured = cfg.build(env)
+        eager = replace(cfg, capture_update=False).build(env)
+        eager.load_state_dict(captured.state_dict())
+        batch = _symaug_update_batch(captured)
+        for _ in range(6):
+            torch.testing.assert_close(
+                captured._update(batch), eager._update(batch), atol=1e-5, rtol=1e-5,
+            )
+            for expected, actual in zip(eager.parameters(), captured.parameters(), strict=True):
+                torch.testing.assert_close(expected, actual, atol=2e-5, rtol=2e-5)
+        self.assertIsNotNone(captured._update.graph)
+        captured.load_training_state_dict(captured.training_state_dict())
+        self.assertIsNone(captured._update.graph)
+        self.assertEqual(captured._update.warmup, 3)
+        for _ in range(4):
+            captured._update(batch)
+        self.assertIsNotNone(captured._update.graph)
+
+
+def _symmetry_env(device=torch.device("cpu")):
+    group = ObservationGroup({"velocity": velocity_command})
+    return SimpleNamespace(
+        mdp=SimpleNamespace(observations={"command": group}),
+        scene=SimpleNamespace(
+            action_symmetry_transform=lambda: SymmetryTransform((1, 0), (-1, -1))
+        ),
+        action_dim=2,
+        device=device,
+        observation_symmetry_transform=lambda groups: group.symmetry_transform(None),
+    )
+
+
+def _symaug_update_batch(policy, n=8):
+    device = policy.device
+    policy_dim = policy.policy_norm.sum.numel()
+    critic_dim = policy.critic_norm.sum.numel()
+    action_dim = policy.actor.mean.out_features
+    return TensorDict(
+        {
+            "policy_observation": torch.randn(n, policy_dim, device=device),
+            "critic_observation": torch.randn(n, critic_dim, device=device),
+            "mirrored_policy_observation": torch.randn(n, policy_dim, device=device),
+            "action": torch.randn(n, action_dim, device=device),
+            "action_log_prob": torch.zeros(n, 1, device=device),
+            "adv": torch.randn(n, 1, device=device),
+            "ret": torch.randn(n, 1, device=device),
+        },
+        batch_size=[n],
+        device=device,
+    )

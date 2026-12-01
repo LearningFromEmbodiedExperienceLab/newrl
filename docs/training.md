@@ -3,10 +3,11 @@
 ## Logging, checkpoints, and distributed runs
 
 Enable W&B with `logger.enabled=true`, or add `logger.mode=offline` to
-record locally. The trainer names runs `<run-id>-<task>-<algo>-<UTC timestamp>`,
-groups them by task in W&B, and stores logs under `outputs_train/<task>/wandb/`
-relative to the working directory. Use `logger.name` or `logger.group` to
-override the W&B display name or group.
+record locally. The trainer names runs `<index>-<task>-<algo>-<UTC timestamp>`,
+where `<index>` is W&B's project-wise run counter. It groups runs by task in
+W&B and stores logs under `outputs_train/<task>/wandb/` relative to the
+working directory. Use `logger.name` or `logger.group` to override the display
+suffix after the index, or the W&B group.
 
 W&B groups training metrics into three sections.
 
@@ -52,7 +53,9 @@ host synchronization.
 
 Select Gaussian PPO with `algo=ppo` or the GenPO++ flow policy with
 `algo=genpo`. GenPO adapts the actor learning rate toward `algo.desired_kl`
-using augmented KL.
+using augmented KL. Set `algo.capture_update=true` to capture each CUDA PPO
+or PPO SymAug minibatch after warmup. GAE, reward and observation statistics,
+and minibatch shuffle stay on the host.
 
 Select online SAC with `algo=sac`. Set `algo.critic=scalar`, `c51`, or
 `classification` to choose the critic loss. SAC maintains an ensemble with
@@ -124,8 +127,11 @@ magnitude below the default `alpha_init`.
 Set `algo.muon=true` to use Muon for hidden weight matrices in both the actor
 and critic, with AdamW for input/output weights, biases, and normalization.
 Set `algo.capture_update=true` to capture the CUDA critic and actor optimizer
-updates after warmup. Replay sampling and prior diagnostics run outside the
-captured graphs.
+updates after warmup, `algo.compile_update=true` (default) to compile the
+forward/loss kernels inside each update, and `algo.amp=bf16` (default; set
+`none` for FP32 throughout) for BF16 actor/critic matmuls with FP32 losses and
+C51 targets. Replay sampling and prior diagnostics run outside the captured
+graphs. PPO uses `algo.capture_update` for its minibatches.
 
 Select Q-guided flow exploration with `algo=qflex`:
 
@@ -243,7 +249,8 @@ directory (default `outputs_train/torchrunx`).
 ## Compilation, profiling, and symmetry
 
 Training compiles `policy.act` by default. Set `compile_policy=false` to
-run the policy eagerly.
+run the policy eagerly. With `algo.profile=true`, PPO logs one `update` stage
+per minibatch so timing stays outside the captured graph.
 
 Set `memory_profile_iters=3` to log GPU memory on the first iteration and
 three iterations after the first two warmup iterations. Set

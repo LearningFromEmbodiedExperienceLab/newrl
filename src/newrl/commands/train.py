@@ -63,10 +63,9 @@ def _make_logger(cfg: TrainConfig, *, run_id: str | None = None) -> RunLogger:
     algo = cfg.algo.name
     run_id = token_hex(4) if run_id is None else run_id
     timestamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%SZ")
-    default_name = f"{run_id}-{task}-{algo}-{timestamp}"
+    suffix = cfg.logger.name if cfg.logger.name is not None else f"{task}-{algo}-{timestamp}"
     logger_cfg = replace(
         cfg.logger,
-        name=cfg.logger.name if cfg.logger.name is not None else default_name,
         group=cfg.logger.group if cfg.logger.group is not None else task,
     )
     run_config = {
@@ -88,7 +87,10 @@ def _make_logger(cfg: TrainConfig, *, run_id: str | None = None) -> RunLogger:
         world_size=world_size(),
         total_num_envs=cfg.task.num_envs * world_size(),
     )
-    return RunLogger(logger_cfg, run_config, run_id=run_id, directory=_task_output_dir(task))
+    return RunLogger(
+        logger_cfg, run_config, run_id=run_id, directory=_task_output_dir(task),
+        name_suffix=suffix,
+    )
 
 
 def _save_checkpoint(
@@ -238,6 +240,9 @@ def _train(cfg: TrainConfig) -> None:
     carry = env.reset()
     episode_stats = EpisodeStats(env.mdp.rewards)
     logger = _make_logger(cfg, run_id=run_id) if primary else None
+    if logger is not None and logger.name is not None:
+        title = f"{logger.name}-ETA:"
+        setproctitle(f"{title}--:--:--")
     try:
         if world_size() > 1:
             dist.barrier()

@@ -8,6 +8,7 @@ from contextlib import redirect_stderr
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from newrl.algos.interfaces import TrainingConfig
@@ -358,10 +359,20 @@ class ConfigTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "outputs_train"
-            with patch.object(_module, "TRAIN_OUTPUT_DIR", output), patch("wandb.init") as init:
+
+            def start_run(**kwargs):
+                return SimpleNamespace(
+                    name="curious-sun-12",
+                    define_metric=lambda *args, **kwargs: None,
+                    log=lambda *args, **kwargs: None,
+                    finish=lambda: None,
+                    save=lambda *args, **kwargs: None,
+                )
+
+            with patch.object(_module, "TRAIN_OUTPUT_DIR", output), patch("wandb.init", side_effect=start_run) as init:
                 logger = _module._make_logger(cfg)
-                logger.finish()
                 kwargs = init.call_args.kwargs
+                self.assertNotIn("name", kwargs)
                 self.assertEqual(kwargs["group"], "SpotLocoFlat")
                 logged = kwargs["config"]
                 self.assertEqual(logged["task"], "SpotLocoFlat")
@@ -374,16 +385,16 @@ class ConfigTests(unittest.TestCase):
                 self.assertNotIn('"__type__"', json.dumps(logged))
                 self.assertEqual(kwargs["dir"], output / "SpotLocoFlat")
                 self.assertTrue(kwargs["dir"].is_dir())
-                self.assertRegex(
-                    kwargs["name"], rf"^{kwargs['id']}-SpotLocoFlat-ppo-muon-\d{{8}}-\d{{6}}Z$"
-                )
+                self.assertRegex(logger.name, r"^12-SpotLocoFlat-ppo-muon-\d{8}-\d{6}Z$")
+                logger.finish()
 
                 cfg.logger.name = "custom name"
                 cfg.logger.group = "custom group"
-                _module._make_logger(cfg).finish()
-                self.assertEqual(init.call_args.kwargs["name"], "custom name")
+                custom = _module._make_logger(cfg)
+                self.assertEqual(custom.name, "12-custom name")
                 self.assertEqual(init.call_args.kwargs["group"], "custom group")
                 self.assertEqual(init.call_args.kwargs["dir"], output / "SpotLocoFlat")
+                custom.finish()
 
 
 if __name__ == "__main__":

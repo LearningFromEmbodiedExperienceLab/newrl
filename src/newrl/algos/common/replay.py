@@ -105,7 +105,7 @@ class ReplayBuffer:
         offset = torch.arange(window, device=self.device)
         positions = start[:, None] + offset
         rows = (self.ptr - self.filled + positions.clamp_max(self.filled - 1)) % self.capacity
-        batch = self.storage[rows, world[:, None]].clone()
+        batch = self.storage[rows, world[:, None]]
         done = batch['next', 'done']
         prefix = torch.cat((torch.ones_like(done[:, :1]), ~done[:, :-1]), 1).int().cumprod(1).bool()
         count = batch['mdp_state', 'episode_step']
@@ -135,25 +135,42 @@ class ReplayBuffer:
         return self.storage[rows[chosen // self.num_envs], chosen % self.num_envs].clone()
 
 
+def sample_replay_batches(
+    online: ReplayBuffer, prior: ReplayBuffer | None, batch_size: int,
+    prior_ratio: float, window: int, count: int,
+) -> tuple[tuple[TensorDict, ...], int]:
+    """Sample ``count`` mixed batches in one vectorized gather."""
+    if count < 1:
+        raise ValueError("Replay batch count must be positive")
+    prior_count = int(batch_size * prior_ratio) if prior is not None else 0
+    online_count = batch_size - prior_count
+    online_chunks = (
+        online.sample_windows(online_count * count, window).chunk(count, dim=0)
+        if online_count else None
+    )
+    prior_chunks = (
+        prior.sample_windows(prior_count * count, window, allow_partial=True).chunk(count, dim=0)
+        if prior_count else None
+    )
+    if online_chunks is None:
+        return prior_chunks, 0
+    if prior_chunks is None:
+        return online_chunks, online_count
+    returns = prior.storage["return_to_go"]
+    zero_return = returns.new_zeros(online_count, window, returns.shape[-1])
+    zero_complete = torch.zeros(online_count, window, 1, dtype=torch.bool, device=online.device)
+    batches = []
+    for online_chunk, prior_chunk in zip(online_chunks, prior_chunks, strict=True):
+        online_chunk["return_to_go"] = zero_return
+        online_chunk["return_complete"] = zero_complete
+        batches.append(torch.cat((online_chunk, prior_chunk.select(*online_chunk.keys(True, True))), dim=0))
+    return tuple(batches), online_count
+
+
 def sample_replay_mix(
     online: ReplayBuffer, prior: ReplayBuffer | None, batch_size: int,
     prior_ratio: float, window: int,
 ) -> tuple[TensorDict, int]:
     """Sample a fixed-size batch with prior rows following online rows."""
-    prior_count = int(batch_size * prior_ratio) if prior is not None else 0
-    online_count = batch_size - prior_count
-    batches = []
-    if online_count:
-        batches.append(online.sample_windows(online_count, window))
-        if prior_count:
-            returns = prior.storage["return_to_go"]
-            batches[0]["return_to_go"] = returns.new_zeros(online_count, window, returns.shape[-1])
-            batches[0]["return_complete"] = torch.zeros(
-                online_count, window, 1, dtype=torch.bool, device=online.device,
-            )
-    if prior_count:
-        sampled = prior.sample_windows(prior_count, window, allow_partial=True)
-        if batches:
-            sampled = sampled.select(*batches[0].keys(True, True))
-        batches.append(sampled)
-    return torch.cat(batches, dim=0), online_count
+    batches, online_count = sample_replay_batches(online, prior, batch_size, prior_ratio, window, 1)
+    return batches[0], online_count

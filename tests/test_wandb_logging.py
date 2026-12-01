@@ -1,12 +1,26 @@
 """W&B metric axes and profiling payloads without a network connection."""
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import call, patch
 
 from newrl.utils.logging import RunLogger, WandbConfig
 
 
 class WandbLoggingTests(unittest.TestCase):
+    def test_prefixes_project_run_index(self) -> None:
+        run = SimpleNamespace(
+            name="eager-glade-4",
+            define_metric=lambda *args, **kwargs: None,
+            log=lambda *args, **kwargs: None,
+            finish=lambda: None,
+        )
+        with patch("wandb.init", return_value=run) as init:
+            logger = RunLogger(WandbConfig(), {}, name_suffix="SpotLocoFlat-ppo")
+            self.assertNotIn("name", init.call_args.kwargs)
+            self.assertEqual(logger.name, "4-SpotLocoFlat-ppo")
+            logger.finish()
+
     def test_axes_and_sampled_performance(self) -> None:
         with patch("wandb.init") as init:
             logger = RunLogger(WandbConfig(), {})

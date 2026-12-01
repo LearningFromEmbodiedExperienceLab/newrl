@@ -27,7 +27,7 @@ from .common.batch import (
 )
 from .common.modules import MLP, Value
 from .common.normalization import EmpiricalNormalization, ReturnNormalization
-from .common.optimizer import make_optimizer
+from .common.optimizer import build_optimizer
 from .common.policy_evaluation import clip_bounds, generalized_advantage
 from newrl.utils.config import cs
 from newrl.utils.profiling import StageProfiler
@@ -278,12 +278,10 @@ class GenPO(nn.Module):
         self.critic_norm = EmpiricalNormalization(critic_dim)
         self.return_norm = ReturnNormalization(cfg.gamma)
         self._rollout_moments: tuple[torch.Tensor, ...] | None = None
-        self.optimizer = make_optimizer(
-            self.actor,
-            self.critic,
-            lr=cfg.lr,
-            weight_decay=cfg.weight_decay,
-            muon=cfg.muon,
+        self.optimizer = build_optimizer(
+            self.actor, self.critic, lr=cfg.lr,
+            kind="muon" if cfg.muon else "adamw",
+            weight_decay=cfg.weight_decay, muon_weight_decay=cfg.weight_decay,
         )
 
     @property

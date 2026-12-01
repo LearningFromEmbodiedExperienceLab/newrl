@@ -160,7 +160,7 @@ class ReturnNormalization(nn.Module):
             carried = self.gamma * carried + reward[:, step]
             steps.append(carried)
             carried = torch.where(done[:, step], torch.zeros_like(carried), carried)
-        self.returns = carried
+        self.returns.copy_(carried)
         return torch.stack(steps, dim=1)
 
 
