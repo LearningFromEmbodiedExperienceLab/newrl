@@ -25,6 +25,53 @@ from newrl.mdp.rewards import (
 
 
 class MDPTests(unittest.TestCase):
+    def test_velocity_independent_resampling_and_replay(self):
+        from newrl.mdp.velocity import VelocityMDP
+
+        mdp = VelocityMDP(heading_probability=0)
+        state = mdp.initial_state(512, 1, torch.device('cpu'))
+        selected = torch.ones(512, 1, dtype=torch.bool)
+        mdp._sample_command(state, selected, reset=True)
+        original = state.clone()
+        self.assertTrue(((state['heading_gain'] >= 0.5) & (state['heading_gain'] <= 1.0)).all())
+        first = state.clone()
+        second = state.clone()
+        selected[::2] = False
+        mdp._sample_command(first, selected)
+        mdp._sample_command(second, selected)
+        torch.testing.assert_close(first, second)
+        torch.testing.assert_close(first[::2], original[::2])
+        xy = (first['velocity_command'][:, :2] != original['velocity_command'][:, :2]).any(-1)
+        yaw = first['velocity_command'][:, 2] != original['velocity_command'][:, 2]
+        torch.testing.assert_close(first['heading_gain'][~yaw], original['heading_gain'][~yaw])
+        self.assertTrue((first['heading_gain'][yaw] != original['heading_gain'][yaw]).all())
+        self.assertTrue((xy & ~yaw).any())
+        self.assertTrue((yaw & ~xy).any())
+        self.assertTrue((xy & yaw).any())
+        self.assertTrue((~xy & ~yaw & selected[:, 0]).any())
+
+    def test_velocity_heading_reset_step_and_wrap(self):
+        from newrl.mdp.velocity import VelocityMDP
+        from newrl.utils.math import quat_from_yaw
+
+        mdp = VelocityMDP(heading_probability=1, heading_gain=(2., 2.), yaw_rate=(-1., 1.))
+        mdp._root_body_index = 0
+        state = mdp.initial_state(2, 1, torch.device('cpu'))
+        state['heading_mode'][:] = True
+        state['heading_gain'][:] = 2.
+        state['heading_target'][:] = torch.tensor([[-3.0], [1.0]])
+        state['command_steps_left'][:] = 4
+        pose = torch.zeros(2, 1, 7)
+        pose[:, 0, 3:] = quat_from_yaw(torch.tensor([3.0, 0.0]))
+        physical = TensorDict({'robot': {'body_pose_w': pose}}, [2])
+        reset = mdp.finalize_reset(physical, state, torch.tensor([0]))
+        self.assertAlmostEqual(reset['velocity_command'][0, 2].item(), 2 * (2 * torch.pi - 6), places=5)
+        torch.testing.assert_close(reset[1], state[1])
+        successor, transition = mdp.step(physical, reset, torch.zeros(2, 1))
+        self.assertEqual(successor['velocity_command'][1, 2].item(), 1.)
+        torch.testing.assert_close(transition['velocity_command'], reset['velocity_command'])
+        self.assertIn(('robot', 'body_pose_w'), mdp.physical_fields)
+
     def test_history_updates_only_on_step_and_retains_imagination_gradients(self):
         robot = RobotEntity(
             joint_target_indices=None, body_indices=None, root_q_indices=None, default_position=None,
@@ -99,7 +146,8 @@ class MDPTests(unittest.TestCase):
         def ending(physical, state):
             return state['velocity_command'][..., :1] < 2
         mdp = VelocityMDP(
-            hold_steps=1, observations={'command': ObservationGroup({'command': command})},
+            hold_steps=1, heading_probability=0, xy_resample_probability=1, yaw_resample_probability=1,
+            observations={'command': ObservationGroup({'command': command})},
             rewards={'tracking': RewardGroup({'tracking': reward})}, terminations={'new_command': ending},
         )
         state = mdp.initial_state(2, 2, torch.device('cpu'))

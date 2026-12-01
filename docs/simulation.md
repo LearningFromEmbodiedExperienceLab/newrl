@@ -147,6 +147,22 @@ air-time tracking.
 
 ## Randomization and wheeled robots
 
+Velocity locomotion samples XY and yaw commands on reset. Every `hold_steps`
+afterward, it independently refreshes XY and yaw with probabilities
+`xy_resample_probability` and `yaw_resample_probability` (both default to 0.5).
+Either, both, or neither can change at an event. Thus a component with the
+default probability lasts 500 control steps on average. XY is sampled jointly.
+
+On each yaw refresh, `heading_probability` (default 0.5) selects a world-frame
+heading target from `heading_range`; otherwise the yaw rate is sampled directly.
+Each yaw refresh also samples a per-world gain from `heading_gain` (default
+`(0.5, 1.0)`). In heading mode, the yaw-rate command is the wrapped heading
+error times that gain, clipped to `yaw_rate`, and updated each control step. The
+policy observes the resulting velocity command. Rewards use the decision-time
+command, and the next observation uses the successor command. Per-world RNG,
+mode, and target are part of MDP replay state; resetting one world does not
+advance another world's streams.
+
 Enable startup domain randomization for Unitree G1 with MuJoCo Warp or Steel
 (`task.solver=steel`).
 

@@ -385,6 +385,7 @@ class EnvironmentTests(unittest.TestCase):
                 cfg.mdp.joint_position_noise = 0.0
                 cfg.mdp.root_xy_noise = 0.0
                 cfg.mdp.root_yaw_noise = 0.0
+                cfg.mdp.heading_probability = 0.0
                 env = StatefulEnvironment(cfg)
                 env.reset()
                 env.mdp_state["velocity_command"][:] = torch.tensor(

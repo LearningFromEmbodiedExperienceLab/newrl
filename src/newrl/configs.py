@@ -391,6 +391,7 @@ def _velocity_locomotion(
     **overrides: Any,
 ) -> EnvironmentConfig:
     mdp = locomotion_mdp(VelocityMDP, base, history=history)
+    mdp.root_body = base
     mdp.actions = actions
     mdp.observations["command"] = ObservationGroup(
         {"velocity_command": velocity_command}
