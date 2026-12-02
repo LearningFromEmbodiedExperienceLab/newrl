@@ -357,6 +357,8 @@ class TrackBodyMotion:
     entity: str = "robot"
     body_names: str | Sequence[str] = ".*"
     anchor_body: str | None = None
+    xy_only: bool = field(default=False, kw_only=True)
+    mean_body_scores: bool = field(default=False, kw_only=True)
     preserve_order: bool = field(default=False, kw_only=True)
     _indices: torch.Tensor | None = runtime_field()
     _anchor: int | None = runtime_field()
@@ -413,7 +415,8 @@ class TrackBodyMotion:
             orientation = quat_mul(rotation.unsqueeze(-2), target[..., 3:])
             target = torch.cat((position, orientation), -1)
         if self.quantity == "position":
-            error = (actual[..., :3] - target[..., :3]).square().sum(-1)
+            dims = 2 if self.xy_only else 3
+            error = (actual[..., :dims] - target[..., :dims]).square().sum(-1)
         elif self.quantity == "orientation":
             relative = quat_mul(actual[..., 3:], quat_conjugate(target[..., 3:]))
             angle = 2 * torch.atan2(relative[..., :3].norm(dim=-1), relative[..., 3].abs())
@@ -429,6 +432,8 @@ class TrackBodyMotion:
                 velocity = twist[..., 3:]
                 target_velocity = mdp_state["reference", "body_twist_w"][..., 3:]
             error = (velocity.index_select(-2, self._indices) - target_velocity.index_select(-2, self._indices)).square().sum(-1)
+        if self.mean_body_scores:
+            return self.weight * (-error / self.sigma**2).exp().mean(-1, keepdim=True)
         return self.weight * (-error.mean(-1, keepdim=True) / self.sigma**2).exp()
 
 

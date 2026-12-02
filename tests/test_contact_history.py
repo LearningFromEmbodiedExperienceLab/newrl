@@ -21,12 +21,14 @@ class ContactHistoryTests(unittest.TestCase):
             for dtype in (wp.bool, wp.bool, wp.float32, wp.float32, wp.vec3, wp.bool)
         ]
 
+        seen = wp.zeros(1, dtype=wp.bool, device=device)
+
         def tick(load):
             wp.to_torch(force)[0] = torch.tensor([0.0, 0.0, load])
             wp.launch(
                 _update_contact_history,
                 dim=1,
-                inputs=[force, positions, weights, 1.0, 0.1, True, True, *history],
+                inputs=[force, positions, weights, 1.0, 0.1, True, True, seen, *history],
                 device=device,
             )
 
@@ -46,6 +48,7 @@ class ContactHistoryTests(unittest.TestCase):
         )
         self.assertTrue(wp.to_torch(history[5]).item())
         tick(0.0)
+        self.assertTrue(wp.to_torch(seen).item())
         self.assertTrue(wp.to_torch(history[1]).item())
         self.assertAlmostEqual(wp.to_torch(history[2]).item(), 0.1)
         self.assertAlmostEqual(wp.to_torch(history[3]).item(), 0.2)

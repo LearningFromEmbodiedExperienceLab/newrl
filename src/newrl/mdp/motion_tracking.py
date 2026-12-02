@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 @dataclass
 class MotionTrackingMDP(MDP):
+    random_start_frame = True
     entity: str = "robot"
     dataset: str | None = None
     dataset_format: str = "lafan1"
@@ -104,7 +105,7 @@ class MotionTrackingMDP(MDP):
         length = motion.clip_end[motion_id] - motion.clip_start[motion_id]
         state["reset_rng"][ids] = rng
         state["motion_id"][ids] = motion_id
-        state["motion_t"][ids] = rng % (length - 1)
+        state["motion_t"][ids] = rng % (length - 1) if self.random_start_frame else 0
         self._refresh_reference(state)
         reference = state["reference"][ids]
         twist = reference["root_twist"].clone()

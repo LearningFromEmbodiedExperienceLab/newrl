@@ -64,6 +64,11 @@ def build_playback(
         del checkpoint
     if task is None:
         raise ValueError("Specify task=<preset> or checkpoint=<path>")
+    if task.name in ("G1WeaveHOITracking", "G1WeaveHOIReference", "G1WeaveHOINoContactEnd"):
+        from newrl.solver_adapters import MujocoSimConfig
+        if isinstance(task.solver, MujocoSimConfig):
+            task = replace(task, solver=replace(task.solver, nconmax=max(task.solver.nconmax, 256),
+                                                njmax=max(task.solver.njmax, 800)))
     if num_envs is not None:
         task = replace(task, num_envs=num_envs)
     if task.name == "G1WeaveRobotTracking":

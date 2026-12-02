@@ -79,6 +79,8 @@ def play(cfg: PlayConfig) -> None:
                         "time_s": steps * env.control_dt,
                         "action": decision["action"].tolist(),
                         "done": transition["done"].tolist(),
+                        "termination_terms": {k: v.tolist() for k,v in transition["termination_terms"].items()},
+                        "truncation_terms": {k: v.tolist() for k,v in transition["truncation_terms"].items()},
                         "joint_q": wp.to_torch(env.state.joint_q).reshape(env.num_envs, -1).tolist(),
                         "joint_qd": wp.to_torch(env.state.joint_qd).reshape(env.num_envs, -1).tolist(),
                     }

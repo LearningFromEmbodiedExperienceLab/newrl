@@ -153,7 +153,15 @@ class SuperMimicConfig:
 
     def prepare_task(self, task: "EnvironmentConfig") -> "EnvironmentConfig":
         """Return an independent task with representation and replay outputs."""
+        from newrl.mdp.hoi_tracking_terms import AUX, ReferenceHOIMDP
+        from .hoi import HOI_FIELDS
+        from newrl.mdp.weave_hoi import HOIMDP
+
         task = copy.deepcopy(task)
+        if isinstance(task.mdp, HOIMDP):
+            task.output_physical_fields = (*task.output_physical_fields, *HOI_FIELDS)
+        if isinstance(task.mdp, ReferenceHOIMDP):
+            task.output_physical_fields = (*task.output_physical_fields, *AUX)
         task.output_physical_fields = tuple(dict.fromkeys((
             *task.output_physical_fields, *self.representation.physical_fields,
         )))
@@ -166,7 +174,14 @@ class SuperMimicConfig:
     def build(self, env: "StatefulEnvironment") -> "SuperMimic":
         if env.config.randomization is not None:
             raise ValueError("SuperMimic requires fixed physical parameters until its dynamics model supports randomization context")
+        from newrl.mdp.hoi_tracking_terms import ReferenceHOIMDP
+        from .hoi import HOICoordinates, TrackingHOICoordinates
+        from newrl.mdp.weave_hoi import HOIMDP
+
         representation = self.representation.build(env.scene)
+        if isinstance(env.mdp, HOIMDP):
+            cls = TrackingHOICoordinates if isinstance(env.mdp, ReferenceHOIMDP) else HOICoordinates
+            representation = cls(representation, env.scene)
         dynamics = ObservationGroup(self.wm_observations)._initialize(env.scene) if self.wm_observations else None
         if dynamics is not None:
             for _, term in dynamics.terms:
@@ -204,7 +219,8 @@ class SuperMimicConfig:
             raise ValueError('SuperMimic currently requires plane terrain; nonuniform terrain needs dynamics context')
         action_mapping = None
         if self.residual_action:
-            if not isinstance(mdp, MotionTrackingMDP) or set(env.scene.entities) - getattr(mdp, "playback_objects", frozenset()) != {mdp.entity}:
+            passive = {"smalltable"} if isinstance(mdp, HOIMDP) else getattr(mdp, "playback_objects", ())
+            if not isinstance(mdp, MotionTrackingMDP) or set(env.scene.entities).difference(passive) != {mdp.entity}:
                 raise ValueError('Residual actions require a single motion-tracking robot')
             if 'future_reference' not in env.output_mdp_fields:
                 raise ValueError('Residual actions require future_reference in MDP outputs')

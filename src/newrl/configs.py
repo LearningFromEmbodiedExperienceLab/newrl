@@ -195,6 +195,82 @@ def G1WeaveRobotTracking(**overrides: Any) -> EnvironmentConfig:
     return replace(config, **overrides)
 
 
+def G1WeaveHOITracking(**overrides: Any) -> EnvironmentConfig:
+    from .assets.robots.g1 import g1_weave_hoi_robot
+    from .mdp.weave_hoi import DynamicTable, FINGERS, HOIMDP, HOIEnd, ObjectCommand, ObjectReward
+
+    task = G1WeaveRobotTracking()
+    mdp = HOIMDP.from_tracking(task.mdp)
+    mdp.observations["command"] = ObservationGroup((*mdp.observations["command"].terms,
+                                                   ("object_motion", ObjectCommand())))
+    mdp.rewards["object"] = RewardGroup({
+        "object_position_error_exp": ObjectReward("position", 1.0),
+        "object_orientation_error_exp": ObjectReward("orientation", 1.0),
+        # "goal_success_bonus": ObjectReward("goal", 10.0),
+        "motion_hand_obj_relative_pos_error_exp": ObjectReward("hand", 4.0),
+        "contact_reward": ObjectReward("contact", 2.0),
+    })
+    mdp.terminations = {**mdp.terminations, "bad_contact": HOIEnd("contact")}
+    mdp.truncations["timeout"] = Timeout(500)
+    task = replace(task, name="G1WeaveHOITracking", robots={"robot": g1_weave_hoi_robot}, mdp=mdp, objects={"smalltable": DynamicTable()},
+                   solver=replace(task.solver, njmax=800, nconmax=256),
+                   sensors={**task.sensors,
+                            "hands": ContactSensorConfig("robot", FINGERS,
+                           counterpart="smalltable", track_contact_seen=True)})
+    return replace(task, **overrides)
+
+
+def G1WeaveHOIReference(**overrides: Any) -> EnvironmentConfig:
+    from .mdp.weave_hoi import HOIEnd
+    from .mdp.hoi_tracking_terms import ReferenceHOIMDP, BodyGoals, SurfaceVectors, ProprioHistory, Regularizer, FOOT
+    task = G1WeaveHOITracking()
+    mdp = ReferenceHOIMDP.from_tracking(task.mdp)
+    mdp.observations["proprio"] = ObservationGroup({
+        "history": ProprioHistory(),
+        "root_ang_vel_b": BodyAngularVelocity("robot", "pelvis", frame="body"),
+    })
+    mdp.observations["command"] = ObservationGroup((*mdp.observations["command"].terms,
+                                                   ("body_motion", BodyGoals()), ("surface_vectors", SurfaceVectors())))
+    groups = {
+        "upper": ("(left|right)_(elbow|wrist_yaw)_link", "(left|right)_(shoulder_roll|elbow|wrist_yaw)_link"),
+        "lower": ("(left|right)_(hip_pitch|knee)_link", "(left|right)_(hip_pitch|knee|ankle_roll)_link"),
+        "torso": ("torso_link","torso_link"),
+        "anchor": ("pelvis","pelvis"),
+    }
+    terms = {name: term for name,term in mdp.rewards["tracking"].terms if name in ("body_lin_vel","body_ang_vel")}
+    for group,(pos,ori) in groups.items():
+        terms[f"{group}_pos"] = TrackBodyMotion(1.0,0.3,"position",body_names=pos,xy_only=group=="lower")
+        terms[f"{group}_ori"] = TrackBodyMotion(1.0,0.4,"orientation",body_names=ori)
+    mdp.rewards["tracking"] = RewardGroup(terms)
+    mdp.rewards["regularization"] = RewardGroup({
+        "energy_l1": JointEnergy1(2e-4), "joint_acc_l2": JointAcc2(2.5e-7),
+        "action_rate": ActionRate(0.01), "action_rate2": Regularizer("action2",0.002),
+        "feet_contact_pos": Regularizer("step",10.), "feet_air_time": Regularizer("air",2.),
+        "feet_sliding": Regularizer("slide",0.2),
+        "joint_limit": JointLimit(10., joint_names="^(?!.*(thumb|index|middle|ring|pinky)).*$"),
+    })
+    mdp.terminations = {key: HOIEnd(kind) for key,kind in (
+        ("bad_anchor_pos","position"), ("bad_anchor_ori","tilt"), ("bad_upper_body_pos","upper"), ("bad_contact","contact"))}
+    task = replace(task, name="G1WeaveHOIReference", mdp=mdp, sensors={**task.sensors,
+                   "feet": ContactSensorConfig("robot", FOOT, track_first_contact=True, track_air_time=True)})
+    return replace(task, **overrides)
+
+
+def G1WeaveHOIReferenceHeightTilt(**overrides: Any) -> EnvironmentConfig:
+    task = G1WeaveHOIReference()
+    task.mdp.terminations = G1WeaveHOITracking().mdp.terminations
+    return replace(task, **{"name": "G1WeaveHOIReferenceHeightTilt", **overrides})
+
+
+def G1WeaveHOIReferenceBodyScores(**overrides: Any) -> EnvironmentConfig:
+    task = G1WeaveHOIReferenceHeightTilt()
+    task.mdp.rewards["tracking"] = RewardGroup({
+        name: replace(term, mean_body_scores=True) if term.quantity in ("position", "orientation") else term
+        for name, term in task.mdp.rewards["tracking"].terms
+    })
+    return replace(task, **{"name": "G1WeaveHOIReferenceBodyScores", **overrides})
+
+
 def G1Locomotion(
     *,
     contact_observation: bool = False,
@@ -454,6 +530,10 @@ for name, factory in (
     ("G1LocoFlat", G1Locomotion),
     ("G1LAFAN1Tracking", G1MotionTracking),
     ("G1WeaveRobotTracking", G1WeaveRobotTracking),
+    ("G1WeaveHOITracking", G1WeaveHOITracking),
+    ("G1WeaveHOIReference", G1WeaveHOIReference),
+    ("G1WeaveHOIReferenceHeightTilt", G1WeaveHOIReferenceHeightTilt),
+    ("G1WeaveHOIReferenceBodyScores", G1WeaveHOIReferenceBodyScores),
 ):
     cs.store(name, factory(name=name, num_envs=4096), group="task")
 

@@ -1,4 +1,6 @@
 import math
+import newton
+import trimesh
 from dataclasses import replace
 from pathlib import Path
 
@@ -112,3 +114,33 @@ def g1_weave_robot() -> RobotConfig:
                    ActuatorGroup(drivers, 5.0, 0.5, 0.001, effort_limit=1.0, friction=0.01),
                    ActuatorGroup(passive, 0.0, 0.0, 0.001, effort_limit=1.0, friction=0.01)),
     )
+
+class HOIRobotConfig(RobotConfig):
+    def build(self):
+        b = super().build()
+        original = len(b.shape_body)
+        finger_shapes = []
+        for i in range(original):
+            name = b.body_label[b.shape_body[i]].rsplit("/", 1)[-1]
+            if not name.startswith(("L_", "R_")) or b.shape_type[i] != newton.GeoType.MESH:
+                continue
+            if "/visuals/" not in b.shape_label[i]:
+                continue
+            mesh = b.shape_source[i]
+            hull = trimesh.Trimesh(mesh.vertices, mesh.indices.reshape(-1, 3), process=False).convex_hull
+            shape = b.add_shape_convex_hull(b.shape_body[i], xform=b.shape_transform[i],
+                    scale=b.shape_scale[i], mesh=newton.Mesh(hull.vertices, hull.faces.flatten()),
+                    cfg=replace(b.default_shape_cfg, density=0.0, mu=1.0,
+                                friction_mode=newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING,
+                                is_visible=False))
+            finger_shapes.append(shape)
+        # Preserve the robot asset's disabled self-collision for the added hulls.
+        for shape in finger_shapes:
+            for other in range(shape):
+                if b.shape_flags[other] & int(newton.ShapeFlags.COLLIDE_SHAPES):
+                    b.add_shape_collision_filter_pair(other, shape)
+        return b
+
+
+def g1_weave_hoi_robot():
+    return HOIRobotConfig(**vars(g1_weave_robot()))

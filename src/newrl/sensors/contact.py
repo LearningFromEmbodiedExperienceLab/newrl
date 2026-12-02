@@ -24,6 +24,7 @@ class ContactSensorConfig:
     track_air_time: bool = False
     track_contact_position: bool = False
 
+    track_contact_seen: bool = False
     counterpart: str | None = None  # None selects terrain shapes.
 
     def __post_init__(self) -> None:
@@ -52,6 +53,7 @@ def _update_contact_history(
     dt: float,
     track_air: bool,
     track_position: bool,
+    seen: wp.array[wp.bool],
     previous: wp.array[wp.bool],
     first: wp.array[wp.bool],
     current_air: wp.array[wp.float32],
@@ -61,6 +63,8 @@ def _update_contact_history(
 ) -> None:
     i = wp.tid()
     loaded = wp.length(force[i]) > threshold
+    if loaded:
+        seen[i] = True
     touchdown = loaded and not previous[i]
     if touchdown:
         first[i] = True
@@ -88,6 +92,8 @@ class ContactSensor:
     @property
     def fields(self) -> tuple[str, ...]:
         result = ["force_w", "loaded"]
+        if self.config.track_contact_seen:
+            result.append("contact_seen")
         if self.track_history:
             result.append("first_contact")
         if self.config.track_air_time:
@@ -100,6 +106,7 @@ class ContactSensor:
     def track_history(self) -> bool:
         return (
             self.config.track_first_contact
+            or self.config.track_contact_seen
             or self.config.track_air_time
             or self.config.track_contact_position
         )
@@ -133,6 +140,7 @@ class ContactSensor:
         self.history = {}
         if self.track_history:
             for name, dtype in (
+                ("contact_seen", wp.bool),
                 ("previous_loaded", wp.bool),
                 ("first_contact", wp.bool),
                 ("current_air_time", wp.float32),
@@ -164,6 +172,7 @@ class ContactSensor:
     def begin_step(self) -> None:
         if self.track_history:
             self.history["first_contact"].zero_()
+            self.history["contact_seen"].zero_()
 
     def update(
         self,

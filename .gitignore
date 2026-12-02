@@ -28,4 +28,7 @@ wheels/
 /viewer/node_modules/
 /src/newrl/visualizations/browser_assets/
 
-/data/
+/data/*
+!/data/weave/
+/data/weave/*
+!/data/weave/surface.npy
