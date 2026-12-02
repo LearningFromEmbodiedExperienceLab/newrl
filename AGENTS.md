@@ -222,8 +222,9 @@ next/
   Every mode refreshes contacts on each physics substep. Compare modes with
   the collision sweep in [benchmark_environments.py](scripts/benchmark_environments.py).
   Solver and timing defaults are configured in `EnvironmentConfig`. MuJoCo Warp
-  is the default backend; Steel uses augmented drives and point friction so
-  its per-world checkpoints remain replayable. Its actuator torque is
+  is the default backend; Steel uses augmented drives and, by default, point
+  friction. Its optional friction patches clear their anchors each control step
+  so per-world checkpoints remain replayable. Its actuator torque is
   reconstructed from the final substep's implicit drive dynamics.
   `EnvironmentConfig.solver` is a backend-specific solver config; choose a
   registered config with `task.solver=mujoco` or `task.solver=steel`. Its

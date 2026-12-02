@@ -5,10 +5,26 @@
 The environment defaults to Newton's MuJoCo Warp solver. Set
 `AnymalLocomotion(solver=SteelSimConfig())` to use Newton's Steel solver, or
 run `newrl play task=AnymalLocoFlat task.solver=steel`. Steel uses augmented
-position drives, point friction and an updated mass matrix each physics step.
-Its iteration count and per-articulation constraint capacity are configurable
-with `iterations` and `articulation_constraint_max` in `SteelSimConfig`. Newton warns
-if the constraint capacity is exceeded.
+position drives and an updated mass matrix each physics step. Its iteration
+count and per-articulation constraint capacity are configurable with
+`iterations` and `articulation_constraint_max` in `SteelSimConfig`. A step that
+exceeds the capacity drops constraints; with the NaN guard on, the environment
+raises `SolverCapacityError` after that step. Joint limits use two rows per
+limited DOF on every step, so the default of 256 covers the 29-DoF G1 standing or
+walking (about 190 rows); humanoids bracing on several surfaces can need more.
+
+`SteelSimConfig.friction` selects the friction model. `"point"` (the default)
+solves two tangent rows per contact and creeps under sustained tangential load,
+such as hands bracing on a box. `"patches"` uses Steel's persistent friction
+patches, which hold static friction. Patch anchors are solver history that
+checkpoints do not record, so the environment clears them at the start of every
+control step: they persist across that step's physics substeps only, and
+replay from any checkpoint stays exact.
+
+MuJoCo Warp prints a device warning for every world that reaches the solver or
+linesearch iteration cap. With low caps nearly every world does so each
+substep, and the prints dominate the step time, so `MujocoSimConfig` disables
+them unless `warn_overflow=True`.
 
 When joint torque is requested, the Steel backend reconstructs the actuator
 force from the final physics substep. It includes the implicit drive correction;
@@ -119,9 +135,27 @@ fixed horizon; final checkpoints describe that horizon, not the first ending.
 Use the last valid row's successor observation for bootstrapping. With
 `snapshot_final=False`, the first return value is `None`; full final MDP state
 is still returned. Input checkpoints/outputs are not mutated, and outputs own
-their storage. Scene/world layouts must match; arbitrary replay-row remapping
-is not supported. Calls on an instance must be sequential. Existing physics
+their storage. Calls on an instance must be sequential. Existing physics
 capture works; the complete rollout and policy are not newly captured.
+
+Checkpoint rows are per world, so they can be selected or repeated into another
+environment built from the same config with a different `num_envs`. Sampling
+planners use this to branch many candidates from one state:
+
+```python
+rows = torch.arange(num_states, device=device).repeat_interleave(candidates)
+planner = StatelessEnvironment(replace(config, num_envs=num_states * candidates))
+planner.rollout_action_sequence(
+    sim_state[rows], mdp_state[rows], actions, initial_output=output[rows])
+```
+
+The scene and every task setting must be identical, including perturbations,
+randomization and object variants; with variants, a row only replays in a world
+with the same `scene.object_variant_ids` assignment. Checkpoints do not record
+that assignment, so the caller must ensure it. Solver settings that leave the
+checkpoint fields unchanged, such as iteration counts or substeps of the same
+backend, may differ: a planner can branch an executor's checkpoint with a
+cheaper, approximate model of the executor's dynamics.
 
 In Python, use `AnymalLocomotion(contact_observation=True, foot_slip_weight=0.1)`
 to add privileged foot load flags and a horizontal foot slip penalty.

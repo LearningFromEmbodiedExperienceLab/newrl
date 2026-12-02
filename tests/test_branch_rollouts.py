@@ -16,8 +16,9 @@ class BranchRolloutTests(unittest.TestCase):
     def test_sequence_and_policy_match_explicit_steps(self):
         for solver, capture, substeps in ((MujocoSimConfig(), False, 2),
                                           (MujocoSimConfig(), True, 3),
-                                          (SteelSimConfig(), True, 3)):
-            with self.subTest(solver=type(solver).__name__, capture=capture):
+                                          (SteelSimConfig(), True, 3),
+                                          (SteelSimConfig(friction="patches"), True, 3)):
+            with self.subTest(solver=solver, capture=capture):
                 env = StatelessEnvironment(AnymalLocomotion(
                     num_envs=3, solver=solver, graph_capture=capture,
                     substeps=substeps, deterministic=True))
@@ -77,6 +78,44 @@ class BranchRolloutTests(unittest.TestCase):
                 env.step(sim, mdp, TensorDict({"action": actions[:, 0]}, [3]))
                 torch.testing.assert_close(batch, saved)
                 torch.testing.assert_close(policy_batch["action"], actions)
+
+    def test_checkpoint_rows_tile_into_a_larger_environment(self):
+        """Selected checkpoint rows replay in an environment with more worlds and the same config."""
+        source = StatelessEnvironment(AnymalLocomotion(num_envs=2, substeps=3, deterministic=True))
+        target = StatelessEnvironment(AnymalLocomotion(num_envs=4, substeps=3, deterministic=True))
+        generator = torch.Generator(source.device).manual_seed(0)
+        sim, mdp, decision = source.reset()
+        for _ in range(5):  # leave the reset pose so contacts and solver history are nontrivial
+            action = 0.3 * torch.randn(2, source.action_dim, device=source.device, generator=generator)
+            sim, mdp, decision = source.step(sim, mdp, TensorDict({"action": action}, [2]))
+        actions = 0.3 * torch.randn(2, 6, source.action_dim, device=source.device, generator=generator)
+        rows = torch.tensor([1, 1, 0, 1], device=source.device)
+        expected_sim, expected_mdp, expected = source.rollout_action_sequence(
+            sim, mdp, actions, initial_output=decision)
+        tiled_sim, tiled_mdp, tiled = target.rollout_action_sequence(
+            sim[rows], mdp[rows], actions[rows], initial_output=decision[rows])
+        torch.testing.assert_close(tiled, expected[rows], atol=2e-4, rtol=2e-4)
+        torch.testing.assert_close(tiled_mdp, expected_mdp[rows], atol=2e-4, rtol=2e-4)
+        torch.testing.assert_close(tiled_sim, expected_sim[rows], atol=2e-4, rtol=2e-4)
+
+    def test_checkpoint_restores_with_different_solver_settings(self):
+        """A planner may roll out an executor's checkpoint with cheaper solver settings."""
+        for executor_solver, planner_solver in ((MujocoSimConfig(), MujocoSimConfig(iterations=5, ls_iterations=10)),
+                                                (SteelSimConfig(iterations=24), SteelSimConfig(iterations=6))):
+            with self.subTest(planner=planner_solver):
+                executor = StatelessEnvironment(AnymalLocomotion(num_envs=2, solver=executor_solver, deterministic=True))
+                planner = StatelessEnvironment(AnymalLocomotion(num_envs=2, solver=planner_solver, deterministic=True))
+                generator = torch.Generator(executor.device).manual_seed(0)
+                sim, mdp, decision = executor.reset()
+                for _ in range(5):
+                    action = 0.3 * torch.randn(2, executor.action_dim, device=executor.device, generator=generator)
+                    sim, mdp, decision = executor.step(sim, mdp, TensorDict({"action": action}, [2]))
+                actions = 0.3 * torch.randn(2, 6, executor.action_dim, device=executor.device, generator=generator)
+                expected_sim, _, _ = executor.rollout_action_sequence(sim, mdp, actions, initial_output=decision)
+                planned_sim, _, planned = planner.rollout_action_sequence(sim, mdp, actions, initial_output=decision)
+                self.assertTrue(planned["valid"].all())
+                # Different settings give a different, nearby model, not an exact replay.
+                torch.testing.assert_close(planned_sim["joint_q"], expected_sim["joint_q"], atol=5e-2, rtol=0)
 
     def test_invalid_horizon_and_action_shape(self):
         env = StatelessEnvironment(AnymalLocomotion(num_envs=2, graph_capture=False))

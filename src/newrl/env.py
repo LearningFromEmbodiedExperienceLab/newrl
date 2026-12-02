@@ -19,6 +19,10 @@ from .utils.profiling import StageProfiler
 from .utils.symmetry import SymmetryTransform
 
 
+class SolverCapacityError(RuntimeError):
+    """Raised when a physics step dropped constraints because solver capacity ran out."""
+
+
 class _EnvironmentCore:
     """Shared physics and task transition implementation."""
 
@@ -131,6 +135,7 @@ class _EnvironmentCore:
         *,
         profile: bool = False,
     ) -> tuple[newton.State, newton.State]:
+        self._solver.begin_step(state)
         for sensor in self.scene.contact_sensors.values():
             sensor.begin_step()
         actions = self.scene.actions
@@ -292,6 +297,8 @@ class _EnvironmentCore:
             with self._profile_stage("perturbation"):
                 perturbation.begin_step(self.state)
         self._advance()
+        if self.nan_guard:
+            self._check_capacity()
         self._sample_cameras()
         with self._profile_stage("state_read"):
             physical_state = self.scene.read(self.state, self.observables)
@@ -301,6 +308,18 @@ class _EnvironmentCore:
         if self.nan_guard:
             self._check_step(action, transition)
         return next_mdp_state, transition
+
+    def _check_capacity(self) -> None:
+        """Reject a physics step in which the solver dropped constraints for lack of capacity."""
+        overflow = self._solver.capacity_overflow()
+        if overflow is None or not bool(overflow.any()):
+            return
+        worlds = overflow.reshape(-1).nonzero().flatten().tolist()
+        raise SolverCapacityError(
+            f"The solver dropped constraints in worlds {worlds[:8]}{', ...' if len(worlds) > 8 else ''} "
+            "because its constraint capacity was exceeded; raise "
+            "SteelSimConfig.articulation_constraint_max. Disable this check with nan_guard=false."
+        )
 
     def _check_step(self, action: torch.Tensor, transition: TensorDict) -> None:
         """Reject a non-finite action input or any non-finite step output."""
@@ -581,8 +600,9 @@ class StatelessEnvironment(_EnvironmentCore):
         All worlds continue simulating for the full horizon after ending, without
         reset. Final states describe that horizon, not the first ending; use the
         last valid successor observation for bootstrapping. Inputs are not mutated
-        and retained outputs own their storage. Checkpoints must match this scene
-        and world layout; arbitrary world remapping is not supported. Calls on the
+        and retained outputs own their storage. Checkpoints must come from an
+        environment with this config; their rows may be selected or repeated
+        across different ``num_envs`` (see docs/simulation.md). Calls on the
         same instance must be sequential because working buffers are shared.
         Execution uses no gradients. Configured physics capture still applies,
         but the policy and full rollout loop are not captured here.

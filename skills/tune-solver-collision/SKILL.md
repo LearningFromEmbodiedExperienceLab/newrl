@@ -18,8 +18,10 @@ throughput.
 | Solver backend | `task.solver=mujoco` / `task.solver=steel` | MuJoCo Warp |
 | MuJoCo iterations | `task.solver.iterations`, `ls_iterations` | 30 / 40 |
 | MuJoCo capacity | `task.solver.nconmax`, `njmax` (per world) | 80 / 100 |
+| MuJoCo cap warnings | `task.solver.warn_overflow` | off |
 | Steel iterations | `task.solver.iterations` | 12 |
-| Steel capacity | `task.solver.articulation_constraint_max` | 128 |
+| Steel capacity | `task.solver.articulation_constraint_max` | 256 |
+| Steel friction model | `task.solver.friction=point` / `patches` | `point` |
 | Contact detection gap | `task.solver.contact_gap` (per shape, m) | MuJoCo 0.01, Steel `None` (asset gaps) |
 | Steel row gating | `task.solver.contact_friction_gap_max`, `contact_gap_gate`, `contact_speculative_scale` | Steel's defaults: `None`, `None`, `1.0` |
 | Collision backend | `task.collision=newton` / `newrl` / `mujoco` | `newton` (`AnymalHikingTrack`: `newrl`) |
@@ -53,13 +55,24 @@ Background: `docs/simulation.md` ("Solvers, state, and contact sensors" and
    time.** The step costs as much as the slowest world: CUDA-graph solver
    loops run until every world converges or hits the cap. Lower caps are
    cheaper only when most worlds actually hit them.
-5. **Capacity overflow silently changes physics.** When rows or contacts
-   exceed `njmax`, `nconmax` or `articulation_constraint_max`, the solver
-   drops them. Size capacity for the worst contact configuration, e.g. a
-   robot lying on the ground or a humanoid's joint limits plus both feet.
-   Joint limits take two rows per limited DOF in Steel; a 29-DoF G1 needs
-   about 190 rows standing, more than Steel's default 128.
-6. **Change one parameter at a time** and keep the reset seed, action trace,
+5. **Capacity overflow changes physics.** When rows or contacts exceed
+   `njmax`, `nconmax` or `articulation_constraint_max`, the solver drops
+   them. With the NaN guard on, a Steel step that dropped constraints raises
+   `SolverCapacityError`. Raise the capacity; never disable the guard to get
+   past it. Size capacity for the worst contact configuration, e.g. a robot
+   lying on the ground or a humanoid bracing on several surfaces. Joint
+   limits take two rows per limited DOF in Steel; a 29-DoF G1 needs about
+   190 rows standing, within the default 256.
+6. **Steel friction: point creeps, patches hold.** Point friction slides
+   under sustained tangential load at any iteration count (a bracing palm
+   slid 12 cm in 0.8 s). Use `friction=patches` for loaded static contact
+   such as grasping, carrying or climbing. Patch anchors are cleared each
+   control step, so checkpoints stay complete and replay stays exact.
+7. **Planners may use a cheaper model.** Checkpoints restore into an
+   environment with the same scene and task but different iteration counts
+   or substeps of the same backend. Validate the planner model by how well
+   it ranks candidates (step 4), not by matching the executor exactly.
+8. **Change one parameter at a time** and keep the reset seed, action trace,
    world count and GPU fixed between comparisons.
 
 ## Procedure
@@ -86,8 +99,8 @@ Background: `docs/simulation.md` ("Solvers, state, and contact sensors" and
 3. **Diagnose from the numbers:**
    - Many contacts per foot (more than ~2 on flat ground) but few rows: the
      detection band is too wide (MuJoCo) → narrow `contact_gap`.
-   - Rows at `njmax`, or Steel/Newton capacity warnings → raise capacity.
-     Never accept dropped constraints.
+   - Rows at `njmax`, `SolverCapacityError`, or Newton capacity warnings →
+     raise capacity. Never accept dropped constraints.
    - Mean iterations at the cap → the solver is not converging. Check the
      time step and contact stiffness before raising iterations.
    - Collision dominates on meshes → try `task.collision=newrl`. Tune
@@ -101,7 +114,7 @@ Background: `docs/simulation.md` ("Solvers, state, and contact sensors" and
    - Penetration depth and stance-foot slip under sustained load.
    - Open-loop holds: a statically loaded pose (standing, gripping, leaning)
      should not creep or collapse over about 1 s. Steel point friction is
-     known to creep under sustained tangential load.
+     known to creep under sustained tangential load; compare with patches.
    - For planners and value targets, the rank correlation of rollout costs
      against the reference matters more than raw error.
    - Repeat at the task's real `sim_dt` and substeps. Results do not transfer
@@ -126,9 +139,15 @@ Background: `docs/simulation.md` ("Solvers, state, and contact sensors" and
 
 ## Pitfalls
 
-- MuJoCo Warp's per-world `printf` overflow warnings can dominate step time
-  when many worlds hit a low iteration cap. A low-iteration config that is
-  slower than expected is usually this.
+- MuJoCo Warp prints a device warning for every world that hits the
+  iteration cap. With low caps these prints dominate step time, so
+  `warn_overflow` is off by default. Turn it on only to diagnose convergence,
+  never while timing.
+- Measured on the MPC G1 tasks: Steel reached reference fidelity
+  (rank ≥ 0.95) at about 12 iterations with patches on climbing and about 25
+  on box carrying; MuJoCo needed about 10. A cheaper planner tolerated fewer
+  iterations but not a coarser time step on the carry. Recheck these for
+  other tasks.
 - `task.collision=mujoco` requires `task.solver=mujoco`.
 - Code that reads raw Newton contacts sees the narrowed band; read solved
   forces through contact sensors instead.

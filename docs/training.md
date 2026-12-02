@@ -58,6 +58,8 @@ The error names the offending fields and worlds; for environment failures it
 also reports the largest action magnitude in those worlds. Values are never
 replaced or masked, so a non-finite value cannot enter replay or a rollout.
 Prior replay archives are always rejected if they contain non-finite values.
+The environment step also raises `SolverCapacityError` when the solver dropped
+constraints for lack of capacity (Steel's `articulation_constraint_max`).
 Set `nan_guard=false` to disable the checks. Each guarded boundary costs one
 host synchronization.
 

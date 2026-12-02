@@ -3,7 +3,7 @@
 import math
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Protocol, TYPE_CHECKING
+from typing import Literal, Protocol, TYPE_CHECKING
 
 import newton
 import torch
@@ -25,7 +25,15 @@ class SolverAdapter(Protocol):
         self, state: newton.State, state_next: newton.State, control: newton.Control, contacts: newton.Contacts | None, dt: float, *, sample_contacts: bool
     ) -> None: ...
 
+    def begin_step(self, state: newton.State) -> None:
+        """Prepare solver history for one control step; runs inside the captured physics graph."""
+        ...
+
     def reset(self, state: newton.State, ids: torch.Tensor | slice, mask: torch.Tensor) -> None: ...
+
+    def capacity_overflow(self) -> torch.Tensor | None:
+        """Per-world flags for dropped constraints in the last step, or None if not tracked."""
+        ...
 
     def checkpoint_views(self) -> dict[str, torch.Tensor]: ...
 
@@ -64,6 +72,9 @@ class MujocoSim:
             enable_sleeping=False,
             deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else None,
         )
+        if not config.warn_overflow:
+            # Set before the first step compiles the solver kernels, which bake it in.
+            self.solver.mjw_model.opt.warn_overflow = 0
         self.observables = None
         self.contact_observables = None
         if use_mujoco_contacts and needs_contacts:
@@ -105,6 +116,12 @@ class MujocoSim:
             state, state_next, control, contacts, dt, observables=observables
         )
 
+    def begin_step(self, state: newton.State) -> None:
+        pass
+
+    def capacity_overflow(self) -> torch.Tensor | None:
+        return None
+
     def reset(self, state: newton.State, ids: torch.Tensor | slice, mask: torch.Tensor) -> None:
         self.solver.reset(state, world_mask=wp.from_torch(mask, dtype=wp.bool))
         wp.to_torch(self.solver.mjw_data.time)[ids] = 0
@@ -143,13 +160,20 @@ class SteelSim:
             articulation_constraint_max=config.articulation_constraint_max,
             enable_joint_limits=True,
             drive_mode="augmented",
-            friction_anchor_beta=0.0,
+            # None keeps Steel's default anchor gain, which selects friction patches.
+            friction_anchor_beta=0.0 if config.friction == "point" else None,
             contact_warmstart=False,
             contact_speculative_scale=config.contact_speculative_scale,
             contact_gap_gate=config.contact_gap_gate,
             contact_friction_gap_max=config.contact_friction_gap_max,
             update_mass_matrix_interval=1,
             deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else None,
+        )
+        # Patch anchors are not checkpointed, so every control step starts without them.
+        self._clear_anchors = (
+            wp.ones(self.num_envs + 1, dtype=wp.bool, device=self.model.device)
+            if config.friction == "patches"
+            else None
         )
         self.observables = (
             SimpleNamespace(
@@ -229,6 +253,13 @@ class SteelSim:
                 device=self.model.device,
             )
 
+    def begin_step(self, state: newton.State) -> None:
+        if self._clear_anchors is not None:
+            self.solver.reset(state, world_mask=self._clear_anchors)
+
+    def capacity_overflow(self) -> torch.Tensor | None:
+        return wp.to_torch(self.solver.constraint_overflow)[: self.num_envs]
+
     def reset(self, state: newton.State, ids: torch.Tensor | slice, mask: torch.Tensor) -> None:
         self.solver.reset(state, world_mask=wp.from_torch(mask, dtype=wp.bool))
         for name, worlds in (("joint_q", self._q_world), ("joint_qd", self._dof_world)):
@@ -262,6 +293,10 @@ class MujocoSimConfig:
     # meshes the inert candidates could also displace active contacts from the
     # newrl manifold. None keeps the gaps from the assets.
     contact_gap: float | None = 0.01
+    warn_overflow: bool = False
+    """Print MuJoCo Warp's per-world device warnings when a world reaches the solver or
+    linesearch iteration cap. Off by default: with low caps nearly every world reaches
+    them each substep, and the device prints dominate the step time."""
 
     def build(
         self,
@@ -287,7 +322,14 @@ class MujocoSimConfig:
 @dataclass
 class SteelSimConfig:
     iterations: int = 12
-    articulation_constraint_max: int = 128
+    articulation_constraint_max: int = 256
+    """Constraint rows per articulation and world. Joint limits use two rows per limited
+    DOF every step, so the 29-DoF G1 needs about 190 with its feet on the ground."""
+    friction: Literal["point", "patches"] = "point"
+    """Contact friction model. "point" uses two tangent rows per contact and creeps under
+    sustained tangential load. "patches" uses Steel's persistent friction patches, which
+    hold static friction; their anchors are cleared at the start of every control step,
+    so they persist across substeps only and checkpoints stay complete."""
     # Steel builds speculative rows from contacts inside the gap, so the asset gaps
     # matter for its dynamics. A float overrides every shape's gap, in meters.
     contact_gap: float | None = None
@@ -301,6 +343,8 @@ class SteelSimConfig:
     contact_friction_gap_max: float | None = None
 
     def __post_init__(self) -> None:
+        if self.friction not in ("point", "patches"):
+            raise ValueError("SteelSimConfig.friction must be 'point' or 'patches'")
         if not math.isfinite(self.contact_speculative_scale) or self.contact_speculative_scale < 0:
             raise ValueError("contact_speculative_scale must be finite and nonnegative")
         if self.contact_gap_gate is not None and (
