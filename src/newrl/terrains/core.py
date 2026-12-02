@@ -1,7 +1,7 @@
 """Static terrain geometry and optional spawn anchors for each replicated world."""
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from hashlib import sha256
 from math import ceil, isfinite
@@ -24,6 +24,7 @@ class Terrain:
     spawn_locations: SpawnLocations = ()
     meta: dict[str, object] = field(default_factory=dict)
     tile_origins: SpawnLocations = ()
+    mesh: newton.Mesh | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -46,6 +47,62 @@ class TerrainConfig:
         raise NotImplementedError
 
 
+def merge_meshes(*meshes: newton.Mesh) -> newton.Mesh:
+    """Concatenate world-space triangle meshes into one Newton mesh."""
+    if not meshes or any(not isinstance(mesh, newton.Mesh) or not len(mesh.indices) for mesh in meshes):
+        raise ValueError("merge_meshes requires at least one nonempty triangle mesh")
+    if len(meshes) == 1:
+        return meshes[0]
+    vertices, faces = [], []
+    for mesh in meshes:
+        points = np.asarray(mesh.vertices, dtype=np.float32).reshape(-1, 3)
+        triangles = np.asarray(mesh.indices, dtype=np.int32).reshape(-1, 3)
+        vertices.append(points)
+        faces.append(triangles + sum(len(block) for block in vertices[:-1]))
+    return newton.Mesh(
+        np.concatenate(vertices), np.concatenate(faces).ravel(), compute_inertia=False,
+    )
+
+
+def warp_mesh(mesh: newton.Mesh, device: str) -> wp.Mesh:
+    """Upload a world-space Newton triangle mesh for Warp queries."""
+    return wp.Mesh(
+        wp.array(np.asarray(mesh.vertices, dtype=np.float32).reshape(-1, 3), dtype=wp.vec3, device=device),
+        wp.array(np.asarray(mesh.indices, dtype=np.int32).ravel(), dtype=int, device=device),
+    )
+
+
+def static_terrain_warp_mesh(
+    model: newton.Model, terrain_shapes: Sequence[int]
+) -> wp.Mesh | None:
+    """World-space Warp mesh of static terrain triangles, or None when absent."""
+    kinds = model.shape_type.numpy()
+    bodies = model.shape_body.numpy()
+    vertices, faces = [], []
+    for index in terrain_shapes:
+        if bodies[index] >= 0 or kinds[index] != newton.GeoType.MESH:
+            continue
+        pose = wp.transform(*model.shape_transform.numpy()[index].tolist())
+        source = model.shape_source[index]
+        scale = np.asarray(model.shape_scale.numpy()[index], dtype=np.float32)
+        points = np.asarray(source.vertices, dtype=np.float32).reshape(-1, 3) * scale
+        rotation = np.asarray(wp.quat_to_matrix(wp.transform_get_rotation(pose))).reshape(3, 3)
+        points = points @ rotation.T + np.asarray(
+            wp.transform_get_translation(pose), dtype=np.float32
+        )
+        triangles = np.asarray(source.indices, dtype=np.int32).reshape(-1, 3)
+        if np.prod(scale) < 0:
+            triangles = triangles[:, [0, 2, 1]]
+        vertices.append(points)
+        faces.append(triangles + sum(len(block) for block in vertices[:-1]))
+    if not vertices:
+        return None
+    return wp.Mesh(
+        wp.array(np.concatenate(vertices), dtype=wp.vec3, device=model.device),
+        wp.array(np.concatenate(faces).ravel(), dtype=int, device=model.device),
+    )
+
+
 @dataclass(frozen=True)
 class PlaneTerrainConfig(TerrainConfig):
     def build(self, builder: newton.ModelBuilder) -> None:
@@ -58,7 +115,7 @@ class MeshTerrainConfig(TerrainConfig):
 
     source: newton.Mesh | Path | str | Callable[[], newton.Mesh]
 
-    def build(self, builder: newton.ModelBuilder) -> None:
+    def build(self, builder: newton.ModelBuilder) -> Terrain:
         if isinstance(self.source, (str, Path)):
             meshes = load_meshes_from_file(
                 str(self.source), maxhullvert=64, compute_inertia=False
@@ -73,9 +130,9 @@ class MeshTerrainConfig(TerrainConfig):
             raise ValueError(
                 "Mesh terrain requires at least one nonempty Newton triangle mesh"
             )
-        for index, mesh in enumerate(meshes):
-            label = "ground_mesh" if len(meshes) == 1 else f"ground_mesh_{index}"
-            builder.add_shape_mesh(body=-1, mesh=mesh, label=label)
+        mesh = merge_meshes(*meshes)
+        builder.add_shape_mesh(body=-1, mesh=mesh, label="ground_mesh")
+        return Terrain(spawn_locations=self.spawn_locations, mesh=mesh)
 
 
 @wp.kernel(enable_backward=False)
@@ -129,9 +186,9 @@ class ReconstructedTerrainConfig(TerrainConfig):
             raise ValueError("terrain.json must contain a metadata object in a Z-up frame")
 
         first_shape = builder.shape_count
-        MeshTerrainConfig(source=source).build(builder)
+        mesh = MeshTerrainConfig(source=source).build(builder).mesh
         if self.spawn_locations:
-            return Terrain(self.spawn_locations, meta)
+            return Terrain(self.spawn_locations, meta, mesh=mesh)
         origins = np.asarray(meta.get("origins"), dtype=np.float32)
         if (
             origins.ndim != 2
@@ -149,7 +206,7 @@ class ReconstructedTerrainConfig(TerrainConfig):
         )).encode())
         cache = Path(".cache/newrl/terrain-spawns") / f"{key.hexdigest()}.json"
         if cache.is_file():
-            return Terrain(tuple(map(tuple, json.loads(cache.read_text()))), meta)
+            return Terrain(tuple(map(tuple, json.loads(cache.read_text()))), meta, mesh=mesh)
 
         mesh = builder.shape_source[first_shape]
         with wp.ScopedDevice("cpu"):
@@ -181,7 +238,7 @@ class ReconstructedTerrainConfig(TerrainConfig):
         with NamedTemporaryFile(mode="w", dir=cache.parent, delete=False) as temp:
             json.dump(locations, temp)
         Path(temp.name).replace(cache)
-        return Terrain(locations, meta)
+        return Terrain(locations, meta, mesh=mesh)
 
 
 @dataclass(frozen=True)
@@ -192,9 +249,10 @@ class FlatMeshTerrainConfig(TerrainConfig):
     size: float = 20.0
     thickness: float = 1.0
 
-    def build(self, builder: newton.ModelBuilder) -> None:
+    def build(self, builder: newton.ModelBuilder) -> Terrain:
         mesh = flat_ground_mesh(self.resolution, self.size, self.thickness)
         builder.add_shape_mesh(body=-1, mesh=mesh, label="ground_mesh")
+        return Terrain(spawn_locations=self.spawn_locations, mesh=mesh)
 
 
 @dataclass(frozen=True)

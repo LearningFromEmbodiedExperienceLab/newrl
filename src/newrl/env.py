@@ -73,6 +73,11 @@ class _EnvironmentCore:
         self.action_dim = self.scene.actions.dim
         self.control_dt = self.scene.control_dt
         self.profiler: StageProfiler | None = None
+        joint_world = wp.to_torch(self.model.joint_world).long()
+        self._joint_world = joint_world
+        self._dof_world = torch.repeat_interleave(
+            joint_world, wp.to_torch(self.model.joint_qd_start).long().diff()
+        )
 
     def observation_symmetry_transform(
         self, groups: tuple[str, ...]
@@ -106,9 +111,9 @@ class _EnvironmentCore:
         if self.scene.camera_bvh_refit:
             self.model.bvh_refit_shapes(self.state)
             self.model.bvh_refit_particles(self.state)
-        for name, camera in self.scene.cameras.items():
-            with self._profile_stage(f"camera/{name}"):
-                camera.sample(self.state, reset=reset, reset_mask=reset_mask)
+        for name, sensor in (*self.scene.cameras.items(), *self.scene.height_maps.items()):
+            with self._profile_stage(f"sensor/{name}"):
+                sensor.sample(self.state, reset=reset, reset_mask=reset_mask)
 
     def _simulate(
         self,
@@ -216,10 +221,7 @@ class _EnvironmentCore:
         mask = torch.zeros(self.num_envs + 1, dtype=torch.bool, device=self.device)
         mask[:-1][ids] = True
         self._solver.reset(self.state, ids, mask)
-        joint_world = wp.to_torch(self.model.joint_world).long()
-        dof_starts = wp.to_torch(self.model.joint_qd_start).long()
-        dof_world = torch.repeat_interleave(joint_world, dof_starts[1:] - dof_starts[:-1])
-        reset_dofs = mask[dof_world]
+        reset_dofs = mask[self._dof_world]
         if self.observables is not None:
             wp.to_torch(self.observables.qfrc_actuator)[reset_dofs] = 0
         for sensor in self.scene.contact_sensors.values():
@@ -234,7 +236,7 @@ class _EnvironmentCore:
             entity.write_root_state(
                 self.state, ids, root_pose=pose.get("root_pose"), root_twist=pose.get("root_twist")
             )
-        joint_mask = mask[joint_world]
+        joint_mask = mask[self._joint_world]
         newton.eval_fk(
             self.model,
             self.state.joint_q,
@@ -315,20 +317,7 @@ class _EnvironmentCore:
                 f"randomization:{name}": value
                 for name, value in randomization.values.items()
             })
-        views.update(
-            {
-                f"contact_{field}:{name}": view
-                for name, sensor in self.scene.contact_sensors.items()
-                for field, view in sensor.checkpoint_views().items()
-            }
-        )
-        views.update(
-            {
-                f"camera_{field}:{name}": view
-                for name, sensor in self.scene.cameras.items()
-                for field, view in sensor.checkpoint_views().items()
-            }
-        )
+        views.update(self.scene.checkpoint_views())
         return views
 
     def _snapshot(self) -> TensorDict:

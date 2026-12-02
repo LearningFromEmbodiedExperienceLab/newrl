@@ -1,4 +1,4 @@
-"""Batched downward raycasts against the shared terrain."""
+"""Batched downward raycasts against the shared terrain mesh."""
 
 from typing import TYPE_CHECKING
 
@@ -10,11 +10,12 @@ import torch
 import warp as wp
 from tensordict import TensorDict
 
+from .camera import camera_refresh_mask
+
 if TYPE_CHECKING:
     from newrl.scene import Scene
     from newrl.scene import Entity
     from newrl.visualizations.task import TaskVisualization
-
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,8 @@ class HeightMapConfig:
 
     Heights are relative to the mounting body's Z position. All lengths are
     in meters. The center offset moves the grid forward from the body.
+    Each world samples on reset and holds the grid for ``update_every``
+    control steps between refreshes.
     """
 
     entity: str = "robot"
@@ -33,6 +36,7 @@ class HeightMapConfig:
     forward_offset: float = 0.7
     ray_start_height: float = 0.5
     ray_length: float = 3.0
+    update_every: int = 1  # Control steps between grids.
 
     def __post_init__(self) -> None:
         if min(self.rows, self.cols) < 1:
@@ -42,23 +46,32 @@ class HeightMapConfig:
             raise ValueError("Height map distances must be finite")
         if self.spacing <= 0 or self.ray_start_height < 0 or self.ray_length <= 0:
             raise ValueError("Height map spacing and ray length must be positive and ray start nonnegative")
+        if type(self.update_every) is not int or self.update_every < 1:
+            raise ValueError("Height map update_every must be a positive integer")
 
     def build(self, scene: "Scene") -> "HeightMap":
         return HeightMap(self, scene.entities[self.entity], scene.model)
 
 
 @wp.kernel(enable_backward=False)
-def _height_ray_origins(
+def _sample_height_map(
     body_q: wp.array[wp.transform],
     bodies: wp.array[wp.int32],
+    active: wp.array[wp.bool],
     rows: int,
     cols: int,
     spacing: float,
     forward_offset: float,
     ray_start_height: float,
-    origins: wp.array[wp.vec3],
+    ray_length: float,
+    mesh: wp.uint64,
+    height: wp.array3d[wp.float32],
+    valid: wp.array3d[wp.bool],
+    hit_pos: wp.array3d[wp.vec3],
 ) -> None:
     world, row, col = wp.tid()
+    if not active[world]:
+        return
     pose = body_q[bodies[world]]
     q = wp.transform_get_rotation(pose)
     yaw = wp.atan2(
@@ -69,8 +82,18 @@ def _height_ray_origins(
     y = (0.5 * float(cols - 1) - float(col)) * spacing
     c = wp.cos(yaw)
     s = wp.sin(yaw)
-    offset = wp.vec3(c * x - s * y, s * x + c * y, ray_start_height)
-    origins[(world * rows + row) * cols + col] = wp.transform_get_translation(pose) + offset
+    origin = wp.transform_get_translation(pose) + wp.vec3(
+        c * x - s * y, s * x + c * y, ray_start_height
+    )
+    hit = wp.mesh_query_ray(mesh, origin, wp.vec3(0.0, 0.0, -1.0), ray_length)
+    if hit.result:
+        height[world, row, col] = ray_start_height - hit.t
+        valid[world, row, col] = True
+        hit_pos[world, row, col] = wp.vec3(origin[0], origin[1], origin[2] - hit.t)
+    else:
+        height[world, row, col] = 0.0
+        valid[world, row, col] = False
+        hit_pos[world, row, col] = wp.vec3(0.0, 0.0, 0.0)
 
 
 class HeightMap:
@@ -89,38 +112,67 @@ class HeightMap:
         return (HeightScan(name, min(0.025, self.config.spacing * 0.25)),)
 
     def initialize(self, scene: "Scene") -> None:
+        if scene.terrain_mesh is None:
+            raise ValueError("HeightMap requires a static terrain triangle mesh")
         device = self.model.device
-        count = self.model.world_count * self.shape.numel()
-        self._origins = wp.empty(count, dtype=wp.vec3, device=device)
-        self._directions = wp.full(count, wp.vec3(0, 0, -1), dtype=wp.vec3, device=device)
-        # NewRL adds the shared terrain to the global world.
-        self._worlds = wp.full(count, -1, dtype=wp.int32, device=device)
-        self._distances = wp.empty(count, dtype=wp.float32, device=device)
+        worlds = self.model.world_count
+        self._mesh = scene.terrain_mesh
+        self._height = wp.zeros((worlds, *self.shape), dtype=wp.float32, device=device)
+        self._valid = wp.zeros((worlds, *self.shape), dtype=wp.bool, device=device)
+        self._hit_pos = wp.zeros((worlds, *self.shape), dtype=wp.vec3, device=device)
+        self._height_view = wp.to_torch(self._height)
+        self._valid_view = wp.to_torch(self._valid)
+        self._hit_pos_view = wp.to_torch(self._hit_pos)
+        self._active_all = wp.full(worlds, True, dtype=wp.bool, device=device)
+        self._steps_until_refresh = (
+            torch.full((worlds,), self.config.update_every, dtype=torch.int64,
+                       device=torch.device(wp.device_to_torch(device)))
+            if self.config.update_every > 1
+            else None
+        )
+
+    def sample(
+        self,
+        state: newton.State,
+        *,
+        reset: bool = False,
+        reset_mask: torch.Tensor | None = None,
+    ) -> None:
+        """Refresh due worlds or the worlds selected for an immediate reset scan."""
+        due = camera_refresh_mask(
+            self._steps_until_refresh, self.config.update_every,
+            reset=reset, reset_mask=reset_mask,
+        )
+        config = self.config
+        wp.launch(
+            _sample_height_map, dim=(self.model.world_count, *self.shape),
+            inputs=[
+                state.body_q, self._bodies,
+                self._active_all if due is None else wp.from_torch(due, dtype=wp.bool),
+                config.rows, config.cols, config.spacing, config.forward_offset,
+                config.ray_start_height, config.ray_length, wp.uint64(self._mesh.id),
+                self._height, self._valid, self._hit_pos,
+            ],
+            device=self.model.device,
+        )
+
+    def checkpoint_views(self) -> dict[str, torch.Tensor]:
+        views = {
+            "height": self._height_view,
+            "valid": self._valid_view,
+            "hit_pos_w": self._hit_pos_view,
+        }
+        if self._steps_until_refresh is not None:
+            views["steps_until_refresh"] = self._steps_until_refresh.unsqueeze(-1)
+        return views
 
     def read(self, state: newton.State, fields: tuple[str, ...]) -> TensorDict:
-        config = self.config
-        worlds = self.model.world_count
-        device = self.model.device
-        wp.launch(
-            _height_ray_origins, dim=(worlds, *self.shape),
-            inputs=[
-                state.body_q, self._bodies, config.rows, config.cols, config.spacing,
-                config.forward_offset, config.ray_start_height, self._origins,
-            ],
-            device=device,
+        values = {
+            "height": self._height_view,
+            "valid": self._valid_view,
+            "hit_pos_w": self._hit_pos_view,
+        }
+        return TensorDict(
+            {name: values[name].clone() for name in fields},
+            batch_size=[self.model.world_count],
         )
-        newton.intersect_ray(
-            self.model, ray_origins=self._origins, ray_directions=self._directions,
-            ray_worlds=self._worlds, out_dist=self._distances,
-        )
-        distance = wp.to_torch(self._distances).reshape(worlds, *self.shape)
-        valid = (distance >= 0.0) & (distance <= config.ray_length)
-        values = {"valid": valid}
-        if "height" in fields:
-            values["height"] = torch.where(valid, config.ray_start_height - distance, 0.0)
-        if "hit_pos_w" in fields:
-            origins = wp.to_torch(self._origins).reshape(worlds, *self.shape, 3)
-            directions = wp.to_torch(self._directions).reshape_as(origins)
-            hits = origins + directions * torch.where(valid, distance, 0.0).unsqueeze(-1)
-            values["hit_pos_w"] = torch.where(valid.unsqueeze(-1), hits, 0.0)
-        return TensorDict({name: values[name] for name in fields}, batch_size=[worlds])

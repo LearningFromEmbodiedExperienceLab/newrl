@@ -56,7 +56,7 @@ class DepthCameraTests(unittest.TestCase):
         inputs = TensorDict({"action": action}, batch_size=[2])
         sim, mdp, initial = env.reset()
         depth_key = ("physical_state", "front", "depth")
-        self.assertEqual(sim["camera_depth:front"].dtype, torch.float16)
+        self.assertEqual(sim["front:depth"].dtype, torch.float16)
         self.assertEqual(initial[depth_key].dtype, torch.float16)
         self.assertEqual(initial["observation", "depth"].dtype, torch.float16)
         self.assertTrue(initial["physical_state", "front", "valid"].all().item())

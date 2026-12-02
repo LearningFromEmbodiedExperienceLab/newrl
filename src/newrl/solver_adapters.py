@@ -179,6 +179,13 @@ class SteelSim:
             )
             for name in ("joint_q_indices", "joint_qd_indices", "joint_target_indices")
         )
+        joint_world = wp.to_torch(self.model.joint_world).long()
+        self._q_world = torch.repeat_interleave(
+            joint_world, wp.to_torch(self.model.joint_q_start).long().diff()
+        )
+        self._dof_world = torch.repeat_interleave(
+            joint_world, wp.to_torch(self.model.joint_qd_start).long().diff()
+        )
 
     def step(
         self,
@@ -220,13 +227,7 @@ class SteelSim:
 
     def reset(self, state: newton.State, ids: torch.Tensor | slice, mask: torch.Tensor) -> None:
         self.solver.reset(state, world_mask=wp.from_torch(mask, dtype=wp.bool))
-        joint_world = wp.to_torch(self.model.joint_world).long()
-        for name, starts in (
-            ("joint_q", self.model.joint_q_start),
-            ("joint_qd", self.model.joint_qd_start),
-        ):
-            offsets = wp.to_torch(starts).long()
-            worlds = torch.repeat_interleave(joint_world, offsets[1:] - offsets[:-1])
+        for name, worlds in (("joint_q", self._q_world), ("joint_qd", self._dof_world)):
             target = wp.to_torch(getattr(state, name))
             target[mask[worlds]] = wp.to_torch(getattr(self.model, name))[mask[worlds]]
 

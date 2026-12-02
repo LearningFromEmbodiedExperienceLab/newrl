@@ -5,9 +5,8 @@ from math import ceil, isfinite
 
 import newton
 import numpy as np
-import warp as wp
 
-from .core import Terrain, TerrainConfig
+from .core import Terrain, TerrainConfig, merge_meshes
 
 
 @dataclass(frozen=True)
@@ -70,7 +69,6 @@ class HikingTrackTerrainConfig(TerrainConfig):
     fork_length: float = 7.0
     fork_gap: float = 1.30
     rock_count: int = 2
-    root_count: int = 2
     spawn_spacing: float = 2.0
     seed: int = 0
 
@@ -94,7 +92,7 @@ class HikingTrackTerrainConfig(TerrainConfig):
         for lo, hi in (self.width, self.stair_rise, self.stair_tread):
             if not 0 < lo <= hi or not isfinite(hi):
                 raise ValueError("Hiking track ranges must be positive, ordered, and finite")
-        if min(self.seed, self.bends, self.stair_flights, self.rock_count, self.root_count) < 0 or self.steps_per_flight < 1:
+        if min(self.seed, self.bends, self.stair_flights, self.rock_count) < 0 or self.steps_per_flight < 1:
             raise ValueError("Invalid hiking track seed or feature count")
         if self.featured_flight is not None and not 0 <= self.featured_flight < self.stair_flights:
             raise ValueError("featured_flight must index one of the stair flights")
@@ -298,9 +296,6 @@ class HikingTrackTerrainConfig(TerrainConfig):
             previous = section
 
         positions = np.asarray(vertices, dtype=np.float32)
-        mesh = newton.Mesh(positions, np.asarray(faces, dtype=np.int32).ravel(), compute_inertia=False)
-        builder.add_shape_mesh(body=-1, mesh=mesh, label="hiking_track", color=(0.48, 0.37, 0.25))
-
         steps = positions[np.asarray(tread_faces)]
         spawn_x = self.landing_length / 2
         finish_x = self.length - spawn_x
@@ -320,7 +315,9 @@ class HikingTrackTerrainConfig(TerrainConfig):
                 raise ValueError("Hiking spawn anchors must lie on a walkable tread before the finish")
 
         occupied = ()
-        if self.rock_count or self.root_count:
+        obstacles: list[tuple[float, float]] = []
+        rocks: list[newton.Mesh] = []
+        if self.rock_count:
             obstacle_sections = [(start + 0.65, stair_end - 0.45)]
             if self.fork_length:
                 obstacle_sections.append((merge + 0.75, end - 0.35))
@@ -329,8 +326,8 @@ class HikingTrackTerrainConfig(TerrainConfig):
                 exclusions.append((corner - 0.4, corner + 0.4))
             if ledge is not None:
                 exclusions.append(ledge)
-            occupied = self._add_obstacles(
-                builder, rng, x, y, outer_half_width, steps, exclusions, obstacle_sections, anchors,
+            occupied, obstacles, rocks = self._add_obstacles(
+                rng, x, y, outer_half_width, steps, exclusions, obstacle_sections, anchors,
             )
 
         if not self.spawn_locations:
@@ -372,15 +369,24 @@ class HikingTrackTerrainConfig(TerrainConfig):
             tuple(tuple(route) for route in route_y), tuple(tuple(route) for route in route_distance),
             tuple(risers), headings, branches, finish_x, corner, ledge,
         )
-        return Terrain(spawn_locations=tuple(anchors), meta={"hiking_track": track})
+        mesh = merge_meshes(
+            newton.Mesh(positions, np.asarray(faces, dtype=np.int32).ravel(), compute_inertia=False),
+            *rocks,
+        )
+        builder.add_shape_mesh(body=-1, mesh=mesh, label="hiking_track", color=(0.48, 0.37, 0.25))
+        return Terrain(
+            spawn_locations=tuple(anchors),
+            meta={"hiking_track": track, "obstacles": tuple(obstacles)},
+            mesh=mesh,
+        )
 
     def _add_obstacles(
-        self, builder: newton.ModelBuilder, rng: np.random.Generator,
+        self, rng: np.random.Generator,
         x: np.ndarray, y: np.ndarray, half_width: np.ndarray, treads: np.ndarray,
         exclusions: list[tuple[float, float]], sections: list[tuple[float, float]],
         anchors: list[tuple[float, float, float]],
-    ) -> tuple[float, ...]:
-        """Place sparse obstacles against one edge, clear of landings, stairs, and junctions."""
+    ) -> tuple[tuple[float, ...], list[tuple[float, float]], list[newton.Mesh]]:
+        """Place sparse rocks against one edge, clear of landings, stairs, and junctions."""
         slots = [
             at
             for start, end in sections
@@ -388,48 +394,33 @@ class HikingTrackTerrainConfig(TerrainConfig):
             if not any(left - 0.35 < at < right + 0.35 for left, right in exclusions)
             and not any(abs(at - ax) < 0.8 for ax, _, _ in anchors)
         ]
-        count = self.rock_count + self.root_count
-        if len(slots) < count:
+        if len(slots) < self.rock_count:
             raise ValueError("Reduce obstacle counts or lengthen the trail to leave clear footholds")
-        occupied = tuple(rng.choice(slots, size=count, replace=False).tolist())
-        for i, at in enumerate(occupied):
+        occupied = tuple(rng.choice(slots, size=self.rock_count, replace=False).tolist())
+        poses: list[tuple[float, float]] = []
+        rocks: list[newton.Mesh] = []
+        origin = np.zeros(3, dtype=np.float32)
+        for at in occupied:
             center = np.interp(at, x, y)
             half = np.interp(at, x, half_width)
             size = min(1.0, half / 0.55)
             side = rng.choice((-1.0, 1.0))
-            if i < self.rock_count:
-                lateral = center + side * half * rng.uniform(0.52, 0.64)
-                ground = _tread_height(treads, at, lateral)
-                angles = np.arange(7) * (2 * np.pi / 7) + rng.uniform(0.0, 2 * np.pi)
-                radius = size * rng.uniform(0.10, 0.17, 7)
-                points = [(r * np.cos(a), r * np.sin(a), rng.uniform(-0.06, -0.025)) for r, a in zip(radius, angles, strict=True)]
-                points.extend(((0.02, 0.01, rng.uniform(0.09, 0.14)), (0.0, 0.0, -0.10)))
-                faces = [(j, (j + 1) % 7, 7) for j in range(7)]
-                faces.extend(((j + 1) % 7, j, 8) for j in range(7))
-                rock = newton.Mesh(
-                    np.asarray(points, dtype=np.float32), np.asarray(faces, dtype=np.int32).ravel(),
-                    compute_inertia=False,
-                )
-                builder.add_shape_convex_hull(
-                    body=-1, mesh=rock, xform=wp.transform((at, lateral, ground), wp.quat_identity()),
-                    color=(0.42, 0.43, 0.42), label=f"hiking_rock_{i}",
-                )
-            else:
-                knots = []
-                for px, offset in zip((at - 0.16, at - 0.02, at + 0.12), (0.90, 0.53, 0.20), strict=True):
-                    py = np.interp(px, x, y) + side * np.interp(px, x, half_width) * offset
-                    ground = _tread_height(treads, px, py)
-                    knots.append(np.array((px, py, ground - 0.012)))
-                for j, (a, b) in enumerate(zip(knots[:-1], knots[1:], strict=True)):
-                    tangent = b - a
-                    length = float(np.linalg.norm(tangent))
-                    rotation = wp.quat_between_vectors(wp.vec3(0, 0, 1), wp.vec3(*(tangent / length)))
-                    builder.add_shape_capsule(
-                        body=-1, xform=wp.transform(tuple((a + b) / 2), rotation),
-                        radius=size * (0.065 - 0.016 * j), half_height=length / 2,
-                        color=(0.28, 0.17, 0.095), label=f"hiking_root_{i - self.rock_count}_{j}",
-                    )
-        return occupied
+            lateral = center + side * half * rng.uniform(0.52, 0.64)
+            ground = _tread_height(treads, at, lateral)
+            origin[:] = (at, lateral, ground)
+            angles = np.arange(7) * (2 * np.pi / 7) + rng.uniform(0.0, 2 * np.pi)
+            radius = size * rng.uniform(0.10, 0.17, 7)
+            points = [(r * np.cos(a), r * np.sin(a), rng.uniform(-0.06, -0.025)) for r, a in zip(radius, angles, strict=True)]
+            points.extend(((0.02, 0.01, rng.uniform(0.09, 0.14)), (0.0, 0.0, -0.10)))
+            faces = [(j, (j + 1) % 7, 7) for j in range(7)]
+            faces.extend(((j + 1) % 7, j, 8) for j in range(7))
+            rocks.append(newton.Mesh(
+                np.asarray(points, dtype=np.float32) + origin,
+                np.asarray(faces, dtype=np.int32).ravel(),
+                compute_inertia=False,
+            ))
+            poses.append((float(at), float(lateral)))
+        return occupied, poses, rocks
 
 
 def _ramp_distance(distance: np.ndarray, length: float) -> np.ndarray:

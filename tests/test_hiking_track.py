@@ -13,7 +13,7 @@ from newrl.assets.objects import SphereConfig
 from newrl.commands.train import TrainConfig
 from newrl.configs import AnymalHikingTrack
 from newrl.env import StatefulEnvironment, StatelessEnvironment
-from newrl.terrains import HikingTrackTerrainConfig
+from newrl.terrains import HikingTrackTerrainConfig, merge_meshes
 from newrl.utils.config import dump, load, resolve
 
 
@@ -34,7 +34,7 @@ class HikingTrackTests(unittest.TestCase):
                     cfg, first_flight_uphill=uphill, stair_rise=(0.1, 0.1),
                     grade_amplitude=0.0, roughness=0.0, tread_roughness=0.0, tread_erosion=0.0,
                     riser_skew=0.0,
-                    rock_count=0, root_count=0,
+                    rock_count=0,
                 ).build(builder)
                 route = terrain.meta["hiking_track"]
                 model = builder.finalize(device="cpu")
@@ -64,7 +64,7 @@ class HikingTrackTests(unittest.TestCase):
                 self.assertLess(2.0 - hits[3], min(0.0, sign * 0.5) - 0.8)
 
     def test_corner_leads_to_eroded_descent_and_narrow_ledge(self):
-        cfg = HikingTrackTerrainConfig(bends=0, rock_count=0, root_count=0)
+        cfg = HikingTrackTerrainConfig(bends=0, rock_count=0)
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         route = cfg.build(builder).meta["hiking_track"]
         index = route.x.index(route.corner_x)
@@ -100,13 +100,14 @@ class HikingTrackTests(unittest.TestCase):
     def test_rough_surface_fork_and_obstacles(self):
         cfg = HikingTrackTerrainConfig()
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
-        route = cfg.build(builder).meta["hiking_track"]
+        built = cfg.build(builder)
+        route = built.meta["hiking_track"]
         mesh = builder.shape_source[0]
         triangles = mesh.vertices.reshape(-1, 3)[mesh.indices.reshape(-1, 3)]
         normal = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
         self.assertTrue((np.linalg.norm(normal, axis=1) > 0).all())
-        self.assertTrue(any(label.startswith("hiking_rock_") for label in builder.shape_label))
-        self.assertTrue(any(label.startswith("hiking_root_") for label in builder.shape_label))
+        self.assertEqual(builder.shape_label, ["hiking_track"])
+        self.assertEqual(builder.shape_type, [newton.GeoType.MESH])
 
         model = builder.finalize(device="cpu")
         middle = int(np.argmax(route.half_gap))
@@ -128,8 +129,7 @@ class HikingTrackTests(unittest.TestCase):
         ground_y = np.interp(ground_x, route.x, route.center_y)
         positions.extend(((ground_x, ground_y - 0.12), (ground_x, ground_y + 0.12)))
         obstacle_start = len(positions)
-        obstacle_ids = [i for i, label in enumerate(builder.shape_label) if label.startswith(("hiking_rock_", "hiking_root_"))]
-        positions.extend(tuple(builder.shape_transform[i].p)[:2] for i in obstacle_ids)
+        positions.extend(built.meta["obstacles"])
         count = len(positions)
         distances = wp.empty(count, dtype=float, device="cpu")
         shapes = wp.empty(count, dtype=wp.int32, device="cpu")
@@ -145,7 +145,7 @@ class HikingTrackTests(unittest.TestCase):
         self.assertGreater(heights[4], max(heights[2:4]) + 0.4)
         self.assertNotAlmostEqual(heights[5], heights[6], places=3)
         self.assertNotAlmostEqual(heights[7], heights[8], places=3)
-        self.assertTrue(set(shapes.numpy()[obstacle_start:]).issubset(obstacle_ids))
+        self.assertTrue((shapes.numpy()[obstacle_start:] == 0).all())
 
     def test_presets_round_trip(self):
         cfg = resolve(TrainConfig, [
@@ -174,7 +174,7 @@ class HikingTrackTests(unittest.TestCase):
     def test_newton_contacts_support_a_sphere_on_a_tread(self):
         terrain = HikingTrackTerrainConfig(
             first_flight_uphill=False, stair_rise=(0.1, 0.1), roughness=0.0,
-            grade_amplitude=0.0, tread_roughness=0.0, rock_count=0, root_count=0,
+            grade_amplitude=0.0, tread_roughness=0.0, rock_count=0,
         )
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         route = terrain.build(builder).meta["hiking_track"]
@@ -313,3 +313,57 @@ class HikingTrackTests(unittest.TestCase):
         torch.testing.assert_close(result[0][1::2], sim[1::2])
         torch.testing.assert_close(result[1][1::2], mdp[1::2])
         self.assertTrue((result[1]["spawn_rng"][ids] != mdp["spawn_rng"][ids]).all())
+
+    def test_merge_meshes_concatenates_world_space_triangles(self):
+        ground = newton.Mesh(
+            np.array([[0, 0, 0], [2, 0, 0], [0, 2, 0]], dtype=np.float32),
+            np.array([0, 1, 2], dtype=np.int32), compute_inertia=False,
+        )
+        rock = newton.Mesh(
+            np.array([[0.4, 0.4, 0], [0.7, 0.4, 0], [0.55, 0.7, 0], [0.55, 0.5, 0.2]], dtype=np.float32),
+            np.array([0, 1, 2, 0, 2, 3, 0, 3, 1, 1, 3, 2], dtype=np.int32), compute_inertia=False,
+        )
+        merged = merge_meshes(ground, rock)
+        self.assertEqual(len(merged.vertices), 7)
+        self.assertEqual(len(merged.indices), 15)
+        np.testing.assert_array_equal(merged.vertices[:3], ground.vertices)
+        np.testing.assert_array_equal(np.asarray(merged.indices)[-3:], [4, 6, 5])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_merged_track_uses_only_terrain_collision(self):
+        env = StatefulEnvironment(AnymalHikingTrack(num_envs=1, collision="newrl"))
+        self.assertEqual(len(env.collision.terrain_colliders), 1)
+        ground = env.collision.terrain_colliders[0].ground
+        if env.collision.newton is not None:
+            pairs = env.collision.newton.shape_pairs_filtered.numpy()
+            self.assertFalse(np.isin(pairs, ground).any())
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_height_map_refresh_survives_partial_reset(self):
+        cfg = AnymalHikingTrack(
+            num_envs=2,
+            output_physical_fields=(("trail_scan", "height"), ("trail_scan", "valid")),
+        )
+        cfg.sensors["trail_scan"] = replace(cfg.sensors["trail_scan"], update_every=3, rows=3, cols=3)
+        cfg.mdp = replace(cfg.mdp, spawn_index=0)
+        env = StatelessEnvironment(cfg)
+        action = TensorDict({"action": torch.zeros((2, env.action_dim), device=env.device)}, [2])
+        sim, mdp, initial = env.reset()
+        height_key = ("physical_state", "trail_scan", "height")
+        self.assertTrue(initial[height_key].isfinite().all())
+
+        for _ in range(2):
+            sim, mdp, held = env.step(sim, mdp, action)
+            torch.testing.assert_close(held[height_key], initial[height_key], atol=0, rtol=0)
+
+        indices = torch.tensor([0], device=env.device)
+        sim, mdp, partial = env.reset(sim, mdp, env_ids=indices)
+        torch.testing.assert_close(partial[height_key][1], held[height_key][1], atol=0, rtol=0)
+
+        later_sim, later_mdp, refreshed = env.step(sim, mdp, action)
+        torch.testing.assert_close(refreshed[height_key][0], partial[height_key][0], atol=0, rtol=0)
+        self.assertFalse(torch.equal(refreshed[height_key][1], held[height_key][1]))
+
+        env.step(later_sim, later_mdp, action)
+        _, _, replayed = env.step(sim, mdp, action)
+        torch.testing.assert_close(replayed[height_key], refreshed[height_key], atol=0, rtol=0)

@@ -15,8 +15,8 @@ from .mdp.actions import ActionLayout
 from .assets.objects import ObjectVariants
 from .randomization import DomainRandomization
 from .assets.robots.config import scalar_joints
-from .sensors import FrameCamera, Sensor, ContactSensor
-from .terrains import Terrain, TerrainConfig
+from .sensors import FrameCamera, HeightMap, Sensor, ContactSensor
+from .terrains import Terrain, TerrainConfig, static_terrain_warp_mesh, warp_mesh
 from .utils.symmetry import SymmetryTransform
 from .utils.string import resolve_scene_names
 
@@ -238,9 +238,13 @@ class Scene:
             raise ValueError(
                 "terrain must be a TerrainConfig, 'plane', or a Newton builder callback"
             )
-
         self.terrain_shapes = list(range(terrain_start, builder.shape_count))
         model = self.model = builder.finalize(device=config.device)
+        self.terrain_mesh = (
+            warp_mesh(self.terrain.mesh, model.device)
+            if self.terrain.mesh is not None
+            else static_terrain_warp_mesh(model, self.terrain_shapes)
+        )
         device = wp.device_to_torch(model.device)
         self.spawn_locations = torch.as_tensor(
             self.terrain.spawn_locations, dtype=torch.float32, device=device
@@ -311,6 +315,7 @@ class Scene:
         )
         self.contact_sensors: dict[str, ContactSensor] = {}
         self.cameras: dict[str, FrameCamera] = {}
+        self.height_maps: dict[str, HeightMap] = {}
         for name, sensor in self.sensors.items():
             if name in self.physical_read_plan:
                 sensor.initialize(self)
@@ -318,6 +323,8 @@ class Scene:
                     self.contact_sensors[name] = sensor
                 if isinstance(sensor, FrameCamera):
                     self.cameras[name] = sensor
+                if isinstance(sensor, HeightMap):
+                    self.height_maps[name] = sensor
         self.camera_bvh_refit = any(camera.requires_bvh_refit for camera in self.cameras.values())
         return mdp
 
@@ -328,6 +335,18 @@ class Scene:
                 sensor.initialize(self)
                 self.cameras[name] = sensor
                 self.camera_bvh_refit |= sensor.requires_bvh_refit
+
+    def checkpoint_views(self) -> dict[str, torch.Tensor]:
+        """Live buffers that replay must restore for initialized sensors."""
+        views = {}
+        for name, sensor in (
+            *self.contact_sensors.items(),
+            *self.cameras.items(),
+            *self.height_maps.items(),
+        ):
+            for field, view in sensor.checkpoint_views().items():
+                views[f"{name}:{field}"] = view
+        return views
 
     def action_symmetry_transform(self) -> SymmetryTransform:
         """Build a CPU transform in flattened policy channel order."""

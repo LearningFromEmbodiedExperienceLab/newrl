@@ -18,6 +18,9 @@ from .core import (
     TerrainConfig,
     TerrainTile,
     flat_ground_mesh,
+    merge_meshes,
+    static_terrain_warp_mesh,
+    warp_mesh,
 )
 from .hiking import HikingTrackTerrainConfig
 
@@ -40,4 +43,7 @@ __all__ = [
     "TerrainConfig",
     "TerrainTile",
     "flat_ground_mesh",
+    "merge_meshes",
+    "static_terrain_warp_mesh",
+    "warp_mesh",
 ]
