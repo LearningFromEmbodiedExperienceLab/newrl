@@ -152,8 +152,40 @@ class RobotEntity(Entity):
             wp.to_torch(control.joint_target_qd)[self.joint_qd_indices[env_ids]] = joint_vel
 
 
+class PhysicalReadPlan(dict):
+    """Per-entity fields to copy, and the MDP terms that consume each field.
+
+    Compares equal to a plain dict of the same fields. ``dependencies`` maps
+    ``(entity, field)`` to term labels such as ``observation/proprio/joint_pos``.
+    ``undeclared`` lists terms that declare no fields and therefore keep every
+    supported field in the plan.
+    """
+
+    def __init__(
+        self,
+        fields: dict[str, tuple[str, ...]],
+        dependencies: dict[tuple[str, str], tuple[str, ...]],
+        undeclared: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(fields)
+        self.dependencies = dependencies
+        self.undeclared = undeclared
+
+    def __repr__(self) -> str:
+        lines = ["read plan"]
+        for name, fields in self.items():
+            lines.append(f"  {name}: {', '.join(fields)}")
+            for field_name in fields:
+                terms = self.dependencies.get((name, field_name), ())
+                if terms:
+                    lines.append(f"    {field_name} <- {', '.join(terms)}")
+        if self.undeclared:
+            lines.append(f"  undeclared: {', '.join(self.undeclared)}")
+        return "\n".join(lines)
+
+
 class Scene:
-    physical_read_plan: dict[str, tuple[str, ...]]
+    physical_read_plan: PhysicalReadPlan
 
     def __init__(self, config: "EnvironmentConfig", mdp: "MDP | None" = None) -> None:
         self.config = config
@@ -312,9 +344,16 @@ class Scene:
         outputs = frozenset(self.config.output_physical_fields)
         self.resolve_physical_fields(outputs)
         self.output_physical_fields = tuple(sorted(outputs))
+        consumers, undeclared = mdp.physical_field_consumers()
+        for pair in self.output_physical_fields:
+            labels = consumers.get(pair, ())
+            if "output" not in labels:
+                consumers[pair] = (*labels, "output")
         required = mdp.physical_fields
         self.physical_read_plan = self.resolve_physical_fields(
-            None if required is None else required | outputs
+            None if required is None else required | outputs,
+            consumers=consumers,
+            undeclared=undeclared,
         )
         self.needs_torque = any(
             "joint_torque" in self.physical_read_plan.get(name, ())
@@ -362,8 +401,15 @@ class Scene:
     def resolve_physical_fields(
         self,
         requested: Iterable[tuple[str, str]] | None,
-    ) -> dict[str, tuple[str, ...]]:
-        """Validate entity fields and group them into a stable per-entity read plan."""
+        *,
+        consumers: dict[tuple[str, str], tuple[str, ...]] | None = None,
+        undeclared: tuple[str, ...] = (),
+    ) -> PhysicalReadPlan:
+        """Validate entity fields and group them into a stable per-entity read plan.
+
+        ``consumers`` maps a field to the MDP terms that read it. Only fields
+        that remain in the plan keep those labels.
+        """
         supported = {
             "joint_pos",
             "joint_vel",
@@ -379,17 +425,25 @@ class Scene:
             {name: sensor.fields for name, sensor in self.sensors.items()}
         )
         if requested is None:
-            return fields_by_name
-        plan = {}
-        for entity, field in sorted(requested):
-            if entity not in fields_by_name:
-                raise ValueError(f"Unknown physical entity {entity!r}")
-            if field not in fields_by_name[entity]:
-                raise ValueError(
-                    f"Unknown physical field {field!r} for entity {entity!r}"
-                )
-            plan.setdefault(entity, []).append(field)
-        return {name: tuple(fields) for name, fields in plan.items()}
+            plan = fields_by_name
+        else:
+            plan = {}
+            for entity, field_name in sorted(requested):
+                if entity not in fields_by_name:
+                    raise ValueError(f"Unknown physical entity {entity!r}")
+                if field_name not in fields_by_name[entity]:
+                    raise ValueError(
+                        f"Unknown physical field {field_name!r} for entity {entity!r}"
+                    )
+                plan.setdefault(entity, []).append(field_name)
+            plan = {name: tuple(fields) for name, fields in plan.items()}
+        selected = {(name, field_name) for name, fields in plan.items() for field_name in fields}
+        dependencies = {
+            field: labels
+            for field, labels in (consumers or {}).items()
+            if field in selected and labels
+        }
+        return PhysicalReadPlan(dict(plan), dependencies, undeclared)
 
     def read(
         self,

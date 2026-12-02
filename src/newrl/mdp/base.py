@@ -275,19 +275,44 @@ class MDP:
                 bound._history[name] = reader
         return bound
 
+    def _physical_terms(self) -> tuple[tuple[str, object], ...]:
+        labeled = []
+        for kind, groups in (("observation", self.observations), ("reward", self.rewards)):
+            for group_name, group in groups.items():
+                labeled.extend(
+                    (f"{kind}/{group_name}/{term_name}", term)
+                    for term_name, term in group.terms
+                )
+        labeled.extend((f"termination/{name}", term) for name, term in self.terminations.items())
+        labeled.extend((f"truncation/{name}", term) for name, term in self.truncations.items())
+        labeled.extend((f"history/{name}", term) for name, term in self._history.items())
+        return tuple(labeled)
+
+    def physical_field_consumers(self) -> tuple[dict[tuple[str, str], tuple[str, ...]], tuple[str, ...]]:
+        """Map each physical field to the bound terms that read it.
+
+        Terms with no ``physical_fields`` are returned separately. They force a
+        complete snapshot, so they are not attributed to every field.
+        """
+        consumers: dict[tuple[str, str], list[str]] = {}
+        undeclared = []
+        for label, term in self._physical_terms():
+            required = getattr(term, "physical_fields", None)
+            if required is None:
+                undeclared.append(label)
+                continue
+            for pair in sorted(required):
+                consumers.setdefault(pair, []).append(label)
+        return (
+            {field: tuple(labels) for field, labels in consumers.items()},
+            tuple(undeclared),
+        )
+
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]] | None:
         """Fields required by bound terms. None means an undeclared term needs a full snapshot."""
-        terms = [
-            term
-            for group in (*self.observations.values(), *self.rewards.values())
-            for _, term in group.terms
-        ]
-        terms.extend(self.terminations.values())
-        terms.extend(self.truncations.values())
-        terms.extend(self._history.values())
         fields = set()
-        for term in terms:
+        for _, term in self._physical_terms():
             required = getattr(term, "physical_fields", None)
             if required is None:
                 return None

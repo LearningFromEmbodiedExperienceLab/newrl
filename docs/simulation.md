@@ -105,8 +105,11 @@ Shift/append uses differentiable tensor operations, preserving imagined-history
 gradients and arbitrary leading step batch dimensions. No ring-buffer cursor or
 mutable term-owned state is needed.
 
-For multi-step branches, `StatelessEnvironment` restores once and advances its
-private buffers without intermediate simulator snapshots:
+A simulator checkpoint stores joint coordinates and solver history, not body
+pose or twist. Restore rebuilds those with forward kinematics before the next
+collision pass. `StatelessEnvironment.step` does that on every call. For more
+than one step, `rollout_policy` and `rollout_action_sequence` restore once and
+then advance the private buffers:
 
 ```python
 sim_state, mdp_state, initial_output = env.reset()

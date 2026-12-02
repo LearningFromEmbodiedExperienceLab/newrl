@@ -54,6 +54,7 @@ def play(cfg: PlayConfig) -> None:
             cfg, default_worlds=4, num_envs=cfg.num_envs,
             task_visualizations=isinstance(cfg.viewer, BrowserViewerConfig) and cfg.viewer.task_visualizations,
         )
+        print(env.describe(), flush=True)
         actions = torch.zeros((env.num_envs, env.action_dim), device=env.device)
         if cfg.viewer is not None:
             viewer = cfg.viewer.build(env)

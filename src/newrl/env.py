@@ -1,6 +1,7 @@
 """Batched Newton environment with explicit reset and true successor states."""
 
 import math
+import warnings
 from contextlib import nullcontext, AbstractContextManager
 from collections.abc import Callable
 
@@ -341,7 +342,7 @@ class _EnvironmentCore:
     def _checkpoint_views(self) -> dict[str, torch.Tensor]:
         arrays = {
             name: getattr(self.state, name)
-            for name in ("joint_q", "joint_qd", "body_q", "body_qd")
+            for name in ("joint_q", "joint_qd")
         }
         if self.observables is not None:
             arrays["qfrc_actuator"] = self.observables.qfrc_actuator
@@ -363,6 +364,14 @@ class _EnvironmentCore:
                 for field, value in perturbation.checkpoint_views().items()
             })
         return views
+
+    def describe(self) -> str:
+        """Summarize the fixed simulator checkpoint and the physical read plan."""
+        lines = [f"{self.config.name}  worlds {self.num_envs}", "sim_state"]
+        for name, view in self._checkpoint_views().items():
+            lines.append(f"  {name}: {tuple(view.shape)} {view.dtype}")
+        lines.append(repr(self.scene.physical_read_plan))
+        return "\n".join(lines)
 
     def _snapshot(self) -> TensorDict:
         return TensorDict(
@@ -396,6 +405,9 @@ class _EnvironmentCore:
             if name.startswith("randomization:"):
                 continue
             view.copy_(sim_state[name])
+        # Body pose and twist are forward kinematics of the joint coordinates.
+        # Collision reads them before the solver recomputes FK.
+        newton.eval_fk(self.model, self.state.joint_q, self.state.joint_qd, self.state)
         self.scene.actions.restore_outputs(self.control)
 
 
@@ -453,10 +465,14 @@ class StatelessEnvironment(_EnvironmentCore):
     """Use explicit checkpoints and private Newton working buffers.
 
     A checkpoint is tied to the environment's scene and batch layout. It carries
-    Newton's joint and body states and persistent solver integration buffers.
+    Newton's joint coordinates and persistent solver integration buffers. Body
+    pose and twist are reconstructed by forward kinematics on restore.
     Steel uses point friction and recomputes its mass matrix each step, so its
     collision and constraint work does not require additional checkpoint history. Custom MDP
     terms must derive their results from the supplied physical snapshot and MDP state.
+
+    Prefer ``rollout_policy`` and ``rollout_action_sequence`` to ``step``. Each
+    ``step`` restores and repeats that kinematics pass.
     """
 
     def __init__(
@@ -495,6 +511,12 @@ class StatelessEnvironment(_EnvironmentCore):
     def step(
         self, sim_state: TensorDict, mdp_state: TensorDict, sim_inputs: TensorDict
     ) -> tuple[TensorDict, TensorDict, TensorDict]:
+        warnings.warn(
+            "StatelessEnvironment.step restores the checkpoint and runs forward kinematics on every call. "
+            "Use rollout_policy or rollout_action_sequence so a sequence of steps shares one FK pass.",
+            UserWarning,
+            stacklevel=2,
+        )
         with self._stream():
             with self._profile_stage("checkpoint_restore"):
                 self._restore(sim_state)

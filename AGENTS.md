@@ -71,11 +71,13 @@ a partial reset.
   `reset(env_ids)` to reset selected worlds.
 - `StatelessEnvironment.step(sim_state, mdp_state, sim_inputs)` returns
   `(next_sim_state, next_mdp_state, transition)`. The simulator checkpoint
-  includes persistent solver buffers and action-component state as well as
-  Newton state. The
-  optional `physical_state` in the transition is a physical snapshot. Use the
-  explicit simulator checkpoint for branching or replay. A partial stateless
-  reset requires both prior checkpoints and `env_ids`.
+  includes joint coordinates, persistent solver buffers, and action-component
+  state. Body pose and twist are rebuilt by forward kinematics on restore, so
+  each `step` repeats that pass. Prefer `rollout_policy` or
+  `rollout_action_sequence` for more than one step. The optional
+  `physical_state` in the transition is a physical snapshot. Use the explicit
+  simulator checkpoint for branching or replay. A partial stateless reset
+  requires both prior checkpoints and `env_ids`.
 - Keep both APIs on the shared transition implementation in
   [env.py](src/newrl/env.py). Preserve ordering between Torch and Warp when
   using shared GPU buffers. CUDA graph capture is opt-in and covers the

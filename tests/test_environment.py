@@ -930,6 +930,22 @@ class EnvironmentTests(unittest.TestCase):
         )
         env = StatefulEnvironment(cfg)
         self.assertEqual(env.scene.physical_read_plan, {"robot": ("joint_pos",)})
+        self.assertEqual(
+            env.scene.physical_read_plan.dependencies,
+            {("robot", "joint_pos"): ("observation/policy/joint",)},
+        )
+        gravity_cfg = replace(
+            cfg,
+            mdp=MDP(observations={
+                "policy": ObservationGroup({"gravity": EntityField("robot", "projected_gravity")})
+            }),
+        )
+        gravity_env = StatefulEnvironment(gravity_cfg)
+        self.assertEqual(gravity_env.scene.physical_read_plan, {"robot": ("projected_gravity",)})
+        self.assertEqual(
+            gravity_env.scene.physical_read_plan.dependencies[("robot", "projected_gravity")],
+            ("observation/policy/gravity",),
+        )
         self.assertNotIn("physical_state", env.reset())
         cfg.output_physical_fields = (("robot", "joint_pos"),)
         env = StatefulEnvironment(cfg)
@@ -976,5 +992,8 @@ class EnvironmentTests(unittest.TestCase):
                 "projected_gravity",
             },
         )
+        self.assertEqual(env.scene.physical_read_plan.undeclared, ("reward/custom/term",))
+        self.assertNotIn(("robot", "projected_gravity"), env.scene.physical_read_plan.dependencies)
+        self.assertIn("undeclared: reward/custom/term", repr(env.scene.physical_read_plan))
         self.assertNotIn("physical_state", env.reset())
         env.step(TensorDict({"action": torch.zeros((1, env.action_dim), device=env.device)}, [1]))

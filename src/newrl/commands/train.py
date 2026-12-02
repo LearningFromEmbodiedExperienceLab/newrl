@@ -272,6 +272,8 @@ def _train(cfg: TrainConfig) -> None:
     if world_size() > 1 and not local_leader:
         dist.barrier()
     env = StatefulEnvironment(task, nan_guard=cfg.nan_guard)
+    if primary:
+        print(env.describe(), flush=True)
     if world_size() > 1 and local_leader:
         dist.barrier()
     if profiler is not None:
