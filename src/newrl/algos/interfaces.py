@@ -1,6 +1,6 @@
 """Structural learner contracts for training dispatch and playback."""
 
-from typing import TYPE_CHECKING, ClassVar, Protocol, runtime_checkable, Self
+from typing import override, TYPE_CHECKING, ClassVar, Protocol, runtime_checkable, Self
 
 from tensordict import TensorDict
 
@@ -33,4 +33,5 @@ class TrainingLearner(Learner, Protocol):
 class TrainingConfig(LearnerConfig, Protocol):
     update_every: int
 
+    @override
     def build(self, env: "StatefulEnvironment") -> TrainingLearner: ...

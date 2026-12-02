@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import override
 import unittest
 
 import numpy as np
@@ -24,6 +25,7 @@ from newrl.solver_adapters import MujocoSimConfig, SteelSimConfig
 class VelocityResetMDP(MDP):
     velocities = True
 
+    @override
     def prepare_reset(self, state, ids):
         state, poses = super().prepare_reset(state, ids)
         if self.velocities:

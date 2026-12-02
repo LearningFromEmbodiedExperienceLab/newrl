@@ -1,6 +1,6 @@
 """Reference tracking with explicit clip progress and per-world reset RNG."""
 
-from typing import Self, TYPE_CHECKING
+from typing import override, Self, TYPE_CHECKING
 
 from dataclasses import dataclass, field
 
@@ -31,6 +31,7 @@ class MotionTrackingMDP(MDP):
         if self.goal_frames < 1:
             raise ValueError("goal_frames must be positive")
 
+    @override
     def _initialize(self, scene: "Scene") -> Self:
         bound = super()._initialize(scene)
         robot = scene.entities[self.entity]
@@ -54,6 +55,7 @@ class MotionTrackingMDP(MDP):
         bound._root_com = wp.to_torch(scene.model.body_com)[robot.body_indices[0, bodies.index(self.root_body)]].clone()
         return bound
 
+    @override
     def initial_state(self, num_envs: int, action_dim: int, device: torch.device) -> TensorDict:
         state = super().initial_state(num_envs, action_dim, device)
         worlds = torch.arange(num_envs, device=device, dtype=torch.long).unsqueeze(-1)
@@ -63,15 +65,18 @@ class MotionTrackingMDP(MDP):
         state["clip_end"] = torch.zeros_like(worlds, dtype=torch.bool)
         return state
 
+    @override
     def visualizations(self) -> tuple["TaskVisualization", ...]:
         from newrl.visualizations.reference import ReferenceGhost
 
         return (*super().visualizations(), ReferenceGhost(self.entity))
 
     @property
+    @override
     def replay_fields(self) -> tuple[str, ...]:
         return (*super().replay_fields, "motion_id", "motion_t", "reset_rng")
 
+    @override
     def restore_replay_state(self, state: TensorDict) -> TensorDict:
         restored = super().restore_replay_state(state)
         if self._motion is None:
@@ -79,6 +84,7 @@ class MotionTrackingMDP(MDP):
         self._refresh_reference(restored)
         return restored
 
+    @override
     def prepare_reset(
         self,
         mdp_state: TensorDict,
@@ -117,6 +123,7 @@ class MotionTrackingMDP(MDP):
         state["future_reference"] = future.select("root_pose", "joint_pos")
         state["clip_end"] = state["motion_t"] >= (motion.clip_end[ids] - motion.clip_start[ids] - 1).unsqueeze(-1)
 
+    @override
     def _advance_task_state(
         self,
         physical_state: TensorDict,

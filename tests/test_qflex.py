@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from dataclasses import fields, replace
 from pathlib import Path
+from typing import override
 
 import torch
 from tensordict import TensorDict
@@ -99,6 +100,7 @@ class QflexTests(unittest.TestCase):
         agent = learner()
 
         class TimeVelocity(torch.nn.Module):
+            @override
             def forward(self, obs, action, time):
                 return time.expand_as(action) * 2
 

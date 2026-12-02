@@ -13,7 +13,7 @@ from pathlib import Path
 from subprocess import SubprocessError, run
 from threading import Event, Lock, Thread
 from time import monotonic, sleep
-from typing import TYPE_CHECKING
+from typing import override, TYPE_CHECKING
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -544,6 +544,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
             layers.append(categories)
         return layers
 
+    @override
     def log_mesh(self, name, points, indices, normals=None, uvs=None, *, texture=None, **kwargs):
         mesh = {
             "points": _pack(points.numpy(), "<f4"),
@@ -573,6 +574,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
                 }
         self.meshes[name] = mesh
 
+    @override
     def log_instances(
         self,
         name,
@@ -603,6 +605,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
                 else None,
             }
 
+    @override
     def log_state(self, state):
         if self.time == self._last_frame_time:
             return
@@ -616,6 +619,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
             if marker.body is not None
         }
 
+    @override
     def begin_frame(self, time, *, jump=False):
         self.time = time
         if jump:
@@ -624,6 +628,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
         if self.started_at is None or jump:
             self.started_at = monotonic() - time
 
+    @override
     def end_frame(self, *, pace=True):
         self.camera_previews.sample()
         if self.time == self._last_frame_time:
@@ -769,6 +774,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
             self._reset_worlds.clear()
             return ids
 
+    @override
     def close(self):
         self.running = False
         self._stop_stats.set()

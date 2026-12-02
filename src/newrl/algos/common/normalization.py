@@ -3,7 +3,7 @@
 from collections.abc import Iterator
 
 import math
-from typing import Any
+from typing import override, Any
 
 from contextlib import contextmanager
 
@@ -34,6 +34,7 @@ class EmpiricalNormalization(nn.Module):
         self.register_buffer("sum_sq", torch.zeros(size))
         self.register_buffer("count", torch.zeros(()))
 
+    @override
     def forward(self, values: torch.Tensor) -> torch.Tensor:
         if values.shape[-1] != self.sum.shape[0]:
             raise ValueError(
@@ -111,6 +112,7 @@ class ReturnNormalization(nn.Module):
         self.register_buffer("count", torch.zeros(()))
         self.register_buffer("returns", torch.zeros(0, 1))
 
+    @override
     def _load_from_state_dict(
         self,
         state_dict: dict[str, Any],
@@ -181,6 +183,7 @@ class RewardNormalization(ReturnNormalization):
         self.register_buffer("max_return", torch.zeros(()))
 
     @torch.no_grad()
+    @override
     def update(self, reward: torch.Tensor, done: torch.Tensor, *, distributed: bool = False) -> None:
         previous = self.returns
         values = self._advance(reward, done)
@@ -204,6 +207,7 @@ class RewardNormalization(ReturnNormalization):
             self.count.add_(values.numel())
         self.max_return.copy_(torch.maximum(self.max_return, peak))
 
+    @override
     def scale(self) -> torch.Tensor:
         count = self.count.clamp_min(1)
         variance = (self.square_sum / count - (self.sum / count).square()).clamp_min(0)

@@ -1,6 +1,6 @@
 """Generalized and maximal coordinates for differentiable dynamics."""
 
-from typing import TYPE_CHECKING
+from typing import override, TYPE_CHECKING
 
 from dataclasses import dataclass
 
@@ -269,6 +269,7 @@ class GeneralizedCoordinates(_Coordinates):
 class MaximalCoordinatesConfig(GeneralizedCoordinatesConfig):
     """Predict body states alongside scalar joint coordinates."""
 
+    @override
     def build(self, scene: "Scene") -> "MaximalCoordinates":
         return MaximalCoordinates(self, scene)
 
@@ -283,6 +284,7 @@ class MaximalCoordinates(_Coordinates):
         self.feature_dim += 15 * self._other_bodies
         self.prediction_dim += 12 * self._other_bodies
 
+    @override
     def encode(self, physical_state: TensorDict) -> TensorDict:
         state = super().encode(physical_state)
         body = physical_state[self.config.entity]
@@ -294,6 +296,7 @@ class MaximalCoordinates(_Coordinates):
         )
         return state
 
+    @override
     def features(self, state: TensorDict) -> torch.Tensor:
         root, pose, twist = state['root_pose'], state['link_pose'], state['link_twist']
         frame = root[..., None, 3:].expand_as(pose[..., 3:])
@@ -305,6 +308,7 @@ class MaximalCoordinates(_Coordinates):
         ), dim=-1)
         return torch.cat((super().features(state), local.flatten(-2)), dim=-1)
 
+    @override
     def apply_prediction(self, state: TensorDict, prediction: torch.Tensor) -> TensorDict:
         result = super().apply_prediction(state, prediction)
         pose = state['link_pose']
@@ -325,6 +329,7 @@ class MaximalCoordinates(_Coordinates):
             torch.cat((twist[..., :self.root, :], state['root_twist'].unsqueeze(-2), twist[..., self.root:, :]), dim=-2),
         )
 
+    @override
     def _scaled_errors(self, predicted: TensorDict, target: TensorDict) -> torch.Tensor:
         links = self._pose_errors(
             predicted['link_pose'], predicted['link_twist'], target['link_pose'], target['link_twist'],

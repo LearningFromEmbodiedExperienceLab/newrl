@@ -1,3 +1,4 @@
+from typing import override
 from dataclasses import replace
 from pathlib import Path
 
@@ -27,6 +28,7 @@ DEEP_M20S = (
 
 
 class _RemoveUnnamedSensors(Transform):
+    @override
     def transform(self, asset: MujocoAsset) -> MujocoAsset:
         spec = asset.spec.copy()
         for sensor in list(spec.sensors):
@@ -37,6 +39,7 @@ class _RemoveUnnamedSensors(Transform):
 
 
 class _M20SCapsules(Transform):
+    @override
     def transform(self, asset: MujocoAsset) -> MujocoAsset:
         spec = asset.spec.copy()
         for geom in spec.geoms:

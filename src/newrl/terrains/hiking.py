@@ -1,5 +1,6 @@
 """Seeded hiking routes, irregular treads, and static trail obstacles."""
 
+from typing import override
 from dataclasses import dataclass
 from math import ceil, isfinite
 
@@ -106,6 +107,7 @@ class HikingTrackTerrainConfig(TerrainConfig):
         if self.stair_flights and self.wall_height <= self.stair_rise[1]:
             raise ValueError("The wall must be higher than the tallest riser")
 
+    @override
     def build(self, builder: newton.ModelBuilder) -> Terrain:
         rng = np.random.default_rng(self.seed)
         start, end = (float(np.float32(v)) for v in (self.landing_length, self.length - self.landing_length))

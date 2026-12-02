@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 import math
-from typing import Any
+from typing import override, Any
 
 import torch
 from torch import nn
@@ -71,6 +71,7 @@ class BatchedMuon(Optimizer):
         super().__init__(params, defaults)
 
     @torch.no_grad()
+    @override
     def step(self, closure=None):
         loss = closure() if closure is not None else None
         ns_fn = _compiled_newton_schulz()

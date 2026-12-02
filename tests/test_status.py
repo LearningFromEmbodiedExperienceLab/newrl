@@ -3,11 +3,13 @@
 import io
 import unittest
 from types import SimpleNamespace
+from typing import override
 
 from newrl.utils.status import StatusBoard, format_count, format_rate, playback_rows, quiet_simulator_logs, viewer_url
 
 
 class _TTY(io.StringIO):
+    @override
     def isatty(self) -> bool:
         return True
 

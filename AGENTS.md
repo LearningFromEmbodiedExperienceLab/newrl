@@ -11,6 +11,15 @@ PPO and GenPO++.
   to the current API instead of adding aliases, wrappers, deprecated paths, or
   fallback behavior for old interfaces.
 
+## Python style
+
+- Mark a method with `@override` (`from typing import override`) when it
+  overrides a superclass method or implements a member of a Protocol the class
+  inherits. Place `@override` immediately above `def`, after `@property`,
+  `@classmethod`, `@staticmethod`, or other decorators. Do not mark
+  `__init__`, `__new__`, `__init_subclass__`, or `__post_init__`. Do not put
+  `@override` on methods that do not override.
+
 ## Algorithm implementation
 
 - Prefer simple, self-contained implementations. Keep each algorithm, its
@@ -81,9 +90,8 @@ construction, and the environment writes the targets. Use the bound layout
 for action size, channel order, previous-action observations, and symmetry.
 The step output contains the true successor
 observation, MDP outputs, optional physical snapshot, reward and ending flags.
-Implement action interfaces through the `ActionConfig` and `Action` ABCs and
-mark overridden methods with `@override`. Use separate action classes for
-different command semantics.
+Implement action interfaces through the `ActionConfig` and `Action` ABCs.
+Use separate action classes for different command semantics.
 
 The shared collector in [rollout.py](src/newrl/algos/rollout.py) assembles a
 TensorDict with batch size `[num_envs]` for each real transition.

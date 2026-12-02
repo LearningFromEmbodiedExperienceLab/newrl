@@ -1,7 +1,7 @@
 from tensordict import TensorDict
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from typing import ClassVar, Literal, Self, TYPE_CHECKING
+from typing import override, ClassVar, Literal, Self, TYPE_CHECKING
 
 import torch
 
@@ -291,6 +291,7 @@ class BodyPosition(_BodyObservation):
     def physical_fields(self) -> frozenset[tuple[str, str]]:
         return frozenset({(self.entity, "body_pose_w")})
 
+    @override
     def _initialize(self, scene: "Scene") -> Self:
         bound = super()._initialize(scene)
         (root,), _ = scene.entities[self.entity].find_bodies(self.root_body)
@@ -415,6 +416,7 @@ class DepthCameraObservation(_GridObservation):
 
     value_field: ClassVar[str] = "depth"
 
+    @override
     def symmetry_transform(self, scene: "Scene") -> SymmetryTransform:
         config = scene.sensors[self.sensor].config
         roll, _, yaw = config.rpy

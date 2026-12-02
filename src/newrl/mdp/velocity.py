@@ -1,6 +1,6 @@
 """Velocity tracking with task-owned command and physical reset sampling."""
 
-from typing import Self, TYPE_CHECKING
+from typing import override, Self, TYPE_CHECKING
 
 from dataclasses import dataclass, field
 
@@ -55,6 +55,7 @@ class VelocityMDP(MDP):
         if min(self.joint_position_noise, self.root_xy_noise, self.root_yaw_noise) < 0:
             raise ValueError("Reset noise amplitudes must be nonnegative")
 
+    @override
     def _initialize(self, scene: "Scene") -> Self:
         bound = super()._initialize(scene)
         robot = scene.entities[self.entity]
@@ -78,17 +79,20 @@ class VelocityMDP(MDP):
         return bound
 
     @property
+    @override
     def physical_fields(self) -> frozenset[tuple[str, str]] | None:
         fields = super().physical_fields
         if fields is None or not self.heading_probability:
             return fields
         return fields | {(self.entity, "body_pose_w")}
 
+    @override
     def visualizations(self) -> tuple["TaskVisualization", ...]:
         from newrl.visualizations.velocity import VelocityVectors
 
         return (*super().visualizations(), VelocityVectors(self.entity))
 
+    @override
     def initial_state(self, num_envs: int, action_dim: int, device: torch.device) -> TensorDict:
         mdp_state = super().initial_state(num_envs, action_dim, device)
         worlds = torch.arange(num_envs, device=device, dtype=torch.long).unsqueeze(-1)
@@ -113,12 +117,14 @@ class VelocityMDP(MDP):
         return mdp_state
 
     @property
+    @override
     def replay_fields(self) -> tuple[str, ...]:
         return (
             *super().replay_fields, "command_rng", "reset_rng",
             "command_steps_left", "velocity_command", "spawn_height", "heading_target", "heading_mode", "heading_gain",
         )
 
+    @override
     def prepare_reset(
         self,
         mdp_state: TensorDict,
@@ -157,6 +163,7 @@ class VelocityMDP(MDP):
         poses[self.entity] = pose
         return next_mdp_state, poses
 
+    @override
     def finalize_reset(
         self, physical_state: TensorDict, mdp_state: TensorDict, ids: torch.Tensor | slice,
     ) -> TensorDict:
@@ -167,6 +174,7 @@ class VelocityMDP(MDP):
             self._update_heading(physical_state, state, selected)
         return state
 
+    @override
     def _advance_task_state(
         self,
         physical_state: TensorDict,

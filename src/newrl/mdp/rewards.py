@@ -2,7 +2,7 @@ from tensordict import TensorDict
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from math import inf, isfinite
-from typing import ClassVar, Self, TYPE_CHECKING
+from typing import override, ClassVar, Self, TYPE_CHECKING
 
 import torch
 
@@ -106,6 +106,7 @@ class JointEnergy1(_JointTerm):
     """
 
     @property
+    @override
     def physical_fields(self) -> frozenset[tuple[str, str]]:
         return super().physical_fields | {(self.entity, "joint_torque")}
 
@@ -129,6 +130,7 @@ class JointAcc2(_JointTerm):
     def state_history(self) -> dict[str, EntityField]:
         return {"previous_joint_vel": EntityField(self.entity, "joint_vel")}
 
+    @override
     def _initialize(self, scene: "Scene") -> Self:
         if scene.control_dt <= 0:
             raise ValueError("control_dt must be positive")

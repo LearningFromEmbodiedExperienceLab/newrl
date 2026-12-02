@@ -218,8 +218,7 @@ The `ActionLayout` constructor calls `ActionConfig.build()` to resolve channels
 and set actuator modes on the robot templates before replication. After
 replication, the layout calls `Action._initialize(scene, outputs)` and supplies
 writable views for any declared joint outputs. Every action implements `process_action()`.
-Mark methods inherited from either action base class with `@override` when
-implementing or overriding them.
+Mark overriding methods with `@override` as in [AGENTS.md](../AGENTS.md).
 Actions that update at physics rate set `every_substep` and implement
 `apply_substep()`. Stateful actions expose their persistent tensors through
 `checkpoint_views()` and reset only the selected worlds.

@@ -7,7 +7,7 @@ from hashlib import sha256
 from math import ceil, isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Protocol
+from typing import override, Protocol
 
 import newton
 import numpy as np
@@ -105,6 +105,7 @@ def static_terrain_warp_mesh(
 
 @dataclass(frozen=True)
 class PlaneTerrainConfig(TerrainConfig):
+    @override
     def build(self, builder: newton.ModelBuilder) -> None:
         builder.add_ground_plane()
 
@@ -115,6 +116,7 @@ class MeshTerrainConfig(TerrainConfig):
 
     source: newton.Mesh | Path | str | Callable[[], newton.Mesh]
 
+    @override
     def build(self, builder: newton.ModelBuilder) -> Terrain:
         if isinstance(self.source, (str, Path)):
             meshes = load_meshes_from_file(
@@ -175,6 +177,7 @@ class ReconstructedTerrainConfig(TerrainConfig):
         if not 0 < self.min_normal_z <= 1:
             raise ValueError("Minimum support normal Z must be in (0, 1]")
 
+    @override
     def build(self, builder: newton.ModelBuilder) -> Terrain:
         if not self.directory:
             raise ValueError("Set the reconstructed terrain directory")
@@ -249,6 +252,7 @@ class FlatMeshTerrainConfig(TerrainConfig):
     size: float = 20.0
     thickness: float = 1.0
 
+    @override
     def build(self, builder: newton.ModelBuilder) -> Terrain:
         mesh = flat_ground_mesh(self.resolution, self.size, self.thickness)
         builder.add_shape_mesh(body=-1, mesh=mesh, label="ground_mesh")
@@ -321,6 +325,7 @@ class GeneratedTerrainConfig(TerrainConfig):
         ):
             raise ValueError("Border height must be finite and positive")
 
+    @override
     def build(self, builder: newton.ModelBuilder) -> Terrain:
         rng = np.random.default_rng(self.seed)
         anchors = []

@@ -1,5 +1,6 @@
 """Signed permutations for left–right reflection of flattened features."""
 
+from typing import override
 from collections.abc import Mapping, Sequence
 
 import torch
@@ -58,6 +59,7 @@ class SymmetryTransform(nn.Module):
             "signs", torch.tensor(signs, dtype=torch.int8), persistent=False
         )
 
+    @override
     def forward(self, values: torch.Tensor) -> torch.Tensor:
         return self.permute(values) * self.signs
 

@@ -29,7 +29,7 @@ removes the entropy bonus and the temperature update, as in the reference Qflex.
 import copy
 import math
 from dataclasses import dataclass
-from typing import ClassVar, Literal, TYPE_CHECKING
+from typing import override, ClassVar, Literal, TYPE_CHECKING
 
 import torch
 from tensordict import TensorDict
@@ -180,6 +180,7 @@ class Actor(nn.Module):
         nn.init.zeros_(self.head.weight)
         nn.init.zeros_(self.head.bias)
 
+    @override
     def forward(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         mean, raw = self.head(self.body(obs)).chunk(2, dim=-1)
         log_std = math.log(0.001) * (1 - torch.tanh(raw)) * 0.5
@@ -203,6 +204,7 @@ class Flow(nn.Module):
         nn.init.zeros_(self.head.weight)
         nn.init.zeros_(self.head.bias)
 
+    @override
     def forward(self, obs: torch.Tensor, action: torch.Tensor, time: torch.Tensor) -> torch.Tensor:
         return self.head(self.body(torch.cat((obs, action, time), dim=-1)))
 
@@ -235,6 +237,7 @@ class Critic(nn.Module):
                 nn.init.orthogonal_(net[-1].weight)
                 nn.init.zeros_(net[-1].bias)
 
+    @override
     def forward(self, obs: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
         inputs = torch.cat((obs, action), dim=-1)
         return torch.stack([

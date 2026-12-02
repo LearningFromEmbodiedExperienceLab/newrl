@@ -7,7 +7,7 @@ mean are marked ``_non_muon`` so a later Muon optimizer can leave them on AdamW.
 import math
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Literal
+from typing import override, Literal
 
 import torch
 import torch.nn as nn
@@ -65,6 +65,7 @@ class MLP(nn.Module):
                 layers.append(nn.LayerNorm(num_units[index + 1]))
         self.layers = nn.Sequential(*layers)
 
+    @override
     def forward(self, values: torch.Tensor) -> torch.Tensor:
         return self.layers(values)
 
@@ -93,6 +94,7 @@ class ResidualBlock(nn.Module):
         self.layers = nn.Sequential(nn.Linear(width, width), nn.SiLU(),
                                     nn.Linear(width, width), nn.SiLU())
 
+    @override
     def forward(self, values: torch.Tensor) -> torch.Tensor:
         return values + self.layers(self.norm(values))
 
@@ -120,6 +122,7 @@ class ResidualMLP(nn.Module):
                 nn.init.orthogonal_(module.weight)
                 nn.init.zeros_(module.bias)
 
+    @override
     def forward(self, values: torch.Tensor) -> torch.Tensor:
         return self.norm(self.blocks(self.input(values)))
 
@@ -221,5 +224,6 @@ class Value(nn.Module):
         nn.init.orthogonal_(self.head.weight, 1.0)
         nn.init.zeros_(self.head.bias)
 
+    @override
     def forward(self, observation: torch.Tensor) -> torch.Tensor:
         return self.head(self.backbone(observation))
