@@ -96,6 +96,22 @@ def play(cfg: PlayConfig) -> None:
             ))
             shown = now
 
+        def publish(*, jump: bool = False) -> None:
+            nonlocal marker_step
+            if viewer is None:
+                return
+            viewer.begin_frame(steps * env.control_dt, jump=jump)
+            if task_playback is not None and (marker_step != steps or jump):
+                task_playback.update()
+                marker_step = steps
+            viewer.log_state(env.state)
+            if viser_playback is not None:
+                viser_playback.update(env.state)
+            viewer.end_frame()
+
+        # The browser waits on this manifest. Publish the reset pose before the
+        # first control step, which compiles kernels before it can return.
+        publish()
         show(force=True)
         while (cfg.steps is None or steps < cfg.steps) and (
             viewer is None or viewer.is_running()
@@ -145,15 +161,7 @@ def play(cfg: PlayConfig) -> None:
                 carry[ids] = reset.select(*carry.keys())[ids]
                 resets += ids.numel()
                 show(force=True)
-            if viewer is not None:
-                viewer.begin_frame(steps * env.control_dt, jump=requested is not None)
-                if task_playback is not None and (marker_step != steps or ids is not None):
-                    task_playback.update()
-                    marker_step = steps
-                viewer.log_state(env.state)
-                if viser_playback is not None:
-                    viser_playback.update(env.state)
-                viewer.end_frame()
+            publish(jump=requested is not None)
             show()
         summary = f"worlds={env.num_envs} control_steps={steps} world_resets={resets}"
         if board is None:

@@ -3,6 +3,7 @@
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from itertools import combinations
 from pathlib import Path
 
 import newton
@@ -103,6 +104,8 @@ class RobotConfig:
     joint_mirror: dict[str, tuple[str, int]] = field(default_factory=dict)
     body_mirror: dict[str, tuple[str, int]] = field(default_factory=dict)
     wheels: tuple[RoundedWheel, ...] = ()
+    self_collision_groups: tuple[tuple[str, ...], ...] = ()
+    """Body-name patterns whose matched bodies may collide with one another."""
 
     def __post_init__(self) -> None:
         if self.actuators and any(
@@ -135,6 +138,34 @@ class RobotConfig:
             collapse_fixed_joints=False,
             enable_self_collisions=False,
         )
+        if self.self_collision_groups:
+            allowed = set()
+            for patterns in self.self_collision_groups:
+                bodies = resolve_scene_names(patterns, builder.body_label)
+                if len(bodies) < 2:
+                    raise ValueError("A self-collision group must match at least two bodies")
+                for first, second in combinations(bodies, 2):
+                    for shape_a in builder.body_shapes[first]:
+                        if not builder.shape_flags[shape_a] & newton.ShapeFlags.COLLIDE_SHAPES:
+                            continue
+                        for shape_b in builder.body_shapes[second]:
+                            if builder.shape_flags[shape_b] & newton.ShapeFlags.COLLIDE_SHAPES:
+                                allowed.add((min(shape_a, shape_b), max(shape_a, shape_b)))
+            filtered = {
+                tuple(sorted(pair)) for pair in builder.shape_collision_filter_pairs
+            }
+            # Explicit groups define the complete set of enabled body pairs,
+            # even if the USD articulation authored self-collision settings.
+            for first, second in combinations(range(builder.body_count), 2):
+                for shape_a in builder.body_shapes[first]:
+                    if not builder.shape_flags[shape_a] & newton.ShapeFlags.COLLIDE_SHAPES:
+                        continue
+                    for shape_b in builder.body_shapes[second]:
+                        if builder.shape_flags[shape_b] & newton.ShapeFlags.COLLIDE_SHAPES:
+                            pair = (min(shape_a, shape_b), max(shape_a, shape_b))
+                            if pair not in allowed:
+                                filtered.add(pair)
+            builder.shape_collision_filter_pairs = sorted(filtered - allowed)
         for wheel in self.wheels:
             wheel.apply(builder, mesh_segments=wheel_mesh_segments)
         joints = scalar_joints(builder)

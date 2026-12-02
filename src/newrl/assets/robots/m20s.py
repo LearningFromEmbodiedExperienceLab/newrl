@@ -65,6 +65,7 @@ def assetx_m20s() -> RobotConfig:
     bundle = cooked_robot("m20s", robot_model_dir())
     return RobotConfig(
         asset=cooked_usd(bundle),
+        self_collision_groups=((r"(fl|fr|hl|hr)_knee",),),
         wheels=(RoundedWheel((".*_wheel",), 0.090, 0.027),),
         position=(0.0, 0.0, 0.55),
         joint_position={

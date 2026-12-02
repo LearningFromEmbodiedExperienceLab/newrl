@@ -146,3 +146,23 @@ Before finishing a robot addition, verify that
 - For assetx recipes, a complete cached bundle is reused and an explicit
   rebuild applies recipe changes. Run `tests/test_assets.py` and
   `tests/test_robots.py` when changing these paths.
+## Selective self-collision
+
+`RobotConfig.self_collision_groups` enables collision between distinct bodies
+matched by each group of body-name patterns. Quadruped factories enable their
+four calf or shank links by default. Other pairs of robot bodies remain
+filtered. For example, a project can register a
+zero-argument factory that returns an AS2 with calf-to-calf contacts enabled:
+
+```python
+from dataclasses import replace
+from newrl.assets.robots import assetx_as2
+
+def as2_calf_contacts():
+    return replace(assetx_as2(), self_collision_groups=((r"(FL|FR|RL|RR)_calf",),))
+```
+
+These groups override USD collision filters for the selected pairs. Each
+group must match at least two bodies. Self-collision can increase contact and
+constraint counts, so validate solver capacity and trajectories for the
+target task before training.

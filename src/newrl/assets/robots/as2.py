@@ -54,6 +54,7 @@ def assetx_as2() -> RobotConfig:
     bundle = cooked_robot("as2", robot_model_dir())
     return RobotConfig(
         asset=cooked_usd(bundle),
+        self_collision_groups=((r"(FL|FR|RL|RR)_calf",),),
         position=(0.0, 0.0, 0.5),
         joint_position={
             ".*L_hip_joint": 0.1,

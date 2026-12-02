@@ -65,6 +65,7 @@ def assetx_as2w(*, wheel_geometry: Literal["rounded", "mesh", "sphere"] = "round
     bundle = cooked_robot(recipe, robot_model_dir())
     return RobotConfig(
         asset=cooked_usd(bundle),
+        self_collision_groups=((r"(FL|FR|RL|RR)_calf",),),
         wheels=(
             RoundedWheel(("[FR]L_foot",), 0.086, 0.026, 0.0546),
             RoundedWheel(("[FR]R_foot",), 0.086, 0.026, -0.0546),

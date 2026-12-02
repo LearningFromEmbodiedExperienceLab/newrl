@@ -14,6 +14,7 @@ def newton_anymal_c() -> RobotConfig:
         cfg = yaml.safe_load(file)
     return RobotConfig(
         asset=asset / "usd" / "anymal_c.usda",
+        self_collision_groups=((r"(LF|LH|RF|RH)_SHANK",),),
         position=(0.0, 0.0, 0.76),
         joint_position=tuple(cfg["mjw_joint_pos"]),
         stiffness=tuple(cfg["mjw_joint_stiffness"]),

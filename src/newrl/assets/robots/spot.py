@@ -152,6 +152,7 @@ def assetx_spot() -> RobotConfig:
     bundle = cooked_robot("spot", robot_model_dir())
     return RobotConfig(
         asset=cooked_usd(bundle),
+        self_collision_groups=((r"(fl|fr|hl|hr)_lleg",),),
         position=(0.0, 0.0, 0.60),
         joint_position={".*_hx": 0.0, ".*_hy": 1.04, ".*_kn": -1.8},
         actuators=_spot_leg_actuators(),
@@ -164,6 +165,7 @@ def assetx_spot_arm() -> RobotConfig:
     bundle = cooked_robot("spot_arm", robot_model_dir())
     return RobotConfig(
         asset=cooked_usd(bundle),
+        self_collision_groups=((r"(fl|fr|hl|hr)_lleg",),),
         position=(0.0, 0.0, 0.60),
         joint_position={
             ".*_hx": 0.0,
