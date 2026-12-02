@@ -56,6 +56,24 @@ class TiltTermination:
 
 
 @dataclass(frozen=True)
+class IllegalContact:
+    """End an episode when any configured body is loaded."""
+
+    sensor: str
+
+    @property
+    def physical_fields(self) -> frozenset[tuple[str, str]]:
+        return frozenset({(self.sensor, "loaded")})
+
+    def _initialize(self, scene: "Scene") -> Self:
+        scene.resolve_physical_fields(self.physical_fields)
+        return self
+
+    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
+        return physical_state[self.sensor, "loaded"].any(dim=-1, keepdim=True)
+
+
+@dataclass(frozen=True)
 class ClipEnd:
     """Truncate at the last reference frame without crossing clip boundaries."""
 

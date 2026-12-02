@@ -29,6 +29,7 @@ from .mdp.rewards import (
     Survival,
     ActionRate,
     FeetAirTime,
+    UndesiredContact,
     FootSlip,
     JointAcc2,
     JointEnergy1,
@@ -267,6 +268,7 @@ def AnymalLocomotion(
         actions={"position": JointPosition(scale=0.5)},
         base="base",
         feet=r"(LF|LH|RF|RH)_FOOT",
+        undesired_bodies=r"(LF|LH|RF|RH)_SHANK",
         history=history, contact_observation=contact_observation,
         foot_slip_weight=foot_slip_weight,
         **overrides,
@@ -283,6 +285,7 @@ def AnymalHikingTrack(*, history: int = 1, **overrides: Any) -> EnvironmentConfi
     mdp.rewards = {"tracking": RewardGroup({
         "progress": HikingProgress(weight=5.0),
         "action_rate": ActionRate(weight=0.01),
+        "undesired_contact": UndesiredContact("calves_ground", weight=1.0),
     })}
     mdp.terminations = {
         "fall_or_off_trail": HikingFailure(),
@@ -301,6 +304,7 @@ def AnymalHikingTrack(*, history: int = 1, **overrides: Any) -> EnvironmentConfi
                 ray_start_height=1.2, ray_length=4.0,
             ),
             "trail_clearance": HeightMapConfig(body="base", rows=1, cols=1, forward_offset=0.0),
+            "calves_ground": ContactSensorConfig("robot", r"(LF|LH|RF|RH)_SHANK"),
         },
     )
     options.update(overrides)
@@ -319,6 +323,7 @@ def SpotLocomotion(
         actions={"position": JointPosition(scale=0.5)},
         base="base_link",
         feet=".*_foot",
+        undesired_bodies=r"(fl|fr|hl|hr)_lleg",
         history=history, contact_observation=contact_observation,
         foot_slip_weight=foot_slip_weight,
         **overrides,
@@ -337,6 +342,7 @@ def AS2Locomotion(
         actions={"position": JointPosition(scale=0.4)},
         base="base_link",
         feet=".*_foot",
+        undesired_bodies=r"(FL|FR|RL|RR)_calf",
         history=history, contact_observation=contact_observation,
         foot_slip_weight=foot_slip_weight,
         **overrides,
@@ -356,7 +362,7 @@ def AS2WLocomotion(
     return _velocity_locomotion(
         assetx_as2w_sphere if sphere_wheels else assetx_as2w,
         actions=actions,
-        base="base_link", feet=r"(FL|FR|RL|RR)_foot",
+        base="base_link", feet=r"(FL|FR|RL|RR)_foot", undesired_bodies=r"(FL|FR|RL|RR)_calf",
         history=history, contact_observation=contact_observation, foot_slip_weight=None, **overrides,
     )
 
@@ -374,7 +380,7 @@ def M20SLocomotion(*, history: int = 1, contact_observation: bool  =  False, **o
     return _velocity_locomotion(
         assetx_m20s,
         actions=actions,
-        base="base_link", feet=r"(fl|fr|hl|hr)_wheel",
+        base="base_link", feet=r"(fl|fr|hl|hr)_wheel", undesired_bodies=r"(fl|fr|hl|hr)_knee",
         history=history, contact_observation=contact_observation, foot_slip_weight=None, **overrides,
     )
 
@@ -388,6 +394,7 @@ def _velocity_locomotion(
     history: int,
     contact_observation: bool,
     foot_slip_weight: float | None,
+    undesired_bodies: str | None = None,
     **overrides: Any,
 ) -> EnvironmentConfig:
     mdp = locomotion_mdp(VelocityMDP, base, history=history)
@@ -445,6 +452,8 @@ def _velocity_locomotion(
                 "joint_energy1": JointEnergy1(weight=0.0002),
                 # "joint_acc2": JointAcc2(weight=0.00001),
                 "joint_vel2": JointVel2(weight=0.0002),
+                **({"undesired_contact": UndesiredContact("calves_ground", weight=1.0)}
+                   if undesired_bodies is not None else {}),
                 **(
                     {
                         "feet_air_time": FeetAirTime(sensor="feet_ground", weight=0.2),
@@ -462,6 +471,8 @@ def _velocity_locomotion(
     sensors = {
         "feet_ground": ContactSensorConfig("robot", feet, track_air_time=True)
     }
+    if undesired_bodies is not None:
+        sensors["calves_ground"] = ContactSensorConfig("robot", undesired_bodies)
     defaults = {
         "robots": {"robot": robot},
         "mdp": mdp,

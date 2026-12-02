@@ -25,6 +25,21 @@ from newrl.mdp.rewards import (
 
 
 class MDPTests(unittest.TestCase):
+    def test_contact_penalty_and_termination(self):
+        from newrl.mdp.episode_ends import IllegalContact
+        from newrl.mdp.rewards import UndesiredContact
+
+        physical = TensorDict({"calves": {"loaded": torch.tensor([
+            [False, False, False, False], [True, False, True, False],
+        ])}}, [2])
+        state = TensorDict({}, [2])
+        penalty = UndesiredContact("calves", weight=0.5)
+        ending = IllegalContact("calves")
+        torch.testing.assert_close(penalty(physical, state), torch.tensor([[0.0], [-1.0]]))
+        torch.testing.assert_close(ending(physical, state), torch.tensor([[False], [True]]))
+        self.assertEqual(penalty.physical_fields, frozenset({("calves", "loaded")}))
+        self.assertEqual(ending.physical_fields, penalty.physical_fields)
+
     def test_velocity_independent_resampling_and_replay(self):
         from newrl.mdp.velocity import VelocityMDP
 

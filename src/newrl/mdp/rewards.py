@@ -223,6 +223,31 @@ class FootSlip:
 
 
 @dataclass(frozen=True)
+class UndesiredContact:
+    """Penalize each configured body loaded against the sensor's counterpart."""
+
+    sensor: str
+    weight: float
+    _num_bodies: int | None = runtime_field()
+
+    @property
+    def range(self) -> tuple[float, float]:
+        return _weighted_range(-self.weight, inf if self._num_bodies is None else self._num_bodies)
+
+    @property
+    def physical_fields(self) -> frozenset[tuple[str, str]]:
+        return frozenset({(self.sensor, "loaded")})
+
+    def _initialize(self, scene: "Scene") -> Self:
+        scene.resolve_physical_fields(self.physical_fields)
+        return replace(self, _num_bodies=scene.sensors[self.sensor].body_ids.shape[-1])
+
+    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
+        loaded = physical_state[self.sensor, "loaded"]
+        return -self.weight * loaded.sum(dim=-1, keepdim=True).float()
+
+
+@dataclass(frozen=True)
 class FeetAirTime:
     """Reward the number of feet with current air time strictly inside a range.
 

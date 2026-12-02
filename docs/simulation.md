@@ -181,6 +181,12 @@ air-time tracking.
 
 ## Randomization and wheeled robots
 
+Quadruped locomotion and hiking tasks penalize terrain contact on calf or
+shank links using `UndesiredContact`. The default cost is 1 per loaded link
+per control step, with the contact sensor's default 1 N load threshold.
+`IllegalContact` is available as an episode termination term for a named
+contact sensor and ends the episode if any monitored body is loaded.
+
 The `LocoFlat` tasks apply random horizontal pushes to the robot's base by
 default. Adjust the pulse settings under `task.perturbations.push`.
 
