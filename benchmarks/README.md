@@ -26,8 +26,11 @@ included in `solver_including_collision`. Warp pool peak usage and PyTorch
 peak allocated memory are measured independently in a fresh process per case.
 They are allocator metrics and do not represent total GPU memory usage.
 
-Use `--terrain mesh mixed`, `--collision newton newrl`, or `--num-envs 4096` to
-select cases. Use `--mesh-resolution` to set the grid cells per side and
+Use `--terrain mesh mixed hiking`, `--collision newton newrl`, or `--num-envs 4096` to
+select cases. `hiking` builds `AnymalHikingTrack` with its random spawns.
+Each case also reports terrain contacts per touching robot shape, MuJoCo
+contacts, constraint rows (`nefc`) and solver iterations per world, rows
+reaching `njmax`, and the newrl face-cache fallback rate. Use `--mesh-resolution` to set the grid cells per side and
 `--graph off` for eager throughput. A quick validation run can use
 `--num-envs 4 --steps 10 --warmup 4 --repeats 1`.
 

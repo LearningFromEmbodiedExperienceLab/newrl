@@ -1,5 +1,6 @@
 """Adapters for solver-specific stepping, reset, and checkpoint behavior."""
 
+import math
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Protocol, TYPE_CHECKING
@@ -144,6 +145,9 @@ class SteelSim:
             drive_mode="augmented",
             friction_anchor_beta=0.0,
             contact_warmstart=False,
+            contact_speculative_scale=config.contact_speculative_scale,
+            contact_gap_gate=config.contact_gap_gate,
+            contact_friction_gap_max=config.contact_friction_gap_max,
             update_mass_matrix_interval=1,
             deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else None,
         )
@@ -250,6 +254,14 @@ class MujocoSimConfig:
     ls_iterations: int = 40
     nconmax: int = 80
     njmax: int = 100
+    # Contact detection gap per shape, in meters, applied to every shape; a pair's
+    # band is the sum of both shapes' gaps. MuJoCo creates constraint rows only
+    # below the contact margin and collision runs every substep, so contacts in a
+    # wider band are inert but still detected, converted and processed. Newton's
+    # default (0.1 m, a 20 cm band) made hiking steps 1.7-1.8x slower; on rough
+    # meshes the inert candidates could also displace active contacts from the
+    # newrl manifold. None keeps the gaps from the assets.
+    contact_gap: float | None = 0.01
 
     def build(
         self,
@@ -276,6 +288,27 @@ class MujocoSimConfig:
 class SteelSimConfig:
     iterations: int = 12
     articulation_constraint_max: int = 128
+    # Steel builds speculative rows from contacts inside the gap, so the asset gaps
+    # matter for its dynamics. A float overrides every shape's gap, in meters.
+    contact_gap: float | None = None
+    # Fraction of a contact's positive gap it may close in one step; 0 removes the
+    # speculative allowance (penetration correction is unchanged).
+    contact_speculative_scale: float = 1.0
+    # Contacts whose gap [m] exceeds this get no rows; None solves every reported contact.
+    contact_gap_gate: float | None = None
+    # Contacts whose gap [m] exceeds this get a normal row only, without friction rows;
+    # None gives every contact friction rows.
+    contact_friction_gap_max: float | None = None
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.contact_speculative_scale) or self.contact_speculative_scale < 0:
+            raise ValueError("contact_speculative_scale must be finite and nonnegative")
+        if self.contact_gap_gate is not None and (
+            not math.isfinite(self.contact_gap_gate) or self.contact_gap_gate < 0
+        ):
+            raise ValueError("contact_gap_gate must be finite and nonnegative")
+        if self.contact_friction_gap_max is not None and math.isnan(self.contact_friction_gap_max):
+            raise ValueError("contact_friction_gap_max must not be NaN")
 
     def build(
         self,

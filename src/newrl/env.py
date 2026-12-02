@@ -1,5 +1,6 @@
 """Batched Newton environment with explicit reset and true successor states."""
 
+import math
 from contextlib import nullcontext, AbstractContextManager
 from collections.abc import Callable
 
@@ -49,6 +50,11 @@ class _EnvironmentCore:
         self.output_mdp_fields = tuple(
             dict.fromkeys(("episode_step", *config.output_mdp_fields))
         )
+        # The solver decides whether contacts inside the gap matter; see its contact_gap.
+        if config.solver.contact_gap is not None:
+            if not math.isfinite(config.solver.contact_gap) or config.solver.contact_gap < 0:
+                raise ValueError("contact_gap must be finite and nonnegative")
+            self.model.shape_gap.fill_(config.solver.contact_gap)
         self.collision = config.collision.build(self.scene, deterministic=config.deterministic)
         contacts = self.collision.contacts() if self.collision is not None else None
         self._solver = config.solver.build(

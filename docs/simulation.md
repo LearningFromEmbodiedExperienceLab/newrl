@@ -353,6 +353,61 @@ Warp converts them into contact parameters for each robot–terrain pair.
 Builder-callback terrains use the same defaults and may override them on the
 builder.
 
+### Contact detection gap
+
+Every shape has a detection gap, and a pair reports contacts within the sum of
+both gaps. `task.solver.contact_gap` sets every shape's gap after the scene is
+built. MuJoCo (`0.01` m by default, a 2 cm band) creates constraint rows only
+below the contact margin, and collision refreshes every substep, so contacts
+farther out are inert. They are still detected, converted and processed,
+however. With Newton's default gap (0.1 m, a 20 cm band), the ANYmal feet and
+shanks reported every terrain face within 20 cm. Feet received 4–9 contacts
+each on meshes versus one on the analytic plane. MuJoCo contacts per world
+dropped from 15–58 to 4–9 with the narrow band. Constraint rows, solver
+iterations and dynamics were unchanged: trajectories matched to float rounding.
+
+Graph-captured step time, 4096 ANYmal worlds, small open-loop actions, MuJoCo
+Warp (`scripts/benchmark_environments.py --suite collision --terrain plane mesh hiking`):
+
+| Terrain | Detector | 20 cm band | 2 cm band |
+| --- | --- | --- | --- |
+| Analytic plane | newton | 7.1 ms | 7.0 ms |
+| Flat mesh | newton | 20.8 ms | 8.8 ms |
+| Flat mesh | newrl | 16.3 ms | 7.4 ms |
+| Hiking trail | newton | 15.3 ms | 9.2 ms |
+| Hiking trail | newrl | 12.5 ms | 6.9 ms |
+
+The narrow band also keeps inert candidates from displacing active contacts in
+the newrl manifold on rough meshes. `AnymalHikingTrack` uses
+`task.collision=newrl` by default.
+
+For Steel the gap band is physics, not just cost. Every reported contact
+becomes rows: with point friction, one normal row and two friction rows. A
+contact with positive separation φ may close only
+`contact_speculative_scale · φ / sim_dt` per step, which prevents penetration
+before it happens. `task.solver=steel` therefore keeps the asset gaps
+(`contact_gap=None`) unless you set one. Choose a Steel gap from the task's
+speeds rather than by trial: the pair band (twice the per-shape gap) should
+cover the largest closing displacement per substep, `v_close · sim_dt`, plus
+slack. For ANYmal at `sim_dt=0.005` s with feet closing at up to about 3 m/s,
+that is about 1.5 cm, so `task.solver.contact_gap=0.015` gives a 3 cm band.
+Faster tasks or longer substeps need more.
+
+`SteelSimConfig` also passes Steel's row-gating options through. The
+defaults match Steel's and leave the physics unchanged:
+
+- `contact_friction_gap_max`: contacts whose gap exceeds it get a normal row
+  only; friction engages on touch. `0.0` cuts speculative contacts from three
+  rows to one.
+- `contact_gap_gate`: contacts whose gap exceeds it get no rows, so the
+  reporting band can stay wide for sensors while only the near part is solved.
+- `contact_speculative_scale`: fraction of a positive gap a contact may close
+  in one step; `0` removes the speculative allowance.
+
+These settings have not been swept on the benchmark yet. Validate a new
+setting with the checks in the
+[solver and collision tuning skill](../skills/tune-solver-collision/SKILL.md).
+
 On static meshes where at least 10% of faces touch a coplanar internal
 feature, rounded wheels use exact face witnesses for shallow contacts and
 Newton's convex query for exposed edges, vertices, and deep overlap. This

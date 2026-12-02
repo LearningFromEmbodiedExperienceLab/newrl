@@ -300,3 +300,49 @@ class CollisionPresetTests(unittest.TestCase):
         action = torch.zeros(1, env.action_dim, device=env.device)
         from tensordict import TensorDict
         env.step(TensorDict({"action": action}, [1]))
+
+    def test_solver_contact_gap(self):
+        from dataclasses import replace
+        from newrl.configs import AnymalLocomotion
+        from newrl.env import StatefulEnvironment
+        from newrl.solver_adapters import MujocoSimConfig, SteelSimConfig
+
+        # MuJoCo only builds rows below the margin, so a narrow detection gap is applied to every shape.
+        env = StatefulEnvironment(AnymalLocomotion(num_envs=1, graph_capture=False))
+        self.assertTrue(np.allclose(env.model.shape_gap.numpy(), MujocoSimConfig().contact_gap))
+        # Steel consumes speculative contacts, so it keeps the asset gaps by default.
+        steel = StatefulEnvironment(AnymalLocomotion(num_envs=1, graph_capture=False, solver=SteelSimConfig()))
+        self.assertGreater(float(steel.model.shape_gap.numpy().min()), MujocoSimConfig().contact_gap)
+        with self.assertRaisesRegex(ValueError, "contact_gap"):
+            StatefulEnvironment(AnymalLocomotion(
+                num_envs=1, graph_capture=False, solver=replace(MujocoSimConfig(), contact_gap=-1.0),
+            ))
+
+    def test_steel_contact_row_options_reach_the_solver(self):
+        from tensordict import TensorDict
+        from newrl.commands.train import TrainConfig
+        from newrl.configs import AnymalLocomotion
+        from newrl.env import StatefulEnvironment
+        from newrl.solver_adapters import SteelSimConfig
+        from newrl.utils.config import resolve
+
+        cfg = resolve(TrainConfig, [
+            "task=AnymalLocoFlat", "algo=ppo", "task.solver=steel", "task.solver.contact_gap=0.015",
+            "task.solver.contact_gap_gate=0.01", "task.solver.contact_friction_gap_max=0.0",
+            "task.solver.contact_speculative_scale=0.5",
+        ])
+        env = StatefulEnvironment(AnymalLocomotion(num_envs=1, graph_capture=False, solver=cfg.task.solver))
+        steel = env._solver.solver
+        self.assertEqual(
+            (steel.contact_speculative_scale, steel.contact_gap_gate, steel.contact_friction_gap_max),
+            (0.5, 0.01, 0.0),
+        )
+        self.assertTrue(np.allclose(env.model.shape_gap.numpy(), 0.015))
+        env.reset()
+        env.step(TensorDict({"action": torch.zeros(1, env.action_dim, device=env.device)}, [1]))
+        for bad in (
+            {"contact_speculative_scale": -1.0}, {"contact_gap_gate": float("inf")},
+            {"contact_friction_gap_max": float("nan")},
+        ):
+            with self.assertRaises(ValueError):
+                SteelSimConfig(**bad)

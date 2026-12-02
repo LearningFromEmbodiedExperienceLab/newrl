@@ -54,7 +54,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("state-api", "collision"), default="state-api")
     parser.add_argument("--num-envs", type=int, nargs="+")
-    parser.add_argument("--terrain", choices=("plane", "mesh", "mixed"), nargs="+")
+    parser.add_argument("--terrain", choices=("plane", "mesh", "mixed", "hiking"), nargs="+")
     parser.add_argument("--collision", choices=("newton", "mujoco", "newrl"), nargs="+")
     parser.add_argument("--mesh-resolution", type=int)
     parser.add_argument("--device", default="cuda:0")

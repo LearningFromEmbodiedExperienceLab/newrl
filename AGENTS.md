@@ -226,7 +226,12 @@ next/
   its per-world checkpoints remain replayable. Its actuator torque is
   reconstructed from the final substep's implicit drive dynamics.
   `EnvironmentConfig.solver` is a backend-specific solver config; choose a
-  registered config with `task.solver=mujoco` or `task.solver=steel`.
+  registered config with `task.solver=mujoco` or `task.solver=steel`. Its
+  `contact_gap` sets every shape's detection gap. MuJoCo defaults to a narrow
+  0.01 m because contacts beyond the margin are inert; Steel keeps asset gaps
+  for its speculative rows. Follow the
+  [solver and collision tuning skill](skills/tune-solver-collision/SKILL.md)
+  when changing solver, gap, capacity, or collision settings.
 - Terrain contact sensors bind named robot bodies and terrain shape IDs at
   initialization. The physical read plan enables solved-force export on the
   final physics substep when needed. Sensor fields are `force_w` (net force in
