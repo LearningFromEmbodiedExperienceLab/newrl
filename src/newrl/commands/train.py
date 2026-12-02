@@ -191,7 +191,16 @@ def train(cfg: TrainConfig) -> None:
         _train(cfg)
 
 
-def _status_rows(cfg: TrainConfig, env: StatefulEnvironment, metrics: dict, *, iteration: int, frames: int, eta: str) -> list[str]:
+def _status_rows(
+    cfg: TrainConfig,
+    env: StatefulEnvironment,
+    metrics: dict,
+    *,
+    iteration: int,
+    frames: int,
+    eta: str,
+    wandb_path: str | None = None,
+) -> list[str]:
     if "train/return" in metrics:
         score = f"return {metrics['train/return']:.2f}"
     else:
@@ -206,7 +215,7 @@ def _status_rows(cfg: TrainConfig, env: StatefulEnvironment, metrics: dict, *, i
             ranked.append((abs(float(weight)), name, metrics[key]))
     ranked.sort(reverse=True)
     terms = "   ".join(f"{name} {value:.2f}" for _, name, value in ranked[:3])
-    return [
+    rows = [
         f"{cfg.task.name}   iter {iteration + 1}/{cfg.iterations}   ETA {eta}",
         (
             f"rollout {format_rate(metrics['performance/rollout_fps'])}"
@@ -215,6 +224,9 @@ def _status_rows(cfg: TrainConfig, env: StatefulEnvironment, metrics: dict, *, i
         ),
         f"{score}   {terms}".rstrip(),
     ]
+    if wandb_path:
+        rows.append(f"wandb  {wandb_path}")
+    return rows
 
 
 def _train(cfg: TrainConfig) -> None:
@@ -357,6 +369,7 @@ def _train(cfg: TrainConfig) -> None:
             if primary and board is not None:
                 board.update(_status_rows(
                     cfg, env, metrics, iteration=iteration, frames=frames, eta=eta,
+                    wandb_path=None if logger is None else logger.path,
                 ))
             elif primary:
                 summary = " ".join(f"{key}={value:.4f}" for key, value in metrics.items())

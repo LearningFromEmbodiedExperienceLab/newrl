@@ -39,6 +39,11 @@ class _EnvironmentCore:
         self.model = self.scene.model
         self.device = torch.device(wp.device_to_torch(self.model.device))
         with self._stream():
+            # Bind against nominal model parameters before domain randomization.
+            self.perturbations = {
+                name: perturbation.bind(self.scene, name)
+                for name, perturbation in config.perturbations.items()
+            }
             self.mdp = self.scene._initialize(mdp if mdp is not None else config.mdp)
         self.output_mdp_fields = tuple(
             dict.fromkeys(("episode_step", *config.output_mdp_fields))
@@ -140,6 +145,8 @@ class _EnvironmentCore:
                 if self.collision is not None:
                     self.collision.collide(state, self.contacts)
             with self._profile_stage("solver") if profile else nullcontext():
+                for perturbation in self.perturbations.values():
+                    perturbation.apply_substep(state)
                 self._solver.step(
                     state,
                     state_next,
@@ -205,6 +212,8 @@ class _EnvironmentCore:
         self,
         env_ids: torch.Tensor | None,
         mdp_state: TensorDict | None,
+        *,
+        restart_perturbations: bool = False,
     ) -> tuple[TensorDict, TensorDict]:
         if env_ids is not None and mdp_state is None:
             raise ValueError("A selective reset requires the previous MDP state")
@@ -218,6 +227,8 @@ class _EnvironmentCore:
                 self.num_envs, self.action_dim, self.device
             )
         next_mdp_state, poses = self.mdp.prepare_reset(mdp_state, ids)
+        for perturbation in self.perturbations.values():
+            perturbation.reset(ids, restart=restart_perturbations)
         mask = torch.zeros(self.num_envs + 1, dtype=torch.bool, device=self.device)
         mask[:-1][ids] = True
         self._solver.reset(self.state, ids, mask)
@@ -268,9 +279,14 @@ class _EnvironmentCore:
             )
         if self.config.sim_dt != self.scene.sim_dt:
             raise ValueError("Changing sim_dt requires rebuilding the environment")
+        if self.perturbations and self.config.substeps * self.config.sim_dt != self.control_dt:
+            raise ValueError("Changing control_dt with perturbations requires rebuilding the environment")
         with self._profile_stage("action"):
             action = action.to(device=self.device, dtype=torch.float32).clone()
             self.scene.actions.process_actions(action)
+        for perturbation in self.perturbations.values():
+            with self._profile_stage("perturbation"):
+                perturbation.begin_step(self.state)
         self._advance()
         self._sample_cameras()
         with self._profile_stage("state_read"):
@@ -318,6 +334,11 @@ class _EnvironmentCore:
                 for name, value in randomization.values.items()
             })
         views.update(self.scene.checkpoint_views())
+        for name, perturbation in self.perturbations.items():
+            views.update({
+                f"perturbation:{name}:{field}": value
+                for field, value in perturbation.checkpoint_views().items()
+            })
         return views
 
     def _snapshot(self) -> TensorDict:
@@ -434,12 +455,15 @@ class StatelessEnvironment(_EnvironmentCore):
             raise ValueError("A selective reset requires both input checkpoints")
         with self._stream():
             if env_ids is not None or (
-                sim_state is not None and self.scene.randomization is not None
+                sim_state is not None
+                and (self.scene.randomization is not None or self.perturbations)
             ):
                 with self._profile_stage("checkpoint_restore"):
                     self._restore(sim_state)
             with self._profile_stage("reset"):
-                next_mdp_state, transition = self._reset(env_ids, mdp_state)
+                next_mdp_state, transition = self._reset(
+                    env_ids, mdp_state, restart_perturbations=sim_state is None,
+                )
             with self._profile_stage("checkpoint_snapshot"):
                 snapshot = self._snapshot()
             return snapshot, next_mdp_state, transition

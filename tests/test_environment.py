@@ -23,6 +23,7 @@ from newrl.mdp.actions import (
 from newrl.mdp.base import MDP, ObservationGroup
 from newrl.mdp.episode_ends import Timeout
 from newrl.mdp.observations import previous_action
+from newrl.perturbations import RandomForcePulse
 from newrl.solver_adapters import MujocoSimConfig, SteelSimConfig
 from newrl.steel import reconstruct_augmented_drive_torque
 from newrl.terrains import FlatMeshTerrainConfig, PlaneTerrainConfig
@@ -36,6 +37,37 @@ def _reward_term(env, transition, group, term):
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class EnvironmentTests(unittest.TestCase):
+    def test_force_pulses_replay_with_capture_and_selective_reset(self):
+        for solver in (MujocoSimConfig(), SteelSimConfig()):
+            with self.subTest(solver=type(solver).__name__):
+                config = AnymalLocomotion(
+                    num_envs=2, substeps=3, deterministic=True, graph_capture=False,
+                    solver=solver, perturbations={"push": RandomForcePulse(
+                        wait_s=(0.01, 0.01), duration_s=(0.2, 0.2),
+                    )},
+                )
+                eager = StatelessEnvironment(config)
+                captured = StatelessEnvironment(replace(config, graph_capture=True))
+                sim, mdp, _ = eager.reset()
+                inputs = TensorDict({"action": torch.zeros(2, eager.action_dim, device=eager.device)}, [2])
+                for _ in range(5):
+                    expected = eager.step(sim, mdp, inputs)
+                    actual = captured.step(sim, mdp, inputs)
+                    torch.testing.assert_close(actual, expected, atol=2e-4, rtol=2e-4)
+                    sim, mdp, _ = expected
+                force_key = "perturbation:push:force"
+                self.assertTrue((sim[force_key].norm(dim=-1) > 0).all())
+                ids = torch.tensor([0], device=eager.device)
+                reset, _, _ = captured.reset(sim, mdp, env_ids=ids)
+                torch.testing.assert_close(reset[force_key][0], torch.zeros_like(reset[force_key][0]))
+                for key in sim.keys():
+                    if key.startswith("perturbation:"):
+                        torch.testing.assert_close(reset[key][1], sim[key][1])
+                torch.testing.assert_close(
+                    captured.step(sim, mdp, inputs), eager.step(sim, mdp, inputs),
+                    atol=2e-4, rtol=2e-4,
+                )
+
     def test_reset_finalization_reads_spawned_physics(self):
         from unittest.mock import patch
         cfg = AnymalLocomotion(num_envs=2, graph_capture=False)

@@ -44,6 +44,7 @@ from .mdp.episode_ends import ClipEnd, TrackingDeviation
 from .mdp.observations import ReferenceMotion
 from .mdp.rewards import JointLimit, TrackBodyMotion
 from .randomization import BodyMassScale, DomainRandomizationConfig, JointGainScale, ShapeFriction
+from .perturbations import PerturbationConfig, RandomForcePulse
 from .assets.robots import (
     RobotConfig, assetx_as2, assetx_as2w, assetx_as2w_sphere,
     assetx_m20s, assetx_spot, newton_anymal_c,
@@ -93,6 +94,7 @@ class EnvironmentConfig:
     collision: str = "newton"
     sensors: dict[str, SensorConfig] = field(default_factory=dict)
     randomization: DomainRandomizationConfig | None = None
+    perturbations: dict[str, PerturbationConfig] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.collision not in ("newton", "mujoco", "newrl"):
@@ -466,6 +468,7 @@ def _velocity_locomotion(
         "robots": {"robot": robot},
         "mdp": mdp,
         "sensors": sensors | overrides.pop("sensors", {}),
+        "perturbations": {"push": RandomForcePulse(body=base)},
     }
     return EnvironmentConfig(**(defaults | overrides))
 

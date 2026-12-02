@@ -147,6 +147,36 @@ air-time tracking.
 
 ## Randomization and wheeled robots
 
+The `LocoFlat` tasks apply random horizontal pushes to the robot's base by
+default. Adjust the pulse settings under `task.perturbations.push`.
+
+```sh
+newrl train task=AnymalLocoFlat algo=ppo 'task.perturbations.push.acceleration=(0.5,1.5)'
+```
+
+Each world waits 2–5 seconds after reset and between pulses. A pulse lasts
+0.10–0.20 seconds. Each pulse picks a point on the target link from eight
+points estimated using its collision bounds. Set `contact_points` to provide
+explicit link-local XYZ positions in meters. The force points horizontally
+inward at onset with up to 30 degrees of variation, set by
+`direction_spread_deg`. Its world direction stays fixed during the pulse.
+The link-local point moves with the link, so the torque about its center of
+mass is recomputed every physics substep. The force magnitude is the nominal
+total mass of the target entity times a sampled acceleration of 1–3 m/s².
+Set `wait_s`, `duration_s`, `acceleration`, or `seed` under
+`task.perturbations.push` to change those defaults. Sampled times round up to
+whole control steps.
+
+In Python, pass `perturbations={}` to a task factory for an unperturbed
+rollout, or supply a custom mapping such as
+`perturbations={"push": RandomForcePulse(body="trunk")}`.
+Named sources have separate per-world RNG state and their forces add together.
+Simulator checkpoints preserve the schedules, active forces, and contact points for replay.
+In the browser viewer, the **Applied force (push)** overlay points toward the
+contact point during a pulse. Arrow length scales with the equivalent acceleration.
+The policy and the SuperMimic world model both receive their usual inputs,
+with no force channel.
+
 Velocity locomotion samples XY and yaw commands on reset. Every `hold_steps`
 afterward, it independently refreshes XY and yaw with probabilities
 `xy_resample_probability` and `yaw_resample_probability` (both default to 0.5).

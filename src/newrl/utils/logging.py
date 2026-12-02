@@ -92,6 +92,11 @@ class RunLogger:
     def name(self) -> str | None:
         return None if self._run is None else str(self._run.name)
 
+    @property
+    def path(self) -> str | None:
+        """``entity/project/run_id`` for an active W&B run."""
+        return None if self._run is None else self._run.path
+
     def log(self, metrics: dict[str, float], step: int) -> None:
         if self._run is None:
             return

@@ -2,8 +2,9 @@
 
 ## Logging, checkpoints, and distributed runs
 
-The terminal shows a three-line status board: iteration and ETA, rollout rate
-and update time, and return plus the highest-weighted reward terms. Checkpoint
+The terminal shows a status board: iteration and ETA, rollout rate
+and update time, return plus the highest-weighted reward terms, and the W&B
+run path `entity/project/run_id` when logging is enabled. Checkpoint
 saves print above it. Set `status=false` to restore the full one-line metric
 log and Warp's per-kernel load messages. The same switch applies to `newrl play`
 and `newrl play-timeline`.

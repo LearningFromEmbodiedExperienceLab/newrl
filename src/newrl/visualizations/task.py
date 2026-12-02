@@ -42,6 +42,11 @@ class TaskVisualizationPlayback:
     def __init__(self, env: StatefulEnvironment, viewer: BrowserViewer) -> None:
         self.env = env
         self.viewer = viewer
+        self.perturbation_markers = tuple(
+            overlay
+            for name, source in env.perturbations.items()
+            for overlay in source.visualizations(name)
+        )
         components = list(env.mdp.visualizations())
         active_sensors = set(env.scene.physical_read_plan) | set(env.scene.cameras)
         with env._stream():
@@ -76,18 +81,23 @@ class TaskVisualizationPlayback:
                     self.ghosts.add(marker.name)
                 else:
                     self.viewer.add_marker(marker)
+        for marker, _ in self.perturbation_markers:
+            self.viewer.add_marker(marker)
 
     def update(self) -> None:
-        if not self.components:
+        if not self.components and not self.perturbation_markers:
             return
         env = self.env
         with env._stream():
-            physical = env.scene.read(env.state, env.observables, field_plan=self.field_plan)
-            for term in self.components:
-                for name, sample in term.sample(physical, env.mdp_state.select(*term.mdp_fields)).items():
-                    if isinstance(sample, tuple):
-                        self.viewer.set_marker_points(name, *sample)
-                    elif name in self.ghosts:
-                        self.viewer.set_ghost_poses(name, sample)
-                    else:
-                        self.viewer.set_marker_vectors(name, sample)
+            if self.components:
+                physical = env.scene.read(env.state, env.observables, field_plan=self.field_plan)
+                for term in self.components:
+                    for name, sample in term.sample(physical, env.mdp_state.select(*term.mdp_fields)).items():
+                        if isinstance(sample, tuple):
+                            self.viewer.set_marker_points(name, *sample)
+                        elif name in self.ghosts:
+                            self.viewer.set_ghost_poses(name, sample)
+                        else:
+                            self.viewer.set_marker_vectors(name, sample)
+            for marker, sample in self.perturbation_markers:
+                self.viewer.set_marker_vectors(marker.name, sample(env.state))
