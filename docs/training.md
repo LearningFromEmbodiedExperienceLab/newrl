@@ -77,13 +77,26 @@ and Qflex's action ascent maximize the sum over all heads, the soft value.
 and the `explore/*` gains cover task heads only. The entropy head is logged as
 `critic/entropy_value_mean` in the critic's own units; the bonus is not a
 reward, so no reward scale applies. The C51 support (`algo.v_range`) bounds
-this head as well. Replay stores raw rewards. Training scales
-each group by the SuperMimic return-std normalizer (MDP positive term bounds
-as the max-return safeguard), then by `1 - gamma`. Set
-`algo.normalize_reward=false` to skip the return-std scale. Logged values
-(`critic/value_mean`, `critic/value_terminated`, prior advantages) undo the
-return-std scale and keep the `1 - gamma` factor: they read as discounted
-average raw reward per step, comparable across runs and with Qflex. Configure the
+this head as well. Replay stores raw rewards. The critic learns them divided by a
+per-group divisor `D`, logged as `reward/scale`:
+
+- With `algo.normalize_reward=true` (default), `D` is the SuperMimic
+  return-std normalizer, with the MDP's positive term bounds as the max-return
+  safeguard. Task heads then predict about `E[discounted return] / std`,
+  roughly 1 to 5, which fills the default C51 support `v_range=(-0.5, 5)`.
+- With `false`, `D = 1 / (1 - gamma)`, the effective-horizon scaling.
+
+Logged values (`critic/value_mean`, `critic/value_terminated`, prior
+advantages, `nstep_bias`) are `Q * D * (1 - gamma)`. They read as discounted
+average raw reward per step in both modes, comparable across runs and with
+Qflex.
+
+**Be careful with these scales.** Never combine the return-std division with an
+extra `1 - gamma` factor. Earlier versions did, which made values about 100×
+too small. The C51 distribution collapsed onto the two atoms around zero, and
+the entropy bonus, which is added in critic units, dominated Q, driving `alpha`
+down by orders of magnitude. When you change reward scaling, recheck `v_range`,
+`alpha_init` and `critic/value_mean`. Configure the
 categorical support with `algo.v_range` and `algo.num_atoms`. Replay stores
 `algo.buffer_steps` control steps per world and samples windows of
 `algo.n_steps` transitions.
@@ -131,8 +144,8 @@ adapts:
 Both log `actor/entropy_gap`, the per-dimension gap. A useful reference for
 `alpha_init`: the temperature settles near `alpha* = 2c/sqrt(action_dim)`, where
 `c` is the critic's noise cost `Q(mean) - E Q(sample)` at the target std, in
-normalized critic units. On G1LocoFlat this was about 3e-6, three orders of
-magnitude below the default `alpha_init`.
+critic units. On G1LocoFlat it was about 3e-6, but that measurement predates the scale
+fix above, which made critic values about 100× larger. Expect `alpha*` near 3e-4 now.
 
 Set `algo.muon=true` to use Muon for hidden weight matrices in both the actor
 and critic, with AdamW for input/output weights, biases, and normalization.

@@ -75,7 +75,7 @@ class EnvironmentConfig:
     sim_dt: float = 0.005
     substeps: int = 4
     solver: MujocoSimConfig | SteelSimConfig = field(default_factory=MujocoSimConfig)
-    ground_stiffness: float = 1.0e3
+    ground_stiffness: float = 1.0e3 # TODO: does not belong here?
     ground_damping: float = 1.0e2
     graph_capture: bool = True
     deterministic: bool = False

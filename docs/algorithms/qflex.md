@@ -42,7 +42,8 @@ recovered about half of the direct ascent's gain.
 ## Algorithm
 
 1. **Critic:** SAC's C51 ensemble with target networks, n-step returns, per-group
-   return-std reward normalization times `1 - gamma`, and an entropy-regularized
+   return-std reward normalization (critic rewards are `r / std`; see the scale
+   note in [training](../training.md)), and an entropy-regularized
    Bellman target from the target-actor Gaussian.
 2. **Gaussian actor:** SAC's actor loss, temperature and soft mean bound.
 3. **Ascent target:** start from the actor-loss sample `a0` and take
@@ -69,7 +70,7 @@ recovered about half of the direct ascent's gain.
 | Ascent critic | Previous-update parameter snapshot | Online critic with parameters held out |
 | Euler grid | Right endpoints `1/N..1`, velocity clipped to `[-N, N]` | Left endpoints `0..(N-1)/N`, no velocity clipping |
 | Action bounds | Clip to `[-1, 1]` | None; SAC's soft mean bound, and flow displacement is limited by the ascent cap |
-| Rewards and inputs | Raw rewards, `reward_scale` multiplier | SAC's normalization and value logging (raw reward times `1 - gamma`) |
+| Rewards and inputs | Raw rewards, `reward_scale` multiplier | SAC's normalization (`r / std` in the critic) and value logging (raw reward times `1 - gamma`) |
 | Optimizer | Adam, betas `(0.5, 0.999)`, lr 3e-4 | SAC's AdamW or Muon, lr 5e-4, gradient clipping |
 | Defaults | 20 ascent and 20 Euler steps | 10 and 10; step size 0.1, displacement cap 1.0 |
 | Executed action | Flow transport | `exploration`: flow transport, direct ascent, or the Gaussian sample |

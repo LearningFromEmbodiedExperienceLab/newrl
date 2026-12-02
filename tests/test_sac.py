@@ -29,8 +29,8 @@ class SACCriticTests(unittest.TestCase):
                         policy_obs_keys=("obs",), critic_obs_keys=("obs",),
                         batch_size=4, n_steps=1, num_critics=1, gamma=0.5)
         learner = SAC(cfg, 1, 1, 1, ("reward",), 1, reward_bounds=(2.0,))
-        learner.return_norm[0].update(torch.full((2, 16, 1), 4.0), torch.zeros(2, 16, 1, dtype=torch.bool))
-        scale = learner.return_norm[0].scale()
+        learner.return_norm.update(torch.full((2, 16, 1), 4.0), torch.zeros(2, 16, 1, dtype=torch.bool))
+        scale = learner.return_norm.scale()[0]
         self.assertGreater(float(scale), 1.0)
         obs = torch.zeros(4, 1, 1)
         batch = TensorDict({
@@ -46,6 +46,15 @@ class SACCriticTests(unittest.TestCase):
         }, batch_size=[4, 1])
         metrics = learner._update_critic_batch(batch)
         torch.testing.assert_close(metrics["reward/scale"], scale)
+        # Normalized critic rewards are r / std only, with no extra 1 - gamma factor.
+        batch["next", "terminated"] = batch["next", "done"] = torch.ones(4, 1, 1, dtype=torch.bool)
+        with torch.no_grad():
+            prediction = learner.critic(obs[:, 0], batch["action"][:, 0])[..., 0]
+            expected = (prediction - torch.stack((1 / scale, torch.zeros(())))).square().sum((-1, -2)).mean()
+        torch.testing.assert_close(learner._update_critic_batch(batch)["critic/loss"], expected)
+        # Without normalization the divisor is the effective horizon, 1 / (1 - gamma).
+        plain = SAC(replace(cfg, normalize_reward=False), 1, 1, 1, ("reward",), 1)
+        torch.testing.assert_close(plain._reward_divisor(), torch.tensor([2.]))
 
     def test_muon_partition_and_checkpoint(self):
         cfg = SACConfig(muon=True, critic="scalar", actor_hidden=(8, 8), critic_hidden=(8, 8))
@@ -171,7 +180,7 @@ class SACCriticTests(unittest.TestCase):
     def test_critic_value_terminated_uses_first_step_mask(self):
         cfg = SACConfig(critic="scalar", actor_hidden=(8,), critic_hidden=(8,),
                         policy_obs_keys=("obs",), critic_obs_keys=("obs",),
-                        batch_size=4, n_steps=1, num_critics=2)
+                        batch_size=4, n_steps=1, num_critics=2, normalize_reward=False)
         learner = SAC(cfg, 1, 1, 1, ("reward",), 1)
         terminated = torch.tensor([False, True, False, True]).reshape(4, 1, 1)
         obs = torch.linspace(0, 3, 4).reshape(4, 1, 1)
@@ -191,7 +200,7 @@ class SACCriticTests(unittest.TestCase):
             # Raw reward units times 1 - gamma; both critics are averaged, as in value_mean.
             values = learner.critic.values(learner.critic(obs0, batch["action"][:, 0]))
             # Task heads only; the entropy head is logged separately.
-            value = (values[..., :-1] * learner._reward_scale()).sum(-1)
+            value = (values[..., :-1] * learner._reward_divisor() * (1 - cfg.gamma)).sum(-1)
             entropy_value = values[..., -1]
             expected_terminated = value[terminated[:, 0, 0]].mean()
         metrics = learner._update_critic_batch(batch)
@@ -280,7 +289,7 @@ class SACCriticTests(unittest.TestCase):
         with torch.no_grad():
             distribution = learner.actor.distribution(learner.policy_norm.normalize(later))
             fresh = distribution.sample()
-            scale = learner._reward_scale()
+            scale = learner._reward_divisor() * (1 - cfg.gamma)
 
             def value(sample):
                 return (learner.critic.values(learner.critic(later, sample)).mean(-2)[..., :-1] * scale).sum(-1)

@@ -97,6 +97,24 @@ class NormalizationTests(unittest.TestCase):
         norm(second)
         self.assertEqual(float(norm.count), 8.0)
 
+    def test_vectorized_return_normalization_matches_per_group(self):
+        from newrl.algos.common.normalization import RewardNormalization
+        torch.manual_seed(0)
+        reward = torch.randn(3, 5, 2) * torch.tensor([1.0, 10.0])
+        done = torch.rand(3, 5, 1) < 0.3
+        for make in (lambda bound: ReturnNormalization(0.9, groups=len(bound)),
+                     lambda bound: RewardNormalization(0.9, bound)):
+            joint = make((1.0, 2.0))
+            columns = [make((bound,)) for bound in (1.0, 2.0)]
+            for chunk in (slice(0, 2), slice(2, 5)):
+                joint.update(reward[:, chunk], done[:, chunk])
+                for index, column in enumerate(columns):
+                    column.update(reward[:, chunk, index:index + 1], done[:, chunk])
+            torch.testing.assert_close(joint.scale(), torch.cat([column.scale() for column in columns]))
+            torch.testing.assert_close(joint.returns, torch.cat([column.returns for column in columns], -1))
+        with self.assertRaisesRegex(ValueError, "reward shape"):
+            ReturnNormalization(0.9, groups=2).update(torch.zeros(3, 5, 1), torch.zeros(3, 5, 1, dtype=torch.bool))
+
     def test_return_scale_resets_after_done(self):
         norm = ReturnNormalization(gamma=1.0)
         reward = torch.tensor([[[1.0], [1.0]], [[1.0], [1.0]]])

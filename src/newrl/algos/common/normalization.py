@@ -1,6 +1,6 @@
 """Running normalization for observations and rewards."""
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 
 import math
 from typing import override, Any
@@ -95,22 +95,27 @@ class EmpiricalNormalization(nn.Module):
 
 
 class ReturnNormalization(nn.Module):
-    """Scale rewards by the root-mean-square of discounted returns.
+    """Scale rewards by the root-mean-square of discounted returns, per reward column.
 
-    The scale does not subtract the mean, so reward signs stay intact. The
-    per-environment return carries across rollouts and resets where ``done``
-    is true, after that step's reward has been included.
+    Rewards have shape [N, T, groups] and ``done`` [N, T, 1]. Each column keeps
+    its own statistics, and ``scale()`` returns shape [groups]. The scale does
+    not subtract the mean, so reward signs stay intact. The per-environment
+    return carries across rollouts and resets where ``done`` is true, after that
+    step's reward has been included.
     """
 
-    def __init__(self, gamma: float, *, eps: float  =  1e-8) -> None:
+    def __init__(self, gamma: float, *, groups: int = 1, eps: float = 1e-8) -> None:
         super().__init__()
         if not 0.0 <= gamma <= 1.0:
             raise ValueError("gamma must be in [0, 1]")
+        if groups < 1:
+            raise ValueError("groups must be positive")
         self.gamma = gamma
+        self.groups = groups
         self.eps = eps
-        self.register_buffer("square_sum", torch.zeros(()))
+        self.register_buffer("square_sum", torch.zeros(groups))
         self.register_buffer("count", torch.zeros(()))
-        self.register_buffer("returns", torch.zeros(0, 1))
+        self.register_buffer("returns", torch.zeros(0, groups))
 
     @override
     def _load_from_state_dict(
@@ -125,7 +130,7 @@ class ReturnNormalization(nn.Module):
         if (
             saved is not None
             and saved.ndim == 2
-            and saved.shape[1] == 1
+            and saved.shape[1] == self.groups
             and self.returns.shape != saved.shape
         ):
             self.returns = self.returns.new_empty(saved.shape)
@@ -133,29 +138,26 @@ class ReturnNormalization(nn.Module):
 
     @torch.no_grad()
     def update(self, reward: torch.Tensor, done: torch.Tensor, *, distributed: bool = False) -> None:
-        returns = self._advance(reward, done)
+        returns = self._advance(reward, done).reshape(-1, self.groups)
+        moments = torch.cat((returns.square().sum(0), self.count.new_tensor([returns.shape[0]])))
         if distributed and world_size() > 1:
-            moments = torch.stack((returns.square().sum(), self.count.new_tensor(returns.numel())))
             reduce_sum(moments)
-            self.square_sum.add_(moments[0])
-            self.count.add_(moments[1])
-        else:
-            self.square_sum.add_(returns.square().sum())
-            self.count.add_(returns.numel())
+        self.square_sum.add_(moments[:-1])
+        self.count.add_(moments[-1])
 
     def scale(self) -> torch.Tensor:
         scale = (self.square_sum / self.count.clamp_min(2.0)).sqrt()
         return torch.where(self.count < 2.0, 1.0, scale.clamp_min(self.eps))
 
     def _advance(self, reward: torch.Tensor, done: torch.Tensor) -> torch.Tensor:
-        if reward.ndim != 3 or reward.shape[-1] != 1:
-            raise ValueError(f"Expected reward shape [N, T, 1], got {tuple(reward.shape)}")
+        if reward.ndim != 3 or reward.shape[-1] != self.groups:
+            raise ValueError(f"Expected reward shape [N, T, {self.groups}], got {tuple(reward.shape)}")
         done = done.to(dtype=torch.bool, device=reward.device)
-        if done.shape != reward.shape:
-            raise ValueError("done must match the reward shape")
+        if done.shape != (*reward.shape[:2], 1):
+            raise ValueError("done must have shape [N, T, 1] matching the reward")
         num_envs = reward.shape[0]
         if self.returns.shape[0] != num_envs or self.returns.device != reward.device:
-            self.returns = reward.new_zeros(num_envs, 1)
+            self.returns = reward.new_zeros(num_envs, self.groups)
         carried = self.returns
         steps = []
         for step in range(reward.shape[1]):
@@ -167,44 +169,41 @@ class ReturnNormalization(nn.Module):
 
 
 class RewardNormalization(ReturnNormalization):
-    """Reference return-STD scaling with a maximum-return safeguard.
+    """Reference return-STD scaling with a maximum-return safeguard, per reward column.
 
-    Statistics use raw real rewards; the bound comes from positive reward-term
-    bounds, without timestep scaling. A nonpositive or non-finite task bound
-    falls back to one.
+    ``max_step_reward`` gives one positive per-step reward bound per column (a
+    float means one column). Statistics use raw real rewards; bounds come from
+    positive reward-term bounds, without timestep scaling.
     """
 
-    def __init__(self, gamma: float, max_step_reward: float) -> None:
-        super().__init__(gamma)
-        if not math.isfinite(max_step_reward) or max_step_reward <= 0:
-            raise ValueError("Reward normalization requires a finite positive reward bound")
-        self.max_return_bound = max_step_reward / (1 - gamma)
-        self.register_buffer("sum", torch.zeros(()))
-        self.register_buffer("max_return", torch.zeros(()))
+    def __init__(self, gamma: float, max_step_reward: float | Sequence[float]) -> None:
+        bounds = (max_step_reward,) if isinstance(max_step_reward, int | float) else tuple(max_step_reward)
+        if not bounds or not all(math.isfinite(bound) and bound > 0 for bound in bounds):
+            raise ValueError("Reward normalization requires finite positive reward bounds")
+        super().__init__(gamma, groups=len(bounds))
+        self.register_buffer(
+            "max_return_bound", torch.tensor(bounds, dtype=torch.float32) / (1 - gamma), persistent=False,
+        )
+        self.register_buffer("sum", torch.zeros(self.groups))
+        self.register_buffer("max_return", torch.zeros(self.groups))
 
     @torch.no_grad()
     @override
     def update(self, reward: torch.Tensor, done: torch.Tensor, *, distributed: bool = False) -> None:
         previous = self.returns
-        values = self._advance(reward, done)
+        values = self._advance(reward, done).reshape(-1, self.groups)
         # Capture reads stable module storage across real collection calls.
         if previous.shape == self.returns.shape and previous.device == self.returns.device:
             previous.copy_(self.returns)
             self.returns = previous
-        peak = values.abs().max()
+        peak = values.abs().amax(0)
+        moments = torch.cat((values.sum(0), values.square().sum(0), self.count.new_tensor([values.shape[0]])))
         if distributed and world_size() > 1:
-            moments = torch.stack((
-                values.sum(), values.square().sum(), self.count.new_tensor(values.numel()),
-            ))
             reduce_sum(moments)
-            self.sum.add_(moments[0])
-            self.square_sum.add_(moments[1])
-            self.count.add_(moments[2])
             dist.all_reduce(peak, op=dist.ReduceOp.MAX)
-        else:
-            self.sum.add_(values.sum())
-            self.square_sum.add_(values.square().sum())
-            self.count.add_(values.numel())
+        self.sum.add_(moments[:self.groups])
+        self.square_sum.add_(moments[self.groups:-1])
+        self.count.add_(moments[-1])
         self.max_return.copy_(torch.maximum(self.max_return, peak))
 
     @override

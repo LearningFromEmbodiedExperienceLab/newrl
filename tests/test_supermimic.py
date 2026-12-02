@@ -175,7 +175,8 @@ class RepresentationTests(unittest.TestCase):
                                  memory_profile_iters=0, discard_unused_obs=False)
         carry, batch = TensorDict({}, [2]), TensorDict({}, [2, 2])
         env = SimpleNamespace(device=torch.device('cpu'), mdp=SimpleNamespace(rewards={}), reset=lambda: carry)
-        stats = Mock(); stats.update.return_value = {}
+        # EpisodeStats always reports the mean step reward; the status board reads it.
+        stats = Mock(); stats.update.return_value = {'train/reward_mean': 0.0}
         with ExitStack() as stack:
             construct = stack.enter_context(patch.object(module, 'StatefulEnvironment', return_value=env))
             logger = stack.enter_context(patch.object(module, '_make_logger'))

@@ -231,7 +231,7 @@ class LearningTests(unittest.TestCase):
         norm.update(reward,done)
         returns = torch.tensor([1.,2.5,3.,2.,2.,2.])
         expected = torch.maximum((returns.var(correction=0)+1e-8).sqrt(),returns.abs().max()/4.)
-        torch.testing.assert_close(norm.scale(),expected)
+        torch.testing.assert_close(norm.scale(),expected.reshape(1))
         torch.testing.assert_close(norm.returns,torch.tensor([[3.],[2.]]))
         address = norm.returns.data_ptr()
         norm.update(torch.zeros(2,1,1),torch.zeros(2,1,1,dtype=torch.bool))
