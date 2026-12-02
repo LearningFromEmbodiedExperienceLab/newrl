@@ -5,7 +5,9 @@ import unittest
 from types import SimpleNamespace
 from typing import override
 
-from newrl.utils.status import StatusBoard, format_count, format_rate, playback_rows, quiet_simulator_logs, viewer_url
+from newrl.utils.status import (
+    StatusBoard, format_count, format_rate, gpu_memory_row, playback_rows, quiet_simulator_logs, viewer_url,
+)
 
 
 class _TTY(io.StringIO):
@@ -44,6 +46,13 @@ class StatusBoardTests(unittest.TestCase):
     def test_formats_and_playback_rows(self):
         self.assertEqual(format_count(410_000_000), "410.0M")
         self.assertEqual(format_rate(18_200), "18.2k/s")
+        gib = 1024**3
+        self.assertEqual(
+            gpu_memory_row(
+                used=4 * gib, total=12 * gib, allocated=3 * gib, reserved=4 * gib, replay=gib,
+            ),
+            "gpu 4.0/12.0 GiB   torch 3.0   cache 1.0   other 0.0   replay 1.0",
+        )
         rows = playback_rows(
             name="LYM1Hiking", worlds=4, step=12, time_s=0.24,
             paused=False, resets=1, last="tilt", url="http://127.0.0.1:8081",

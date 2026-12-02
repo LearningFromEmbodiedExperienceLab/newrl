@@ -35,6 +35,35 @@ def format_rate(value: float) -> str:
     return f"{format_count(value)}/s"
 
 
+def gpu_memory_row(
+    *,
+    used: int,
+    total: int,
+    allocated: int,
+    reserved: int,
+    replay: int | None = None,
+) -> str:
+    """Device memory in GiB: live PyTorch, its cache, the rest, and replay.
+
+    Replay is part of the PyTorch allocation. ``other`` is device memory outside
+    the PyTorch caching allocator, including Warp and other processes.
+    """
+    gib = 1024**3
+
+    def amount(num_bytes: int) -> str:
+        return f"{num_bytes / gib:.1f}"
+
+    parts = [
+        f"gpu {amount(used)}/{amount(total)} GiB",
+        f"torch {amount(allocated)}",
+        f"cache {amount(max(reserved - allocated, 0))}",
+        f"other {amount(max(used - reserved, 0))}",
+    ]
+    if replay is not None:
+        parts.append(f"replay {amount(replay)}")
+    return "   ".join(parts)
+
+
 def viewer_url(viewer: object) -> str | None:
     server = getattr(viewer, "server", None)
     port = getattr(server, "server_port", None)

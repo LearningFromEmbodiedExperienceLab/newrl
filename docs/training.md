@@ -3,8 +3,11 @@
 ## Logging, checkpoints, and distributed runs
 
 The terminal shows a status board: iteration and ETA, rollout rate
-and update time, return plus the highest-weighted reward terms, and the W&B
-run path `entity/project/run_id` when logging is enabled. Checkpoint
+and update time, return plus the highest-weighted reward terms, GPU memory,
+and the W&B run path `entity/project/run_id` when logging is enabled. The GPU
+row is `used/total` in GiB, then PyTorch live memory, PyTorch cache, memory
+outside that allocator, and replay when the learner has one. Replay is already
+included in the PyTorch figure. Checkpoint
 saves print above it. Set `status=false` to restore the full one-line metric
 log and Warp's per-kernel load messages. The same switch applies to `newrl play`
 and `newrl play-timeline`.

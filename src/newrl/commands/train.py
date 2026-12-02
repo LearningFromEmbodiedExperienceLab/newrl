@@ -22,7 +22,7 @@ from newrl.projects import load_projects
 from newrl.utils.config import dump, main
 from newrl.utils.logging import RunLogger, WandbConfig
 from newrl.utils.nan_guard import check_metrics_finite, check_module_finite
-from newrl.utils.status import StatusBoard, format_count, format_rate, quiet_simulator_logs
+from newrl.utils.status import StatusBoard, format_count, format_rate, gpu_memory_row, quiet_simulator_logs
 from newrl.utils.memory import CudaMemoryProfiler, replay_bytes, write_memory_chart
 from newrl.utils.distributed import broadcast_module, max_times, rank, reduce_sum, training_process, world_size
 
@@ -200,6 +200,7 @@ def _status_rows(
     frames: int,
     eta: str,
     wandb_path: str | None = None,
+    gpu: str | None = None,
 ) -> list[str]:
     if "train/return" in metrics:
         score = f"return {metrics['train/return']:.2f}"
@@ -224,6 +225,8 @@ def _status_rows(
         ),
         f"{score}   {terms}".rstrip(),
     ]
+    if gpu:
+        rows.append(gpu)
     if wandb_path:
         rows.append(f"wandb  {wandb_path}")
     return rows
@@ -367,9 +370,20 @@ def _train(cfg: TrainConfig) -> None:
             eta = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
             setproctitle(f"{title}{eta}")
             if primary and board is not None:
+                gpu = None
+                if env.device.type == "cuda":
+                    free, total = torch.cuda.mem_get_info(env.device)
+                    gpu = gpu_memory_row(
+                        used=total - free,
+                        total=total,
+                        allocated=torch.cuda.memory_allocated(env.device),
+                        reserved=torch.cuda.memory_reserved(env.device),
+                        replay=replay,
+                    )
                 board.update(_status_rows(
                     cfg, env, metrics, iteration=iteration, frames=frames, eta=eta,
                     wandb_path=None if logger is None else logger.path,
+                    gpu=gpu,
                 ))
             elif primary:
                 summary = " ".join(f"{key}={value:.4f}" for key, value in metrics.items())
