@@ -6,6 +6,8 @@ import unittest
 import newton
 import numpy as np
 import torch
+
+from newrl.collision import MujocoCollisionConfig, NewtonCollisionConfig
 from tensordict import TensorDict
 import warp as wp
 
@@ -66,6 +68,9 @@ def _wheel_clearance(env, normals, offset, kind):
     return measure
 
 
+COLLISION = {"newton": NewtonCollisionConfig(), "mujoco": MujocoCollisionConfig()}
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class WheelTerrainTests(unittest.TestCase):
     def test_wheel_penetration_on_heightfield_slopes(self):
@@ -98,7 +103,7 @@ class WheelTerrainTests(unittest.TestCase):
                         cfg = factory(
                             num_envs=2,
                             terrain=terrain,
-                            collision=collision,
+                            collision=COLLISION[collision],
                             deterministic=True,
                             graph_capture=False,
                             output_physical_fields=(("feet_ground", "loaded"),),

@@ -12,6 +12,7 @@ import torch
 from benchmark_metadata import collect_metadata
 from tensordict import TensorDict
 
+from newrl.terrains import TERRAIN_CONTACT_DAMPING, TERRAIN_CONTACT_STIFFNESS
 from newrl.configs import AnymalLocomotion
 from newrl.env import StatefulEnvironment, StatelessEnvironment
 from newrl.solver_adapters import MujocoSimConfig, SteelSimConfig
@@ -176,10 +177,10 @@ def main():
                             "substeps",
                             "graph_capture",
                             "deterministic",
-                            "ground_stiffness",
-                            "ground_damping",
                         )
                     },
+                    "terrain_contact_stiffness": TERRAIN_CONTACT_STIFFNESS,
+                    "terrain_contact_damping": TERRAIN_CONTACT_DAMPING,
                     "solver_backend": args.solver_backend,
                     "solver_config": asdict(cfg.solver),
                     "terrain": "plane",

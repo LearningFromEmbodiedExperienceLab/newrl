@@ -11,9 +11,12 @@ import torch
 import warp as wp
 from tensordict import TensorDict
 
+from newrl.collision import MujocoCollisionConfig, NewrlCollisionConfig, NewtonCollisionConfig
 from newrl.configs import AnymalLocomotion, cs
 from newrl.env import StatefulEnvironment
 from newrl.terrains import (
+    TERRAIN_CONTACT_DAMPING,
+    TERRAIN_CONTACT_STIFFNESS,
     BorderConfig,
     FlatMeshTerrainConfig,
     Terrain,
@@ -54,6 +57,9 @@ def time_steps(env, initial, inputs, count, profiler=None):
     return elapsed
 
 
+COLLISION = {"newton": NewtonCollisionConfig, "mujoco": MujocoCollisionConfig, "newrl": NewrlCollisionConfig}
+
+
 def collision_case(args, n, terrain_name, detector, graph):
     res = args.mesh_resolution or 128
     terrain = {
@@ -63,7 +69,7 @@ def collision_case(args, n, terrain_name, detector, graph):
     }[terrain_name]
     cfg = AnymalLocomotion(
         num_envs=n, device=args.device, substeps=args.substeps, terrain=terrain,
-        collision=detector, graph_capture=graph, contact_observation=args.contact_observation,
+        collision=COLLISION[detector](), graph_capture=graph, contact_observation=args.contact_observation,
     )
     device = torch.device(args.device)
     torch.cuda.init()
@@ -104,8 +110,9 @@ def collision_case(args, n, terrain_name, detector, graph):
             "sim_dt": cfg.sim_dt,
             "substeps": cfg.substeps,
             "deterministic": cfg.deterministic,
-            "ground_stiffness": cfg.ground_stiffness,
-            "ground_damping": cfg.ground_damping,
+            "collision_config": asdict(cfg.collision),
+            "terrain_contact_stiffness": getattr(cfg.terrain, "contact_stiffness", TERRAIN_CONTACT_STIFFNESS),
+            "terrain_contact_damping": getattr(cfg.terrain, "contact_damping", TERRAIN_CONTACT_DAMPING),
             "contact_observation": args.contact_observation,
             "graph_capture": graph,
             "seed": cfg.mdp.seed,

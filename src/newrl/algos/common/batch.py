@@ -42,6 +42,17 @@ BATCH_KEYS = (
 
 
 def group_width(mdp: "MDP", groups: tuple[str, ...]) -> int:
+    """Width of vector observation groups concatenated in order.
+
+    Spatial (grid or image) groups cannot be concatenated with vectors; only
+    learners with CNN encoders accept them, through their extero keys.
+    """
+    spatial = [name for name in groups if mdp.observations[name].spatial]
+    if spatial:
+        raise ValueError(
+            f"Observation groups {spatial} are spatial and cannot be concatenated as vectors; "
+            "use a learner that encodes them (PPO/PPO SymAug extero keys)"
+        )
     return sum(mdp.observations[name].shape.numel() for name in groups)
 
 

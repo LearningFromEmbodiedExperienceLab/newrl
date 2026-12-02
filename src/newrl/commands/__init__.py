@@ -20,7 +20,9 @@ def with_used_observations(
     critic_keys = getattr(algo, "critic_obs_keys", default_keys)
     if policy_keys is None or critic_keys is None:
         return task
-    used = set(policy_keys) | set(critic_keys)
+    # Spatial groups routed to CNN encoders are listed separately.
+    extero_keys = (*getattr(algo, "policy_extero_keys", ()), *getattr(algo, "critic_extero_keys", ()))
+    used = set(policy_keys) | set(critic_keys) | set(extero_keys)
     observations = {
         name: group for name, group in task.mdp.observations.items() if name in used
     }

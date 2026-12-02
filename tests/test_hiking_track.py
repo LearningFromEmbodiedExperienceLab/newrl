@@ -6,6 +6,8 @@ import unittest
 import newton
 import numpy as np
 import torch
+
+from newrl.collision import NewrlCollisionConfig
 import warp as wp
 from tensordict import TensorDict
 
@@ -331,7 +333,7 @@ class HikingTrackTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_merged_track_uses_only_terrain_collision(self):
-        env = StatefulEnvironment(AnymalHikingTrack(num_envs=1, collision="newrl"))
+        env = StatefulEnvironment(AnymalHikingTrack(num_envs=1, collision=NewrlCollisionConfig()))
         self.assertEqual(len(env.collision.terrain_colliders), 1)
         ground = env.collision.terrain_colliders[0].ground
         if env.collision.newton is not None:

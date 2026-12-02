@@ -185,8 +185,8 @@ next/
   including current, oldest first, in explicit `mdp_state` replay fields.
   Finalize reset by repeating the spawned sample; append successor samples once
   per control step before observations. Reads never mutate history. Preserve
-  partial-reset isolation and imagination gradients. Wrapping MDP-dependent or
-  nested history readers is unsupported.
+  partial-reset isolation and imagination gradients. Wrapping MDP-dependent,
+  nested, or spatial history readers is unsupported.
 - Evaluate rewards against the command used to choose the action. Apply
   command changes after scoring and before building the next observation.
   The scene supplies projected gravity when requested by the physical read plan.
@@ -207,8 +207,13 @@ next/
   individual rewards, episode-end flags, and task state such as RNG counters.
   Episode-end flags are boolean. Indices and other unbatched or intermediate
   tensors follow their own API requirements.
-  Observation and reward groups concatenate their terms into one vector per
-  group. Step outputs expose reward groups at `("reward", group_name)`.
+  Reward groups concatenate their terms into one vector per group. An
+  observation group is either all vector terms, flattened and concatenated
+  into one vector, or all spatial terms (`spatial = True`, shape `[C, H, W]`,
+  shared H, W and dtype) concatenated along channels; mixing them raises.
+  Spatial terms reflect only their last (width) dimension and use compact
+  dtypes (FP16 heights and depth, uint8 RGB). Name spatial groups `extero` by
+  convention. Step outputs expose reward groups at `("reward", group_name)`.
   PPO sums the reward columns across groups before computing advantages.
 - The RL environment defaults to Newton's `CollisionPipeline`.
   `task.collision=mujoco` uses MuJoCo Warp's built-in detector and requires the

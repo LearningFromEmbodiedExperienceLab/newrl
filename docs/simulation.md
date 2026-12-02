@@ -74,7 +74,7 @@ cfg.mdp.observations["joint_history"] = ObservationGroup({
 
 `steps` includes the current sample. Samples run oldest to newest, at control
 frequency. Term shape is `[steps, *source.shape]`; observation groups flatten
-this in time-major order. Reset finalization fills all slots from the reset
+this in time-major order. Spatial (grid or image) terms cannot be wrapped. Reset finalization fills all slots from the reset
 physical snapshot, only for selected worlds. Every MDP step appends successor
 physics before successor observations; evaluating observations never advances
 history. Buffers live in `mdp_state`, under names derived from group/term names,
@@ -340,7 +340,18 @@ Set `task.collision=newton` for the default detector, `task.collision=mujoco`
 for MuJoCo Warp's built-in detector, or `task.collision=newrl` to use the
 custom detector on supported mesh pairs and rounded wheels against infinite planes. The custom mode delegates heightfields,
 boxes, and other pairs to Newton. All three refresh contacts on each physics
-substep in training.
+substep in training. Each preset is a config in `newrl.collision` that owns its
+scene-specific settings: `task.collision.wheel_mesh_segments` (MuJoCo, rounded
+wheels converted to meshes) and `task.collision.max_cached_faces` and
+`task.collision.cache_skin` (newrl, the per-query terrain face cache). In
+Python, pass `collision=NewrlCollisionConfig(...)` and so on.
+
+Terrain contact material belongs to the terrain:
+`task.terrain.contact_stiffness` and `task.terrain.contact_damping` (Newton's
+`ke` and `kd`, defaults 1e3 and 1e2) apply to terrain shapes only, and MuJoCo
+Warp converts them into contact parameters for each robot–terrain pair.
+Builder-callback terrains use the same defaults and may override them on the
+builder.
 
 On static meshes where at least 10% of faces touch a coplanar internal
 feature, rounded wheels use exact face witnesses for shallow contacts and
@@ -515,3 +526,18 @@ For topology heterogeneity, a future design would need per-world entity
 bindings with validity masks or separate batches per topology, along with
 corresponding observation, action and checkpoint layouts. Backend geometry
 support alone does not supply those task-level contracts.
+
+## Spatial observations
+
+Height maps (`HeightMapObservation`), depth (`DepthCameraObservation`) and RGB
+(`RGBCameraObservation`) are spatial terms with shape `[C, H, W]`. Height and
+depth return FP16, in meters, followed by an optional validity channel; RGB
+returns uint8. An observation group is either all vector terms, flattened and
+concatenated into one vector as before, or all spatial terms concatenated
+along channels into `[sum C, H, W]`. Spatial terms in one group need equal
+`H`, `W` and dtype; mixing kinds or shapes raises. A spatial group's mirror
+reflects only its width (last) dimension, so request it on its own with
+`env.observation_symmetry_transform((name,))`. `AnymalHikingTrack` exposes its
+trail scan as the spatial group `extero`. Learners that only concatenate
+vectors (`group_width`) reject spatial groups; PPO and PPO SymAug encode them
+(see the [training reference](training.md#spatial-observations-in-ppo)).

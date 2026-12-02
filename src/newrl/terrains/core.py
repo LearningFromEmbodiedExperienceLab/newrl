@@ -27,17 +27,29 @@ class Terrain:
     mesh: newton.Mesh | None = field(default=None, compare=False, repr=False)
 
 
+# Default contact stiffness and damping of terrain shapes, also used for builder-callback terrain.
+TERRAIN_CONTACT_STIFFNESS = 1.0e3
+TERRAIN_CONTACT_DAMPING = 1.0e2
+
+
 @dataclass(frozen=True, kw_only=True)
 class TerrainConfig:
     """Spawn locations are world-space ground anchors in meters.
 
     The MDP may sample an anchor and add it to the nominal root translation.
     Coordinates refer to the shared terrain seen by each Newton world.
+    ``contact_stiffness`` and ``contact_damping`` are the terrain shapes'
+    contact material (Newton's ke and kd), which MuJoCo Warp converts into
+    contact parameters for each robot–terrain pair.
     """
 
     spawn_locations: SpawnLocations = ()
+    contact_stiffness: float = TERRAIN_CONTACT_STIFFNESS
+    contact_damping: float = TERRAIN_CONTACT_DAMPING
 
     def __post_init__(self) -> None:
+        if not all(isfinite(value) and value >= 0 for value in (self.contact_stiffness, self.contact_damping)):
+            raise ValueError("Terrain contact stiffness and damping must be finite and nonnegative")
         for location in self.spawn_locations:
             if len(location) != 3 or not all(isfinite(value) for value in location):
                 raise ValueError("Spawn locations must contain finite XYZ coordinates")

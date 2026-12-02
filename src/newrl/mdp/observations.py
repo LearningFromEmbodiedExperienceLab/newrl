@@ -26,7 +26,8 @@ class History:
     "joint_pos"), steps=4). Shape is [steps, *term.shape]; observation groups
     flatten it in time-major order. Reset fills every slot with the spawned
     sample. The MDP owns the explicit buffer; evaluation never shifts it.
-    MDP-dependent readers and nested History wrappers are unsupported.
+    MDP-dependent readers, nested History wrappers and spatial (grid or image)
+    terms are unsupported.
     """
 
     term: "ObservationTerm"
@@ -38,6 +39,8 @@ class History:
             raise ValueError("History steps must be a positive integer")
         if isinstance(self.term, History) or getattr(self.term, "state_history", {}):
             raise ValueError("History requires a physical reader without task history")
+        if getattr(self.term, "spatial", False):
+            raise ValueError("History of spatial (grid or image) observations is unsupported")
         if not getattr(self.term, "physical_fields", None):
             raise ValueError("History requires a reader declaring physical fields")
 
@@ -369,12 +372,25 @@ class ContactObservation:
         return entity.body_symmetry_transform(indices, signs)
 
 
+def _width_reflection(scene: "Scene", config, width: int) -> SymmetryTransform:
+    """Flip a body-mounted grid or image along its last (width) dimension."""
+    entity = scene.entities[config.entity]
+    indices, _ = entity.find_bodies(config.body)
+    # Validates that the mounting body is its own mirror partner.
+    entity.body_symmetry_transform(indices, (1,))
+    return SymmetryTransform(list(reversed(range(width))), (1,) * width)
+
+
 @dataclass(frozen=True)
 class _GridObservation:
+    """Sensor grid and optional validity channel in [C, H, W] order, as ``dtype``."""
+
     sensor: str
     include_valid: bool = True
     _grid_shape: torch.Size | None = runtime_field()
     value_field: ClassVar[str]
+    dtype: ClassVar[torch.dtype]
+    spatial: ClassVar[bool] = True
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
@@ -394,27 +410,22 @@ class _GridObservation:
         return replace(self, _grid_shape=scene.sensors[self.sensor].shape)
 
     def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
-        values = physical_state[self.sensor, self.value_field]
+        values = physical_state[self.sensor, self.value_field].to(self.dtype)
         if self.include_valid:
-            valid = physical_state[self.sensor, "valid"].to(values.dtype)
+            valid = physical_state[self.sensor, "valid"].to(self.dtype)
             return torch.stack((values, valid), dim=-3)
         return values.unsqueeze(-3)
 
     def symmetry_transform(self, scene: "Scene") -> SymmetryTransform:
-        sensor = scene.sensors[self.sensor]
-        config = sensor.config
-        entity = scene.entities[config.entity]
-        indices, _ = entity.find_bodies(config.body)
-        entity.body_symmetry_transform(indices, (1,))
-        permutation = torch.arange(self.shape.numel()).reshape(self.shape).flip(-1)
-        return SymmetryTransform(permutation.flatten().tolist(), (1,) * permutation.numel())
+        return _width_reflection(scene, scene.sensors[self.sensor].config, self.shape[-1])
 
 
 @dataclass(frozen=True)
 class DepthCameraObservation(_GridObservation):
-    """Camera depth and optional validity channel in CHW order."""
+    """Camera depth in meters (zero when invalid) and optional validity channel, CHW, FP16."""
 
     value_field: ClassVar[str] = "depth"
+    dtype: ClassVar[torch.dtype] = torch.float16
 
     @override
     def symmetry_transform(self, scene: "Scene") -> SymmetryTransform:
@@ -427,10 +438,11 @@ class DepthCameraObservation(_GridObservation):
 
 @dataclass(frozen=True)
 class RGBCameraObservation:
-    """Camera RGB in uint8 CHW order before observation grouping."""
+    """Camera RGB in uint8 CHW order."""
 
     sensor: str
     _shape: torch.Size | None = runtime_field()
+    spatial: ClassVar[bool] = True
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
@@ -455,18 +467,15 @@ class RGBCameraObservation:
         roll, _, yaw = config.rpy
         if any(abs(value) > 1e-7 for value in (config.pos[1], roll, yaw)):
             raise ValueError("RGB mirroring requires a centered camera with zero roll and yaw")
-        entity = scene.entities[config.entity]
-        indices, _ = entity.find_bodies(config.body)
-        entity.body_symmetry_transform(indices, (1,))
-        permutation = torch.arange(self.shape.numel()).reshape(self.shape).flip(-1)
-        return SymmetryTransform(permutation.flatten().tolist(), (1,) * permutation.numel())
+        return _width_reflection(scene, config, self.shape[-1])
 
 
 @dataclass(frozen=True)
 class HeightMapObservation(_GridObservation):
-    """Terrain height and optional validity channel in CHW order."""
+    """Terrain height in meters and optional validity channel, CHW, FP16."""
 
     value_field: ClassVar[str] = "height"
+    dtype: ClassVar[torch.dtype] = torch.float16
 
 
 @dataclass(frozen=True)

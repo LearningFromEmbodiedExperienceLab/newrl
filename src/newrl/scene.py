@@ -16,7 +16,10 @@ from .assets.objects import ObjectVariants
 from .randomization import DomainRandomization
 from .assets.robots.config import scalar_joints
 from .sensors import FrameCamera, HeightMap, Sensor, ContactSensor
-from .terrains import Terrain, TerrainConfig, static_terrain_warp_mesh, warp_mesh
+from .terrains import (
+    TERRAIN_CONTACT_DAMPING, TERRAIN_CONTACT_STIFFNESS, PlaneTerrainConfig, Terrain, TerrainConfig,
+    static_terrain_warp_mesh, warp_mesh,
+)
 from .utils.symmetry import SymmetryTransform
 from .utils.string import resolve_scene_names
 
@@ -161,7 +164,7 @@ class Scene:
             raise ValueError(f"Robot and object names overlap: {sorted(overlap)}")
         robots = {name: factory() for name, factory in config.robots.items()}
         components = {
-            name: [cfg.build(wheel_mesh_segments=32 if config.collision == "mujoco" else None)]
+            name: [cfg.build(wheel_mesh_segments=getattr(config.collision, "wheel_mesh_segments", None))]
             for name, cfg in robots.items()
         }
         robot_joints = {name: scalar_joints(parts[0]) for name, parts in components.items()}
@@ -218,22 +221,26 @@ class Scene:
         else:
             builder.replicate(world_template(()), copy_count=config.num_envs)
         template = next(iter(templates.values()))
-        builder.default_shape_cfg.ke = config.ground_stiffness
-        builder.default_shape_cfg.kd = config.ground_damping
+        terrain = PlaneTerrainConfig() if config.terrain == "plane" else config.terrain
+        # Terrain contact material; robots and objects are already in the builder.
+        if isinstance(terrain, TerrainConfig):
+            builder.default_shape_cfg.ke = terrain.contact_stiffness
+            builder.default_shape_cfg.kd = terrain.contact_damping
+        else:
+            builder.default_shape_cfg.ke = TERRAIN_CONTACT_STIFFNESS
+            builder.default_shape_cfg.kd = TERRAIN_CONTACT_DAMPING
         terrain_start = builder.shape_count
         self.terrain = Terrain()
-        if isinstance(config.terrain, TerrainConfig):
-            built = config.terrain.build(builder)
+        if isinstance(terrain, TerrainConfig):
+            built = terrain.build(builder)
             if isinstance(built, Terrain):
                 self.terrain = built
             else:
                 self.terrain = Terrain(
-                    config.terrain.spawn_locations if built is None else built
+                    terrain.spawn_locations if built is None else built
                 )
-        elif callable(config.terrain):
-            config.terrain(builder)
-        elif config.terrain == "plane":
-            builder.add_ground_plane()
+        elif callable(terrain):
+            terrain(builder)
         else:
             raise ValueError(
                 "terrain must be a TerrainConfig, 'plane', or a Newton builder callback"

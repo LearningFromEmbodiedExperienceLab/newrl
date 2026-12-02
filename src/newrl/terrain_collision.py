@@ -16,7 +16,7 @@ Each mesh collision update runs three kernels:
 
 * ``_prepare`` bounds each primitive at its current orientation and expands its
   axis-aligned box by both shapes' gaps and margins. On a cache miss it queries
-  the BVH with an extra ``CACHE_SKIN`` on each side and saves the candidate faces.
+  the BVH with an extra ``cache_skin`` on each side and saves the candidate faces.
   Small motions can reuse this list as long as the current query box fits inside
   the saved box. Checking containment each update also handles rotations,
   teleports, and margin changes. If the padded query exceeds the face capacity,
@@ -64,6 +64,7 @@ from newton._src.geometry.support_function import (
 from newton._src.sim.collide import _estimate_rigid_contact_max
 
 # This limits per-query memory only. Overfull regions use the complete mesh iterator.
+# Defaults for the per-collider face cache; NewrlCollisionConfig can override them per scene.
 MAX_CACHED_FACES = 256
 INVALID_CACHE = -2
 USE_BVH = -1
@@ -358,6 +359,7 @@ def _prepare(
     cached_hi: wp.array[wp.vec3],
     counts: wp.array[int],
     faces: wp.array2d[Any],
+    cache_skin: float,
 ) -> None:
     row = wp.tid()
     shape = queries[row]
@@ -382,8 +384,8 @@ def _prepare(
     # Containment checks both translation and rotation, including teleports and shell changes.
     if counts[row] != INVALID_CACHE and wp.min(lo - cached_lo[row]) >= 0.0 and wp.min(cached_hi[row] - hi) >= 0.0:
         return
-    lo -= wp.vec3(CACHE_SKIN)
-    hi += wp.vec3(CACHE_SKIN)
+    lo -= wp.vec3(cache_skin)
+    hi += wp.vec3(cache_skin)
     cached_lo[row] = lo
     cached_hi[row] = hi
     query = wp.mesh_query_aabb(mesh, lo, hi)
@@ -648,9 +650,14 @@ class TerrainCollision:
         ground_shape: int | None = None,
         queries: np.ndarray | None = None,
         deterministic: bool = False,
+        max_cached_faces: int = MAX_CACHED_FACES,
+        cache_skin: float = CACHE_SKIN,
     ) -> None:
+        if max_cached_faces < 1 or not np.isfinite(cache_skin) or cache_skin < 0:
+            raise ValueError("max_cached_faces must be positive and cache_skin finite and nonnegative")
         self.model = model
         self.device = model.device
+        self.cache_skin = float(cache_skin)
         if ground_shape is None:
             matches = [
                 i
@@ -725,7 +732,7 @@ class TerrainCollision:
                 self.cached_hi = wp.empty(self.query_count, dtype=wp.vec3)
                 self.counts = wp.full(self.query_count, INVALID_CACHE, dtype=int)
                 # Neighboring lanes load neighboring face IDs even for different worlds.
-                capacity = min(len(indices), MAX_CACHED_FACES)
+                capacity = min(len(indices), max_cached_faces)
                 index_dtype = wp.uint16 if len(indices) <= 65536 else wp.int32
                 self.faces = wp.empty((capacity, self.query_count), dtype=index_dtype)
             shape = (self.query_count, MANIFOLD_SIZE)
@@ -781,6 +788,7 @@ class TerrainCollision:
                         self.cached_hi,
                         self.counts,
                         self.faces,
+                        self.cache_skin,
                     ],
                     device=self.device,
                 )
@@ -853,6 +861,8 @@ class HybridTerrainCollision:
         terrain_shapes: Sequence[int],
         *,
         deterministic: bool  =  False,
+        max_cached_faces: int = MAX_CACHED_FACES,
+        cache_skin: float = CACHE_SKIN,
     ) -> None:
         self.model = model
         self.terrain_colliders = []
@@ -895,6 +905,8 @@ class HybridTerrainCollision:
                             ground_shape=ground,
                             queries=other[owned],
                             deterministic=deterministic,
+                            max_cached_faces=max_cached_faces,
+                            cache_skin=cache_skin,
                         )
                     )
                     remaining = remaining[~owned]

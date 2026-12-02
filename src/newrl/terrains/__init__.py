@@ -1,6 +1,8 @@
 """Terrain configuration and geometry builders."""
 
 from .core import (
+    TERRAIN_CONTACT_DAMPING,
+    TERRAIN_CONTACT_STIFFNESS,
     BorderConfig,
     FlatMeshTerrainConfig,
     FlatTileConfig,
@@ -25,6 +27,8 @@ from .core import (
 from .hiking import HikingTrackTerrainConfig
 
 __all__ = [
+    "TERRAIN_CONTACT_DAMPING",
+    "TERRAIN_CONTACT_STIFFNESS",
     "BorderConfig",
     "FlatMeshTerrainConfig",
     "FlatTileConfig",

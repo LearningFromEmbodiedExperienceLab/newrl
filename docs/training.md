@@ -61,6 +61,27 @@ Prior replay archives are always rejected if they contain non-finite values.
 Set `nan_guard=false` to disable the checks. Each guarded boundary costs one
 host synchronization.
 
+### Spatial observations in PPO
+
+PPO and PPO SymAug route vector groups (`algo.policy_obs_keys`,
+`algo.critic_obs_keys`) into one normalized vector, as before. Spatial groups
+listed in `algo.policy_extero_keys` and `algo.critic_extero_keys` (both
+`("extero",)` by default) each get per-channel running normalization and a CNN
+encoder: `algo.extero_channels` 3x3 convolutions (stride 1, then 2), a
+projection to `algo.extero_features` features and LayerNorm. Their features
+are concatenated after the vector input of the actor or critic trunk (late
+fusion). Listed groups the task does not define are skipped, so blind tasks are
+unchanged.
+
+Rollouts store spatial groups once, raw and in their compact dtypes, under
+`extero/<group>` (and `next/extero/<group>` for the critic). Policy-side spatial
+statistics stay frozen while acting and during the update, and refresh from the
+batch only afterwards, so the first PPO ratio is exactly one. Critic-side
+statistics refresh at the start of the update, like the critic's vector
+statistics. PPO SymAug reflects each spatial group's width for its mirror loss.
+GenPO, SAC, Qflex and SuperMimic do not encode spatial groups: listing one in their
+`*_obs_keys` raises, and an unlisted `extero` group is simply unused.
+
 Select Gaussian PPO with `algo=ppo` or the GenPO++ flow policy with
 `algo=genpo`. GenPO adapts the actor learning rate toward `algo.desired_kl`
 using augmented KL. Set `algo.capture_update=true` to capture each CUDA PPO

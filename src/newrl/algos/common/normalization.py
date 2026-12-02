@@ -14,31 +14,57 @@ from newrl.utils.distributed import reduce_sum, world_size
 
 
 class EmpiricalNormalization(nn.Module):
-    """Normalize the last dimension with decayed mean and variance.
+    """Normalize trailing dimensions with decayed mean and variance.
 
-    ``decay < 1`` tracks a shifting distribution. ``decay == 1`` gives equal
-    weight to every sample seen so far. ``forward`` records statistics in
-    training mode unless frozen. Explicit ``update`` calls always record them.
+    ``size`` is the per-sample input shape (an int for a vector). Statistics
+    have ``stats_shape``, which defaults to the input shape and must broadcast
+    to it; dimensions where they differ are pooled, as in AA's VecNorm. For
+    example, an image of shape (C, H, W) with ``stats_shape=(C, 1, 1)`` keeps
+    one mean and std per channel. ``count`` counts pooled elements per
+    statistic. ``decay < 1`` tracks a shifting distribution; ``decay == 1``
+    weights every sample equally. ``forward`` records statistics in training
+    mode unless frozen. Explicit ``update`` calls always record them.
     """
 
-    def __init__(self, size: int, *, decay: float  =  0.999, eps: float  =  1e-5) -> None:
+    def __init__(
+        self,
+        size: int | Sequence[int],
+        *,
+        stats_shape: int | Sequence[int] | None = None,
+        decay: float = 0.999,
+        eps: float = 1e-5,
+    ) -> None:
         super().__init__()
-        if size < 1:
+        input_shape = torch.Size((size,) if isinstance(size, int) else tuple(size))
+        stats = input_shape if stats_shape is None else torch.Size(
+            (stats_shape,) if isinstance(stats_shape, int) else tuple(stats_shape)
+        )
+        if not input_shape or min(input_shape) < 1:
             raise ValueError("size must be positive")
+        if len(stats) != len(input_shape) or any(
+            stat not in (1, dim) for stat, dim in zip(stats, input_shape, strict=True)
+        ):
+            raise ValueError(f"stats_shape {tuple(stats)} must broadcast to input shape {tuple(input_shape)}")
         if not 0.0 < decay <= 1.0:
             raise ValueError("decay must be in (0, 1]")
+        self.input_shape = input_shape
+        # Pooled dimensions of one [samples, *input_shape] batch, and elements pooled per sample.
+        self.pooled = tuple(
+            index + 1 for index, (stat, dim) in enumerate(zip(stats, input_shape)) if stat != dim
+        )
+        self.pool_factor = math.prod(dim for stat, dim in zip(stats, input_shape) if stat != dim)
         self.decay = decay
         self.eps = eps
         self.frozen = False
-        self.register_buffer("sum", torch.zeros(size))
-        self.register_buffer("sum_sq", torch.zeros(size))
+        self.register_buffer("sum", torch.zeros(stats))
+        self.register_buffer("sum_sq", torch.zeros(stats))
         self.register_buffer("count", torch.zeros(()))
 
     @override
     def forward(self, values: torch.Tensor) -> torch.Tensor:
-        if values.shape[-1] != self.sum.shape[0]:
+        if values.shape[values.ndim - len(self.input_shape):] != self.input_shape:
             raise ValueError(
-                f"Expected a last dimension of {self.sum.shape[0]}, got {values.shape[-1]}"
+                f"Expected trailing shape {tuple(self.input_shape)}, got {tuple(values.shape)}"
             )
         if self.training and not self.frozen:
             self.update(values)
@@ -46,23 +72,27 @@ class EmpiricalNormalization(nn.Module):
 
     @torch.no_grad()
     def update(self, values: torch.Tensor, *, distributed: bool = False) -> None:
-        flat = values.detach().reshape(-1, self.sum.shape[0]).to(self.sum.dtype)
+        flat = values.detach().reshape(-1, *self.input_shape).to(self.sum.dtype)
+        dims = (0, *self.pooled)
+        total = flat.sum(dims, keepdim=True)[0]
+        squares = flat.square().sum(dims, keepdim=True)[0]
+        count = flat.shape[0] * self.pool_factor
         if distributed and world_size() > 1:
-            moments = torch.cat((flat.sum(0), flat.square().sum(0), self.count.new_tensor([flat.shape[0]])))
+            moments = torch.cat((total.reshape(-1), squares.reshape(-1), self.count.new_tensor([count])))
             reduce_sum(moments)
-            total, squares, count = moments.split((self.sum.numel(), self.sum.numel(), 1))
-            self.sum.mul_(self.decay).add_(total)
-            self.sum_sq.mul_(self.decay).add_(squares)
-            self.count.mul_(self.decay).add_(count.squeeze(0))
+            total, squares, counted = moments.split((self.sum.numel(), self.sum.numel(), 1))
+            self.sum.mul_(self.decay).add_(total.view_as(self.sum))
+            self.sum_sq.mul_(self.decay).add_(squares.view_as(self.sum))
+            self.count.mul_(self.decay).add_(counted.squeeze(0))
             return
         if self.decay < 1.0:
-            self.count.mul_(self.decay).add_(flat.shape[0])
-            self.sum.mul_(self.decay).add_(flat.sum(0))
-            self.sum_sq.mul_(self.decay).add_(flat.square().sum(0))
+            self.count.mul_(self.decay).add_(count)
+            self.sum.mul_(self.decay).add_(total)
+            self.sum_sq.mul_(self.decay).add_(squares)
         else:
-            self.count.add_(flat.shape[0])
-            self.sum.add_(flat.sum(0))
-            self.sum_sq.add_(flat.square().sum(0))
+            self.count.add_(count)
+            self.sum.add_(total)
+            self.sum_sq.add_(squares)
 
     @torch.no_grad()
     def merge(self, initial: tuple[torch.Tensor, ...], steps: int) -> None:

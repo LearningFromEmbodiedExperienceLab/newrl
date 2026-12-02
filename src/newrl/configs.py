@@ -50,6 +50,7 @@ from .assets.robots import (
     assetx_m20s, assetx_spot, newton_anymal_c,
     assetx_g1,
 )
+from .collision import CollisionConfig, NewtonCollisionConfig
 from .sensors import SensorConfig, ContactSensorConfig, HeightMapConfig
 from .solver_adapters import MujocoSimConfig, SteelSimConfig
 from .terrains import (
@@ -75,8 +76,6 @@ class EnvironmentConfig:
     sim_dt: float = 0.005
     substeps: int = 4
     solver: MujocoSimConfig | SteelSimConfig = field(default_factory=MujocoSimConfig)
-    ground_stiffness: float = 1.0e3 # TODO: does not belong here?
-    ground_damping: float = 1.0e2
     graph_capture: bool = True
     deterministic: bool = False
     terrain: TerrainConfig | str | Callable[[newton.ModelBuilder], None] = field(
@@ -91,14 +90,12 @@ class EnvironmentConfig:
     output_physical_fields: tuple[tuple[str, str], ...] = ()
     output_mdp_fields: tuple[str, ...] = ()
     name: str = "custom"
-    collision: str = "newton"
+    # Contact detection backend; select a preset with task.collision=newton|mujoco|newrl.
+    collision: CollisionConfig = field(default_factory=NewtonCollisionConfig)
     sensors: dict[str, SensorConfig] = field(default_factory=dict)
     randomization: DomainRandomizationConfig | None = None
     perturbations: dict[str, PerturbationConfig] = field(default_factory=dict)
 
-    def __post_init__(self) -> None:
-        if self.collision not in ("newton", "mujoco", "newrl"):
-            raise ValueError("collision must be newton, mujoco, or newrl")
 
 
 def _g1_actions() -> dict[str, ActionConfig]:
@@ -280,10 +277,9 @@ def AnymalHikingTrack(*, history: int = 1, **overrides: Any) -> EnvironmentConfi
     """Follow a narrow trail with a forward terrain scan and a lookahead goal."""
     mdp = locomotion_mdp(HikingMDP, history=history)
     mdp.actions = {"position": JointPosition(scale=0.5)}
-    mdp.observations["command"] = ObservationGroup({
-        "goal": HikingGoal(),
-        "height_map": HeightMapObservation("trail_scan"),
-    })
+    mdp.observations["command"] = ObservationGroup({"goal": HikingGoal()})
+    # Spatial [C, H, W] scan for CNN encoders (see PPO's extero keys).
+    mdp.observations["extero"] = ObservationGroup({"height_map": HeightMapObservation("trail_scan")})
     mdp.rewards = {"tracking": RewardGroup({
         "progress": HikingProgress(weight=5.0),
         "action_rate": ActionRate(weight=0.01),

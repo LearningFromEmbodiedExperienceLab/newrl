@@ -20,6 +20,7 @@ from newrl.assets.robots import newton_anymal_c
 from newrl.solver_adapters import MujocoSimConfig, SteelSimConfig
 from newrl.utils.config import cs, load_config, main, save_config
 from newrl.utils.logging import RunLogger, WandbConfig
+from newrl.collision import MujocoCollisionConfig, NewrlCollisionConfig, NewtonCollisionConfig
 
 @dataclass
 class _Widget:
@@ -121,7 +122,9 @@ class ConfigTests(unittest.TestCase):
             cfg = resolve(TrainConfig, [
                 "task=AnymalLocoFlat", "algo=ppo", f"task.collision={mode}",
             ])
-            self.assertEqual(cfg.task.collision, mode)
+            self.assertIsInstance(cfg.task.collision, {
+                "newton": NewtonCollisionConfig, "mujoco": MujocoCollisionConfig, "newrl": NewrlCollisionConfig,
+            }[mode])
             self.assertIsInstance(cfg.task.solver, MujocoSimConfig)
         incompatible = resolve(TrainConfig, [
             "task=AnymalLocoFlat", "algo=ppo", "task.collision=mujoco", "task.solver=steel",

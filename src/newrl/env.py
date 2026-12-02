@@ -12,7 +12,7 @@ from .configs import EnvironmentConfig
 from .mdp.base import MDP
 from .scene import Scene
 from .solver_adapters import MujocoSimConfig
-from .terrain_collision import HybridTerrainCollision
+from .collision import MujocoCollisionConfig
 from .utils.nan_guard import NonFiniteError, check_finite, nonfinite_rows
 from .utils.profiling import StageProfiler
 from .utils.symmetry import SymmetryTransform
@@ -28,7 +28,8 @@ class _EnvironmentCore:
             raise ValueError("num_envs, substeps, and sim_dt must be positive")
         if not config.robots:
             raise ValueError("Configure at least one robot")
-        if config.collision == "mujoco" and not isinstance(config.solver, MujocoSimConfig):
+        mujoco_contacts = isinstance(config.collision, MujocoCollisionConfig)
+        if mujoco_contacts and not isinstance(config.solver, MujocoSimConfig):
             raise ValueError("collision=mujoco requires the MuJoCo solver")
         if not wp.get_device(config.device).is_cuda:
             raise ValueError("The batched environment requires CUDA")
@@ -48,16 +49,7 @@ class _EnvironmentCore:
         self.output_mdp_fields = tuple(
             dict.fromkeys(("episode_step", *config.output_mdp_fields))
         )
-        if config.collision == "newrl":
-            self.collision = HybridTerrainCollision(
-                self.model, self.scene.terrain_shapes, deterministic=config.deterministic
-            )
-        elif config.collision == "newton":
-            self.collision = newton.CollisionPipeline(
-                self.model, deterministic=config.deterministic
-            )
-        else:
-            self.collision = None
+        self.collision = config.collision.build(self.scene, deterministic=config.deterministic)
         contacts = self.collision.contacts() if self.collision is not None else None
         self._solver = config.solver.build(
             self.scene,
@@ -65,7 +57,7 @@ class _EnvironmentCore:
             self.scene.needs_torque,
             bool(self.scene.contact_sensors),
             deterministic=config.deterministic,
-            use_mujoco_contacts=config.collision == "mujoco",
+            use_mujoco_contacts=mujoco_contacts,
         )
         self.contacts = self._solver.contacts
         self.sim = self._solver.solver
@@ -87,7 +79,13 @@ class _EnvironmentCore:
     def observation_symmetry_transform(
         self, groups: tuple[str, ...]
     ) -> SymmetryTransform:
-        """Build a CPU transform in the order used to flatten those groups."""
+        """Build a CPU transform in the order used to flatten those groups.
+
+        A spatial group reflects its grid width, so it must be requested alone.
+        """
+        spatial = [name for name in groups if self.mdp.observations[name].spatial]
+        if spatial and len(groups) > 1:
+            raise ValueError(f"Spatial observation groups {spatial} must be reflected on their own")
         transforms = []
         for name in groups:
             try:

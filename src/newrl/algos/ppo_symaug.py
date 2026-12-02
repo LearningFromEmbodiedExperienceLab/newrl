@@ -4,6 +4,7 @@ The batch schema lives in ``algos.common.batch``. The trainer owns collection.
 """
 
 from contextlib import nullcontext
+from collections.abc import Mapping
 from dataclasses import dataclass
 from math import isfinite
 from typing import ClassVar, TYPE_CHECKING
@@ -29,6 +30,7 @@ from .common.batch import (
     stack_groups,
 )
 from .common.capture import CapturedUpdate
+from .common.encoders import ExteroEncoder, spatial_shapes
 from .common.modules import NormalActor, Value
 from .common.normalization import EmpiricalNormalization, ReturnNormalization
 from .common.optimizer import build_optimizer
@@ -101,6 +103,15 @@ class PPOSymAugConfig:
     policy_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
     # Observation groups concatenated in order for the critic.
     critic_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
+    # Spatial [C, H, W] groups encoded by CNNs and fused into the actor input.
+    # Groups the task does not define are skipped.
+    policy_extero_keys: tuple[str, ...] = ("extero",)
+    # Spatial groups encoded by CNNs and fused into the critic input.
+    critic_extero_keys: tuple[str, ...] = ("extero",)
+    # Feature width of each spatial group's CNN encoder.
+    extero_features: int = 64
+    # Output channels of the encoder's 3x3 convolutions; all but the first use stride 2.
+    extero_channels: tuple[int, ...] = (16, 32, 32)
     # Collect timing metrics for the learner update.
     profile: bool = False
     # Weight of the mirror-equivariance loss.
@@ -118,6 +129,8 @@ class PPOSymAugConfig:
                 f"Unknown activation {self.activation!r}; expected one of {tuple(_ACTIVATIONS)}"
             )
         clip_bounds(self.clip_eps)
+        if self.extero_features < 1 or not self.extero_channels or min(self.extero_channels) < 1:
+            raise ValueError("extero_features and extero_channels must be positive")
         if not isfinite(self.symmetry_coef) or self.symmetry_coef <= 0.0:
             raise ValueError("symmetry_coef must be finite and positive")
 
@@ -126,14 +139,24 @@ class PPOSymAugConfig:
             self,
             policy_dim=group_width(env.mdp, self.policy_obs_keys),
             critic_dim=group_width(env.mdp, self.critic_obs_keys),
+            policy_extero=spatial_shapes(env.mdp, self.policy_extero_keys),
+            critic_extero=spatial_shapes(env.mdp, self.critic_extero_keys),
             action_dim=env.action_dim,
             observation_mirror=env.observation_symmetry_transform(self.policy_obs_keys),
+            extero_mirrors={
+                name: env.observation_symmetry_transform((name,))
+                for name in spatial_shapes(env.mdp, self.policy_extero_keys)
+            },
             action_mirror=env.scene.action_symmetry_transform(),
             device=env.device,
         )
 
 
 cs.store(PPOSymAugConfig.algo_id, PPOSymAugConfig(), group="algo")
+
+
+# Batch key holding raw spatial observation groups in compact dtypes.
+EXTERO = "extero"
 
 
 class PPOSymAug(nn.Module):
@@ -144,8 +167,11 @@ class PPOSymAug(nn.Module):
         policy_dim: int,
         critic_dim: int,
         action_dim: int,
+        policy_extero: Mapping[str, torch.Size] | None = None,
+        critic_extero: Mapping[str, torch.Size] | None = None,
         observation_mirror: SymmetryTransform,
         action_mirror: SymmetryTransform,
+        extero_mirrors: Mapping[str, SymmetryTransform] | None = None,
         device: torch.device | str = "cpu",
     ) -> None:
         super().__init__()
@@ -154,15 +180,29 @@ class PPOSymAug(nn.Module):
         self.action_mirror = action_mirror
         activation = _ACTIVATIONS[cfg.activation]
         self.clip_eps = clip_bounds(cfg.clip_eps)
+        policy_extero, critic_extero = dict(policy_extero or {}), dict(critic_extero or {})
         self.actor = NormalActor(
-            policy_dim,
+            policy_dim + cfg.extero_features * len(policy_extero),
             action_dim,
             cfg.actor_hidden,
             activation,
             min_std=cfg.min_std,
             max_std=cfg.max_std,
         )
-        self.critic = Value(critic_dim, cfg.critic_hidden, activation)
+        self.critic = Value(critic_dim + cfg.extero_features * len(critic_extero), cfg.critic_hidden, activation)
+        # Built after the trunks, so blind tasks keep their initialization and checkpoints.
+        self.policy_extero = ExteroEncoder(
+            policy_extero, features=cfg.extero_features, channels=cfg.extero_channels,
+        )
+        self.critic_extero = ExteroEncoder(
+            critic_extero, features=cfg.extero_features, channels=cfg.extero_channels,
+        )
+        mirrors = dict(extero_mirrors or {})
+        if set(mirrors) != set(self.policy_extero.names):
+            raise ValueError("PPO SymAug needs a width reflection for every policy spatial group")
+        self.extero_mirrors = nn.ModuleDict(mirrors)
+        # Raw spatial groups stored once per transition for both encoders.
+        self._extero_names = tuple(dict.fromkeys((*self.policy_extero.names, *self.critic_extero.names)))
         self.policy_norm = EmpiricalNormalization(policy_dim)
         self.critic_norm = EmpiricalNormalization(critic_dim)
         self.return_norm = ReturnNormalization(cfg.gamma)
@@ -170,7 +210,8 @@ class PPOSymAug(nn.Module):
         self.to(device)
         capture = cfg.capture_update and self.device.type == "cuda"
         self.optimizer = build_optimizer(
-            self.actor, self.critic, lr=cfg.lr,
+            nn.ModuleList([self.actor, self.policy_extero]),
+            nn.ModuleList([self.critic, self.critic_extero]), lr=cfg.lr,
             kind="muon" if cfg.muon else "adamw",
             weight_decay=cfg.weight_decay, muon_weight_decay=cfg.weight_decay,
             capturable=capture,
@@ -209,13 +250,16 @@ class PPOSymAug(nn.Module):
         policy_observation = stack_groups(observation, self.cfg.policy_obs_keys)
         critic_observation = stack_groups(observation, self.cfg.critic_obs_keys)
         normalized = self.policy_norm(policy_observation.to(self.device))
-        distribution = self.actor.distribution(normalized)
+        # Spatial statistics stay frozen while acting; train_op refreshes them after the update.
+        distribution = self.actor.distribution(self.policy_extero.fuse(normalized, observation))
         action = distribution.mean if deterministic else distribution.rsample()
         tensordict[POLICY_OBSERVATION] = normalized
         tensordict["mirrored_policy_observation"] = self.policy_norm.normalize(
             self.observation_mirror(policy_observation.to(self.device))
         )
         tensordict[CRITIC_OBSERVATION] = critic_observation
+        for name in self._extero_names:
+            tensordict[EXTERO, name] = observation[name]
         tensordict[ACTION] = action
         tensordict[ACTION_LOG_PROB] = distribution.log_prob(action).sum(
             -1, keepdim=True
@@ -231,6 +275,8 @@ class PPOSymAug(nn.Module):
         transition[NEXT_CRITIC_OBSERVATION] = stack_groups(
             transition["next", "observation"], self.cfg.critic_obs_keys
         ).detach()
+        for name in self.critic_extero.names:
+            transition["next", EXTERO, name] = transition["next", "observation", name]
         return transition.exclude("observation", "physical_state", ("next", "observation"), ("next", "physical_state"), ("next", "mdp_state"))
 
     def train_op(self, batch: TensorDict) -> dict[str, float]:
@@ -261,12 +307,17 @@ class PPOSymAug(nn.Module):
                 [batch[CRITIC_OBSERVATION], batch[NEXT_CRITIC_OBSERVATION]], dim=1
             ), distributed=True
         )
+        if self.critic_extero.names:
+            self.critic_extero.update(batch[EXTERO], distributed=True)
+            self.critic_extero.update(batch["next", EXTERO], distributed=True)
         with self.critic_norm.freeze():
             with torch.no_grad():
-                value = self.critic(self.critic_norm(batch[CRITIC_OBSERVATION]))
-                next_value = self.critic(
-                    self.critic_norm(batch[NEXT_CRITIC_OBSERVATION])
-                )
+                value = self.critic(self.critic_extero.fuse(
+                    self.critic_norm(batch[CRITIC_OBSERVATION]), batch.get(EXTERO),
+                ))
+                next_value = self.critic(self.critic_extero.fuse(
+                    self.critic_norm(batch[NEXT_CRITIC_OBSERVATION]), batch.get(("next", EXTERO)),
+                ))
                 advantage, returns = generalized_advantage(
                     reward,
                     batch[TERMINATED],
@@ -291,6 +342,8 @@ class PPOSymAug(nn.Module):
                 batch_size=batch.batch_size,
                 device=self.device,
             )
+            if self._extero_names:
+                training[EXTERO] = batch[EXTERO]
             last_epoch: list[TensorDict] = []
             training["mirrored_policy_observation"] = batch["mirrored_policy_observation"]
             stage = nullcontext if profiler is None else profiler.stage
@@ -307,15 +360,21 @@ class PPOSymAug(nn.Module):
         }
         with torch.no_grad(), self.critic_norm.freeze():
             new_log_prob = self.actor.log_prob(
-                batch[POLICY_OBSERVATION], batch[ACTION]
+                self.policy_extero.fuse(batch[POLICY_OBSERVATION], batch.get(EXTERO)), batch[ACTION]
             )
             log_ratio = new_log_prob - batch[ACTION_LOG_PROB]
             rollout_metrics["actor/policy_gain"] = (log_ratio * advantage).mean()
-            predicted = self.critic(self.critic_norm(batch[CRITIC_OBSERVATION]))
+            predicted = self.critic(self.critic_extero.fuse(
+                self.critic_norm(batch[CRITIC_OBSERVATION]), batch.get(EXTERO),
+            ))
             return_variance = returns.var().clamp_min(1e-7)
             rollout_metrics["critic/explained_var"] = (
                 1.0 - (predicted - returns).square().mean() / return_variance
             )
+        # Refresh spatial policy statistics only now, so acting and every update
+        # of this batch used the same ones and the first PPO ratio is exactly one.
+        if self.policy_extero.names:
+            self.policy_extero.update(batch[EXTERO], distributed=True)
         metrics = average_metrics(collect_metrics(last_epoch, rollout_metrics), self.device)
         metrics["actor/lr"] = self.optimizer.param_groups[0]["lr"]
         if profiler is not None:
@@ -329,8 +388,9 @@ class PPOSymAug(nn.Module):
         return dict(sorted(metrics.items()))
 
     def _update_batch(self, batch: TensorDict) -> TensorDict:
-        observation = batch[POLICY_OBSERVATION]
-        distribution = self.actor.distribution(observation)
+        distribution = self.actor.distribution(
+            self.policy_extero.fuse(batch[POLICY_OBSERVATION], batch.get(EXTERO))
+        )
         log_prob = distribution.log_prob(batch[ACTION]).sum(-1, keepdim=True)
         log_ratio = log_prob - batch[ACTION_LOG_PROB]
         ratio = log_ratio.exp()
@@ -339,9 +399,13 @@ class PPOSymAug(nn.Module):
         clipped = ratio.clamp(1.0 - lower, 1.0 + upper)
         policy_loss = -torch.min(ratio * advantage, clipped * advantage).mean()
         entropy = distribution.entropy().sum(-1, keepdim=True).mean()
-        value = self.critic(self.critic_norm.normalize(batch[CRITIC_OBSERVATION]))
+        value = self.critic(self.critic_extero.fuse(
+            self.critic_norm.normalize(batch[CRITIC_OBSERVATION]), batch.get(EXTERO),
+        ))
         value_loss = (value - batch["ret"]).square().mean()
-        mirrored_observation = batch["mirrored_policy_observation"]
+        mirrored_observation = self.policy_extero.fuse(
+            batch["mirrored_policy_observation"], batch.get(EXTERO), self.extero_mirrors,
+        )
         mirrored_mean = self.actor.mean(self.actor.backbone(mirrored_observation))
         scale = self.actor.scale()
         symmetry_loss = F.mse_loss(
@@ -357,10 +421,10 @@ class PPOSymAug(nn.Module):
         loss.backward()
         average_gradients(self.parameters())
         actor_grad = torch.nn.utils.clip_grad_norm_(
-            self.actor.parameters(), self.cfg.max_grad_norm
+            [*self.actor.parameters(), *self.policy_extero.parameters()], self.cfg.max_grad_norm
         )
         critic_grad = torch.nn.utils.clip_grad_norm_(
-            self.critic.parameters(), self.cfg.max_grad_norm
+            [*self.critic.parameters(), *self.critic_extero.parameters()], self.cfg.max_grad_norm
         )
         self.optimizer.step()
         detached_ratio = ratio.detach()

@@ -59,13 +59,21 @@ def _check_column_shape(
             )
 
 
+def is_spatial(term: object) -> bool:
+    """Whether an observation term is a [C, H, W] grid or image."""
+    return bool(getattr(term, "spatial", False))
+
+
 @dataclass(frozen=True)
 class ObservationGroup:
     """Concatenate named observation terms in definition order.
 
-    Accepts a dict or name-term pairs and stores a tuple of pairs.
-    ``shape`` is the flattened per-world width. ``__call__`` returns
-    ``[num_envs, *shape]``.
+    Accepts a dict or name-term pairs and stores a tuple of pairs. A group is
+    either all vector terms or all spatial terms (``spatial = True`` on the term,
+    shape [C, H, W]); mixing them raises. Vector groups flatten each term and
+    concatenate, so ``shape`` is the per-world width. Spatial groups keep their
+    grid: terms must share H, W and dtype, concatenate along channels, and
+    ``shape`` is [sum C, H, W]. ``__call__`` returns ``[num_envs, *shape]``.
     """
 
     terms: tuple[tuple[str, ObservationTerm], ...] | dict[str, ObservationTerm] = field(
@@ -74,14 +82,33 @@ class ObservationGroup:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "terms", _term_pairs(self.terms, "observation"))
+        kinds = {name: is_spatial(term) for name, term in self.terms}
+        if len(set(kinds.values())) > 1:
+            spatial = sorted(name for name, kind in kinds.items() if kind)
+            raise ValueError(f"Observation group mixes spatial terms {spatial} with vector terms")
 
     def _initialize(self, scene: "Scene") -> "ObservationGroup":
-        return replace(
+        bound = replace(
             self, terms=tuple((name, _bind(term, scene)) for name, term in self.terms)
         )
+        if bound.spatial:
+            shapes = {name: tuple(term.shape) for name, term in bound.terms}
+            if any(len(shape) != 3 for shape in shapes.values()):
+                raise ValueError(f"Spatial observation terms must have shape [C, H, W], got {shapes}")
+            if len({shape[1:] for shape in shapes.values()}) > 1:
+                raise ValueError(f"Spatial observation terms in one group need equal H and W, got {shapes}")
+        return bound
+
+    @cached_property
+    def spatial(self) -> bool:
+        """Whether this group holds [C, H, W] grid or image terms."""
+        return any(is_spatial(term) for _, term in self.terms)
 
     @cached_property
     def shape(self) -> torch.Size:
+        if self.spatial:
+            first = self.terms[0][1].shape
+            return torch.Size((sum(term.shape[0] for _, term in self.terms), *first[1:]))
         return torch.Size((sum(term.shape.numel() for _, term in self.terms),))
 
     @cached_property
@@ -89,6 +116,7 @@ class ObservationGroup:
         return tuple(name for name, _ in self.terms)
 
     def symmetry_transform(self, scene: "Scene") -> SymmetryTransform:
+        """Reflection of the group's last dimension: features, or grid width W."""
         transforms = []
         for name, term in self.terms:
             mirror = getattr(term, "symmetry_transform", None)
@@ -96,15 +124,24 @@ class ObservationGroup:
                 raise ValueError(f"Observation term {name!r} does not declare a mirror")
             try:
                 transform = mirror(scene)
-                if transform.indices.numel() != term.shape.numel():
+                width = term.shape[-1] if self.spatial else term.shape.numel()
+                if transform.indices.numel() != width:
                     raise ValueError(
-                        "Mirror width does not match the term's flattened shape"
+                        "Mirror width does not match the term's grid width"
+                        if self.spatial else "Mirror width does not match the term's flattened shape"
                     )
             except ValueError as exc:
                 raise ValueError(
                     f"Cannot reflect observation term {name!r}: {exc}"
                 ) from exc
             transforms.append(transform)
+        if self.spatial:
+            # Channels share the grid, so every term must reflect the width identically.
+            first = transforms[0]
+            if any(not (torch.equal(t.indices, first.indices) and torch.equal(t.signs, first.signs))
+                   for t in transforms[1:]):
+                raise ValueError("Spatial terms in one group must share a width reflection")
+            return first
         return SymmetryTransform.cat(transforms)
 
     def __call__(
@@ -116,6 +153,14 @@ class ObservationGroup:
         parts = []
         for name, term in self.terms:
             value = term(physical_state, mdp_state)
+            if self.spatial:
+                if value.shape != (*mdp_state.batch_size, *term.shape):
+                    raise ValueError(
+                        f"Spatial observation term {name!r} has shape {tuple(value.shape)} "
+                        f"but declares {tuple(term.shape)}"
+                    )
+                parts.append(value)
+                continue
             flat = value.reshape(*mdp_state.batch_size, -1)
             if flat.shape[-1] != term.shape.numel():
                 raise ValueError(
@@ -123,7 +168,12 @@ class ObservationGroup:
                     f"but declares {tuple(term.shape)}"
                 )
             parts.append(flat)
-        return torch.cat(parts, dim=-1)
+        if not self.spatial:
+            return torch.cat(parts, dim=-1)
+        if len({part.dtype for part in parts}) > 1:
+            raise ValueError(f"Spatial observation terms in one group need one dtype, got "
+                             f"{ {name: part.dtype for (name, _), part in zip(self.terms, parts)} }")
+        return torch.cat(parts, dim=-3)
 
 
 @dataclass(frozen=True)

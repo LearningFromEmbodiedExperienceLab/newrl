@@ -2,6 +2,7 @@ import unittest
 
 import newton
 import numpy as np
+import torch
 import warp as wp
 
 from newrl.terrains import flat_ground_mesh
@@ -264,3 +265,38 @@ class TestTerrainCollision(unittest.TestCase):
         c = p.contacts
         np.testing.assert_allclose(c.rigid_contact_margin1.numpy()[0], 0.11)
         np.testing.assert_allclose(c.rigid_contact_point1.numpy()[0], 0, atol=1e-5)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+class CollisionPresetTests(unittest.TestCase):
+    def test_terrain_material_and_newrl_cache_settings_reach_the_scene(self):
+        from newrl.collision import NewrlCollisionConfig
+        from newrl.commands.train import TrainConfig
+        from newrl.configs import AnymalLocomotion
+        from newrl.env import StatefulEnvironment
+        from newrl.terrains import FlatMeshTerrainConfig
+        from newrl.utils.config import resolve
+
+        cfg = resolve(TrainConfig, [
+            "task=AnymalLocoFlat", "algo=ppo", "task.collision=newrl", "task.collision.max_cached_faces=8",
+            "task.collision.cache_skin=0.02",
+        ])
+        self.assertEqual((cfg.task.collision.max_cached_faces, cfg.task.collision.cache_skin), (8, 0.02))
+        env = StatefulEnvironment(AnymalLocomotion(
+            num_envs=1, graph_capture=False,
+            terrain=FlatMeshTerrainConfig(resolution=16, contact_stiffness=5.0e3, contact_damping=7.0),
+            collision=NewrlCollisionConfig(max_cached_faces=8, cache_skin=0.02),
+        ))
+        ke = env.model.shape_material_ke.numpy()
+        kd = env.model.shape_material_kd.numpy()
+        terrain = env.scene.terrain_shapes
+        others = [index for index in range(len(ke)) if index not in terrain]
+        self.assertTrue(np.allclose(ke[terrain], 5.0e3) and np.allclose(kd[terrain], 7.0))
+        self.assertFalse(np.isclose(ke[others], 5.0e3).any())
+        collider = env.collision.terrain_colliders[0]
+        self.assertLessEqual(collider.faces.shape[0], 8)
+        self.assertEqual(collider.cache_skin, 0.02)
+        env.reset()
+        action = torch.zeros(1, env.action_dim, device=env.device)
+        from tensordict import TensorDict
+        env.step(TensorDict({"action": action}, [1]))
