@@ -21,6 +21,17 @@ from .utils.profiling import StageProfiler
 from .utils.symmetry import SymmetryTransform
 
 
+def _describe_values(values, prefix: str = "") -> list[str]:
+    lines = []
+    for key, value in values.items():
+        name = f"{prefix}{key}"
+        if isinstance(value, TensorDict):
+            lines.extend(_describe_values(value, f"{name}."))
+        else:
+            lines.append(f"  {name}: {tuple(value.shape)} {value.dtype}")
+    return lines
+
+
 class SolverCapacityError(RuntimeError):
     """Raised when a physics step dropped constraints because solver capacity ran out."""
 
@@ -373,12 +384,22 @@ class _EnvironmentCore:
         return views
 
     def describe(self) -> str:
-        """Summarize the fixed simulator checkpoint and the physical read plan."""
+        """Summarize the fixed simulator checkpoint, task state, and physical read plan."""
         lines = [f"{self.config.name}  worlds {self.num_envs}", "sim_state"]
         for name, view in self._checkpoint_views().items():
             lines.append(f"  {name}: {tuple(view.shape)} {view.dtype}")
+        lines.append("mdp_state")
+        lines.extend(_describe_values(self._mdp_schema()))
         lines.append(repr(self.scene.physical_read_plan))
         return "\n".join(lines)
+
+    def _mdp_schema(self) -> TensorDict:
+        """Task state as allocated for every world, including reset-filled fields."""
+        state = self.mdp.initial_state(self.num_envs, self.action_dim, self.device)
+        refresh = getattr(self.mdp, "_refresh_reference", None)
+        if refresh is not None:
+            refresh(state)
+        return state
 
     def _snapshot(self) -> TensorDict:
         return TensorDict(
