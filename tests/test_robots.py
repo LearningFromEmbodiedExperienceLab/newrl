@@ -160,6 +160,13 @@ class ActuatorSpecTests(unittest.TestCase):
         joints = scalar_joints(builder)
         labels = [builder.joint_label[joint] for joint in joints]
         self.assertEqual(len(joints), 29)
+        for side in ("left", "right"):
+            foot_shapes = {
+                label.rsplit("/", 1)[-1]
+                for label, flags in zip(builder.shape_label, builder.shape_flags, strict=True)
+                if f"{side}_foot" in label and flags & newton.ShapeFlags.COLLIDE_SHAPES
+            }
+            self.assertEqual(foot_shapes, {f"{side}_foot{index}_collision" for index in (1, 2, 6, 7)})
         stiffness, damping, armature, effort, speed, _, _ = config._gains(labels)
         layout = ActionLayout(G1Locomotion().mdp.actions, {"robot": (builder, joints)}, 0.005)
         scales = [channel.scale for channel in layout.channels[layout.slices["position"]]]

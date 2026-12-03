@@ -406,6 +406,7 @@ model-training windows stop contributing after their first episode boundary.
 `algo.warmup_steps`, `buffer_steps`, `wm_window`, `wm_updates`, and `wm_batch`
 control real replay and model fitting. `update_every` controls real collection
 between updates; `horizon` and `imagination_batch` control imagined updates.
+The imagination batch defaults to 2,048 starts with a 32-step horizon.
 Imagination starts must have enough reference frames remaining. Tracking uses
 differentiable fall survival for policy gradients while real environments retain
 hard termination thresholds; time limits retain value bootstrap.
@@ -423,7 +424,7 @@ bodies, in addition to invariant generalized-coordinate features and actions.
 of the actor and critic. They are recomputed from predicted physical states
 during imagination, with gradients through FK.
 
-Defaults match the reference explicit/simple learner: Muon for hidden matrices
+The optimizer defaults follow the reference explicit/simple learner: Muon for hidden matrices
 and zero-decay Adam for boundary matrices, biases and normalization parameters
 (`algo.optim=muon_adam`, `algo.critic_optim=muon_adam`), BF16 hidden computation
 with FP32 heads/state integration (`algo.amp=bf16`), and compiled dynamics/FK.
@@ -432,6 +433,12 @@ calls before capture/replay; disable these with `algo.capture_wm_update=false`
 and `algo.capture_policy_critic_update=false`. `algo.compile_world_model=false`
 disables model compilation; `algo.amp=none` selects FP32 throughout.
 The CPU path uses eager FP32 computation without capture.
+
+G1 tracking enables `task.compile_mdp=true` for real environment transitions.
+SuperMimic uses `algo.compile_mdp=true` to compile transitions for its filtered
+imagination MDP on CUDA. Each owner keeps its compiled callable separately
+from the MDP's eager `step` method. Set either option to `false` for eager
+evaluation on that path.
 
 Checkpoints contain the prepared task, model parameters, normalizers, all three
 optimizers, and learner counters. They support ordinary playback, including a

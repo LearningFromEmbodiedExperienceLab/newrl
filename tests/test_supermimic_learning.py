@@ -88,7 +88,7 @@ class LearningTests(unittest.TestCase):
         batch=learner.replay.sample_windows(32,2)
         def error():
             with torch.no_grad():
-                predicted=learner.wm.rollout(learner.mdp,batch['state'][:,0],batch['mdp_state'][:,0],batch['action'])
+                predicted=learner.wm.rollout(learner.mdp,batch['state'][:,0],batch['mdp_state'][:,0],batch['action'],mdp_step=learner._mdp_step)
                 return learner.representation.compute_loss(predicted['state'],batch['next','state'],batch['valid']).item()
         before=error()
         actor=copy.deepcopy(learner.actor.state_dict())
@@ -180,6 +180,8 @@ class LearningTests(unittest.TestCase):
         config=resolve(TrainConfig,['task=G1LAFAN1Tracking','algo=supermimic'])
         self.assertIsInstance(config.algo,SuperMimicConfig)
         self.assertEqual(load(dump(config.algo)),config.algo)
+        self.assertTrue(config.task.compile_mdp)
+        self.assertTrue(load(dump(config.task)).compile_mdp)
 
     def test_dynamics_body_positions_are_independent_inputs_with_real_only_statistics(self):
         from newrl.mdp.observations import BodyPosition
@@ -197,7 +199,7 @@ class LearningTests(unittest.TestCase):
         action = torch.zeros(3,2)
         learner.wm.update_normalization(self.initial, action, physical, memory)
         norm = copy.deepcopy(learner.wm.observation_norm.state_dict())
-        learner.wm.rollout(learner.mdp,self.initial,memory,action[:,None].expand(3,2,2))
+        learner.wm.rollout(learner.mdp,self.initial,memory,action[:,None].expand(3,2,2),mdp_step=learner._mdp_step)
         torch.testing.assert_close(norm,learner.wm.observation_norm.state_dict())
         self.assertEqual(learner.actor[0].layers[0].in_features,4)
         self.assertEqual(learner.wm.network[0].layers[0].in_features,14+2+12)
@@ -239,11 +241,11 @@ class LearningTests(unittest.TestCase):
 
     def test_reference_defaults(self):
         cfg = SuperMimicConfig()
-        self.assertEqual((cfg.wm_updates,cfg.imagination_batch,cfg.horizon,cfg.critic_epochs),(10,4096,32,5))
+        self.assertEqual((cfg.wm_updates,cfg.imagination_batch,cfg.horizon,cfg.critic_epochs),(10,2048,32,5))
         self.assertEqual(cfg.wm_hidden,(2048,2048,2048))
         self.assertEqual(cfg.actor_hidden,(512,512,512))
         self.assertEqual((cfg.optim,cfg.critic_optim,cfg.amp),('muon_adam','muon_adam','bf16'))
-        self.assertTrue(cfg.normalize_reward and cfg.compile_world_model and cfg.capture_wm_update and cfg.capture_policy_critic_update)
+        self.assertTrue(cfg.normalize_reward and cfg.compile_world_model and cfg.compile_mdp and cfg.capture_wm_update and cfg.capture_policy_critic_update)
 
 
 if __name__=='__main__':unittest.main()

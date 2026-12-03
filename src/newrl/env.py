@@ -53,6 +53,10 @@ class _EnvironmentCore:
                 for name, perturbation in config.perturbations.items()
             }
             self.mdp = self.scene._initialize(mdp if mdp is not None else config.mdp)
+        self._mdp_transition = (
+            torch.compile(self.mdp.step, fullgraph=True, dynamic=False, isolate_recompiles=True)
+            if config.compile_mdp else self.mdp.step
+        )
         self.output_mdp_fields = tuple(
             dict.fromkeys(("episode_step", *config.output_mdp_fields))
         )
@@ -282,7 +286,7 @@ class _EnvironmentCore:
     def _step(self, sim_inputs: TensorDict, mdp_state: TensorDict) -> tuple[TensorDict, TensorDict]:
         action, physical_state = self._physics_step(sim_inputs)
         with self._profile_stage("mdp"):
-            next_mdp_state, result = self.mdp.step(physical_state, mdp_state, action)
+            next_mdp_state, result = self._mdp_transition(physical_state, mdp_state, action)
             transition = self._transition(physical_state, next_mdp_state, result)
         if self.nan_guard:
             self._check_step(action, transition)

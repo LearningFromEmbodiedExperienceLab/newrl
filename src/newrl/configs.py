@@ -80,6 +80,7 @@ class EnvironmentConfig:
     substeps: int = 4
     solver: MujocoSimConfig | SteelSimConfig = field(default_factory=MujocoSimConfig)
     graph_capture: bool = True
+    compile_mdp: bool = False
     deterministic: bool = False
     terrain: TerrainConfig | str | Callable[[newton.ModelBuilder], None] = field(
         default_factory=PlaneTerrainConfig
@@ -224,7 +225,10 @@ def G1MotionTracking(*, history: int = 1, **overrides: Any) -> EnvironmentConfig
         },
         truncations={"timeout": Timeout(1000), "clip_end": ClipEnd()},
     )
-    options = dict(num_envs=4096, robots={"robot": assetx_g1}, mdp=mdp, name="G1LAFAN1Tracking")
+    options = dict(
+        num_envs=4096, robots={"robot": assetx_g1}, mdp=mdp,
+        compile_mdp=True, name="G1LAFAN1Tracking",
+    )
     options.update(overrides)
     return EnvironmentConfig(**options)
 

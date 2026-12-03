@@ -55,7 +55,7 @@ class SuperMimicConfig:
     # Dynamics optimizer steps per collection cycle.
     wm_updates: int = 10
     # Replay states used to start each imagined rollout batch.
-    imagination_batch: int = 4096
+    imagination_batch: int = 2048
     # Number of imagined transitions before bootstrapping.
     horizon: int = 32
     # Hidden layer widths of the actor.
@@ -63,7 +63,7 @@ class SuperMimicConfig:
     # Hidden layer widths of the critic.
     critic_hidden: tuple[int, ...] = (512, 256, 256)
     # Hidden layer widths of the dynamics network.
-    wm_hidden: tuple[int, ...] = (2048, 2048, 2048)
+    wm_hidden: tuple[int, ...] = (1024, 1024, 1024)
     # Number of independently trained value heads.
     critic_heads: int = 2
     # Passes over the imagined transitions.
@@ -100,6 +100,8 @@ class SuperMimicConfig:
     amp: str = 'bf16'
     # Compile the CUDA dynamics prediction and forward kinematics.
     compile_world_model: bool = True
+    # Compile task transitions used by dynamics training and imagination.
+    compile_mdp: bool = True
     # Capture and replay the CUDA dynamics optimizer update.
     capture_wm_update: bool = True
     # Capture and replay the CUDA actor and critic update.
@@ -244,6 +246,10 @@ class SuperMimic(nn.Module):
         super().__init__()
         self.config, self.mdp = config, mdp
         self.device = torch.device(device)
+        self._mdp_step = (
+            torch.compile(mdp.step, fullgraph=True, dynamic=False, isolate_recompiles=True)
+            if config.compile_mdp and self.device.type == 'cuda' else mdp.step
+        )
         if config.amp == 'bf16' and self.device.type == 'cuda':
             with torch.cuda.device(self.device):
                 if not torch.cuda.is_bf16_supported():
@@ -403,7 +409,10 @@ class SuperMimic(nn.Module):
     def _update_world_model_batch(self, batch: TensorDict) -> TensorDict:
         cfg = self.config
         action = torch.where(batch['valid'], batch['action'], 0.)
-        prediction = self.wm.rollout(self.mdp, batch['state'][:, 0], batch['mdp_state'][:, 0], action)
+        prediction = self.wm.rollout(
+            self.mdp, batch['state'][:, 0], batch['mdp_state'][:, 0], action,
+            mdp_step=self._mdp_step,
+        )
         state_loss = self.representation.compute_loss(prediction['state'], batch['next','state'], batch['valid'])
         reward_loss = ((prediction['reward'] - batch['next','reward']).abs() * batch['valid']).sum() / batch['valid'].sum().clamp_min(1)
         loss = state_loss + cfg.analytic_reward_loss_weight * reward_loss
@@ -433,7 +442,7 @@ class SuperMimic(nn.Module):
         for _ in range(horizon):
             action = self.actor_action(observation, memory)
             state, physical = self.wm.predict(state, action, physical, memory)
-            memory, transition = self.mdp.step(physical, memory, action)
+            memory, transition = self._mdp_step(physical, memory, action)
             observation = transition['observation']
             observations.append(observation)
             rewards.append(sum((value.sum(-1, keepdim=True) for value in transition['reward'].values()), action.new_zeros((*state.batch_size,1))))

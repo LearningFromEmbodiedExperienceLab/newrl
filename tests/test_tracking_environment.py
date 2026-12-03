@@ -141,6 +141,10 @@ class TrackingEnvironmentTests(unittest.TestCase):
         restored = env.mdp.restore_replay_state(real['mdp_state'])
         torch.testing.assert_close(restored, env.mdp_state)
         replay_state, replay = env.mdp.step(decoded, before, action)
+        self.assertNotIn('step', vars(learner.mdp))
+        compiled_state, compiled = learner._mdp_step(decoded, before, action)
+        torch.testing.assert_close(compiled_state, replay_state)
+        torch.testing.assert_close(compiled, replay, atol=2e-4, rtol=2e-4)
         torch.testing.assert_close(replay_state.select(*env.output_mdp_fields), real['mdp_state'])
         for key in ('reward', 'observation', 'terminated', 'truncated', 'done'):
             torch.testing.assert_close(replay[key], real[key], atol=2e-4, rtol=2e-4)
@@ -152,7 +156,12 @@ class TrackingEnvironmentTests(unittest.TestCase):
         imagined_physical = rep.decode(rep.apply_prediction(compact, prediction))
         _, imagined = env.mdp.step(imagined_physical, before, imagined_action)
         loss = -sum(group.sum() for group in imagined['reward'].values())
-        loss.backward()
+        expected_grad = torch.autograd.grad(loss, actor.weight, retain_graph=True)[0]
+        _, compiled_imagined = learner._mdp_step(imagined_physical, before, imagined_action)
+        compiled_loss = -sum(group.sum() for group in compiled_imagined['reward'].values())
+        torch.testing.assert_close(compiled_loss, loss)
+        compiled_loss.backward()
+        torch.testing.assert_close(actor.weight.grad, expected_grad, atol=2e-4, rtol=2e-4)
         self.assertTrue(torch.isfinite(actor.weight.grad).all())
         self.assertGreater(actor.weight.grad.abs().sum(), 0)
 

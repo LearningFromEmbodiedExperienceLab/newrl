@@ -8,6 +8,7 @@ from assetx import (
     NormalizeGeomNames,
     NormalizeJointNames,
     RemoveActuators,
+    RemoveGeoms,
     RemoveSceneSettings,
     RemoveSensors,
 )
@@ -29,6 +30,11 @@ def build_g1(vendor_dir: Path) -> MujocoAsset:
     return Compose([
         NormalizeGeomNames(),
         NormalizeJointNames(),
+        # Keep the two side rails and two outer toe capsules on each foot.
+        RemoveGeoms([
+            f"{side}_foot{index}_collision"
+            for side in ("left", "right") for index in (3, 4, 5)
+        ]),
         RemoveSensors(names=[".*"]),
         RemoveActuators(names=[".*"]),
         RemoveSceneSettings(),
