@@ -82,8 +82,12 @@ def playback_rows(
     resets: int,
     last: str | None,
     url: str | None,
+    activity: str | None = None,
 ) -> list[str]:
-    motion = "headless" if paused is None else ("paused" if paused else "running")
+    if activity is not None:
+        motion = activity
+    else:
+        motion = "headless" if paused is None else ("paused" if paused else "running")
     detail = f"resets {resets}"
     if last:
         detail += f"   last {last}"
