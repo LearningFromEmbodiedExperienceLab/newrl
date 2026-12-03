@@ -1,4 +1,8 @@
+from dataclasses import replace
 from pathlib import Path
+
+import mujoco
+import numpy as np
 
 from assetx import (
     AddDummyBody,
@@ -12,6 +16,7 @@ from assetx import (
     RemoveSceneSettings,
     RemoveSensors,
     RenameBodies,
+    Transform,
 )
 
 from newrl.utils.symmetry import mirrored
@@ -24,6 +29,57 @@ MENAGERIE_SPOT = (
     "71f066ad0be9cd271f7ed58c030243ef157af9f4/boston_dynamics_spot"
 )
 _SPOT_LEGS = ("fl", "fr", "hl", "hr")
+# Body inertials (mass [kg], COM, full inertia ixx iyy izz ixy ixz iyz) from judo's
+# spot_primitive model, which Sumo plans with. The menagerie model weighs 50.5 kg
+# without the arm (base alone 32.9 kg); these total 31.6 kg, matching the robot.
+# Its body frames match the menagerie's, so the values transfer directly.
+_JUDO_INERTIALS = {
+    "base_link": (16.70765207, (0.0, 0.0, -0.00496172), (0.081543792, 0.549231154, 0.569454373, 0.0, 0.0, 0.0)),
+    "fl_hip": (1.13688339, (-0.01586739, 0.00855842, 9.03e-06), (0.00122166, 0.00158957, 0.00172903, -0.00017754, 4.3e-07, -4.9e-07)),
+    "fl_uleg": (2.25620359, (0.00214442, -0.01110184, -0.07881204), (0.02692501, 0.02583907, 0.00318737, -8.782e-05, 0.00054873, 0.00207146)),
+    "fl_lleg": (0.33, (0.0059736, 0.0, -0.17466427), (0.00701356, 0.00709946, 0.00014529, 0.0, 6.6e-05, 0.0)),
+    "fr_hip": (1.13688339, (-0.01586739, -0.00855842, 9.03e-06), (0.00122166, 0.00158957, 0.00172903, 0.00017754, 4.3e-07, 4.9e-07)),
+    "fr_uleg": (2.25620359, (0.00214442, 0.01110184, -0.07881204), (0.02692501, 0.02583907, 0.00318737, 8.782e-05, 0.00054873, -0.00207146)),
+    "fr_lleg": (0.33, (0.0059736, 0.0, -0.17466427), (0.00701356, 0.00709946, 0.00014529, 0.0, 6.6e-05, 0.0)),
+    "hl_hip": (1.13688339, (0.01586739, 0.00855842, 9.03e-06), (0.00122166, 0.00158957, 0.00172903, 0.00017754, -4.3e-07, -4.9e-07)),
+    "hl_uleg": (2.25620359, (0.00214442, -0.01110184, -0.07881204), (0.02692501, 0.02583907, 0.00318737, -8.782e-05, 0.00054873, 0.00207146)),
+    "hl_lleg": (0.33, (0.0059736, 0.0, -0.17466427), (0.00701356, 0.00709946, 0.00014529, 0.0, 6.6e-05, 0.0)),
+    "hr_hip": (1.13688339, (0.01586739, -0.00855842, 9.03e-06), (0.00122166, 0.00158957, 0.00172903, -0.00017754, -4.3e-07, 4.9e-07)),
+    "hr_uleg": (2.25620359, (0.00214442, 0.01110184, -0.07881204), (0.02692501, 0.02583907, 0.00318737, 8.782e-05, 0.00054873, -0.00207146)),
+    "hr_lleg": (0.33, (0.0059736, 0.0, -0.17466427), (0.00701356, 0.00709946, 0.00014529, 0.0, 6.6e-05, 0.0)),
+}
+_JUDO_ARM_INERTIALS = {
+    "arm_link_sh0": (1.904699, (-0.008399, 0.000272, -0.024603), (0.008896, 0.004922, 0.007303, 5e-06, -0.000193, 3.3e-05)),
+    "arm_link_sh1": (1.85701942, (0.08084909, -0.00167243, 0.00045644), (0.00261526, 0.02703868, 0.02819929, -0.00040406, 0.00010019, 5.47e-06)),
+    "arm_link_el0": (0.94831958, (0.04476621, -0.0027113, 0.04991363), (0.00175909, 0.00269233, 0.00202854, 6.087e-05, 0.0009238, 5.217e-05)),
+    "arm_link_el1": (1.0175482, (-0.16867073, -0.01616121, 1.149e-05), (0.0011771, 0.01649389, 0.01689901, -0.00260549, 1.56e-06, -2.87e-06)),
+    "arm_link_wr0": (0.5826374, (0.00952465, -0.01144406, 1.86e-06), (0.00046738, 0.00044968, 0.00053616, 6.957e-05, 4e-07, 1.6e-07)),
+    "arm_link_wr1": (0.93335298, (0.09751283, 9.265e-05, -0.01120523), (0.00098836, 0.00197018, 0.00165791, -1.26e-06, -0.00036919, -7.4e-07)),
+    "arm_link_fngr": (0.22383315, (0.03565178, 0.000672, -0.01227516), (0.00025226, 0.00048453, 0.00059145, -5.36e-06, -0.00015067, 1.84e-06)),
+}
+
+
+class _SetInertials(Transform):
+    """Replace named bodies' inertials; full inertia tensors are stored in principal axes."""
+
+    def __init__(self, inertials: dict) -> None:
+        self.inertials = inertials
+
+    def transform(self, asset: MujocoAsset) -> MujocoAsset:
+        spec = asset.spec.copy()
+        for name, (mass, com, (ixx, iyy, izz, ixy, ixz, iyz)) in self.inertials.items():
+            body = spec.body(name)
+            if body is None:
+                raise ValueError(f"No body {name!r} to set inertials on")
+            values, axes = np.linalg.eigh(np.array([[ixx, ixy, ixz], [ixy, iyy, iyz], [ixz, iyz, izz]]))
+            if np.linalg.det(axes) < 0:
+                axes[:, 0] *= -1
+            quat = np.zeros(4)
+            mujoco.mju_mat2Quat(quat, axes.flatten())
+            body.mass, body.ipos, body.inertia, body.iquat = mass, com, values, quat
+            body.explicitinertial = True
+        return replace(asset, spec=spec)
+
 _SPOT_ARM_JOINTS = {
     "arm_sh0": -1,
     "arm_sh1": 1,
@@ -54,6 +110,7 @@ def _spot_leg_transforms() -> list:
         RemoveActuators(names=[".*"]),
         RemoveSceneSettings(),
         RenameBodies({"body": "base_link"}),
+        _SetInertials(_JUDO_INERTIALS),
         *(GeomsToBody([leg.upper()], f"{leg}_foot", mass=0.05) for leg in _SPOT_LEGS),
         ApproximateWithCapsule(
             [[f"{leg}_uleg_collision0"] for leg in _SPOT_LEGS],
@@ -72,11 +129,21 @@ def _spot_leg_transforms() -> list:
     ]
 
 
+# Gains and torque limits follow the RL locomotion policy on Spot hardware, as
+# used by Sumo (rai-opensource/sumo, sumo/tasks/spot/spot_constants.py).
+_SPOT_LEG_POSITION = {"(fl|hl)_hx": 0.12, "(fr|hr)_hx": -0.12, ".*_hy": 0.72, ".*_kn": -1.45}
+# Sumo's unstowed arm with the gripper closed; open is -1.54.
+_SPOT_ARM_POSITION = {
+    "arm_sh0": 0.0, "arm_sh1": -0.9, "arm_el0": 1.8, "arm_el1": 0.0,
+    "arm_wr0": -0.9, "arm_wr1": 0.0, "arm_f1x": 0.0,
+}
+
+
 def _spot_leg_actuators() -> tuple[ActuatorGroup, ...]:
     return (
         ActuatorGroup(
             joint_names=(".*_hx", ".*_hy"),
-            stiffness=60.0,
+            stiffness=75.0,
             damping=1.5,
             armature=0.01,
             effort_limit=45.0,
@@ -85,13 +152,31 @@ def _spot_leg_actuators() -> tuple[ActuatorGroup, ...]:
         ),
         ActuatorGroup(
             joint_names=(".*_kn",),
-            stiffness=60.0,
+            stiffness=75.0,
             damping=1.5,
             armature=0.01,
-            effort_limit=90.0,
+            effort_limit=60.0,
             velocity_limit=20.0,
             friction=0.01,
         ),
+    )
+
+
+def _spot_arm_actuators() -> tuple[ActuatorGroup, ...]:
+    return tuple(
+        ActuatorGroup(
+            joint_names=(joint,), stiffness=stiffness, damping=damping, armature=0.01,
+            effort_limit=effort, velocity_limit=10.0, friction=0.01,
+        )
+        for joint, stiffness, damping, effort in (
+            ("arm_sh0", 120.0, 2.0, 90.9),
+            ("arm_sh1", 120.0, 2.0, 181.8),
+            ("arm_el0", 120.0, 2.0, 90.9),
+            ("arm_el1", 100.0, 2.0, 30.3),
+            ("arm_wr0", 100.0, 2.0, 30.3),
+            ("arm_wr1", 100.0, 2.0, 30.3),
+            ("arm_f1x", 16.0, 0.32, 15.32),
+        )
     )
 
 
@@ -144,6 +229,7 @@ def build_spot_arm(vendor_dir: Path) -> MujocoAsset:
                 marker_size=0.01,
                 rgba=(1.0, 0.0, 0.0, 0.6),
             ),
+            _SetInertials(_JUDO_ARM_INERTIALS),
         ]
     ).transform(MujocoAsset.from_file(vendor_dir / "spot_arm.xml"))
 
@@ -154,7 +240,7 @@ def assetx_spot() -> RobotConfig:
         asset=cooked_usd(bundle),
         self_collision_groups=((r"(fl|fr|hl|hr)_lleg",),),
         position=(0.0, 0.0, 0.60),
-        joint_position={".*_hx": 0.0, ".*_hy": 1.04, ".*_kn": -1.8},
+        joint_position=_SPOT_LEG_POSITION,
         actuators=_spot_leg_actuators(),
         joint_mirror=_spot_leg_joint_mirror(),
         body_mirror=_spot_leg_body_mirror(),
@@ -165,41 +251,9 @@ def assetx_spot_arm() -> RobotConfig:
     bundle = cooked_robot("spot_arm", robot_model_dir())
     return RobotConfig(
         asset=cooked_usd(bundle),
-        self_collision_groups=((r"(fl|fr|hl|hr)_lleg",),),
         position=(0.0, 0.0, 0.60),
-        joint_position={
-            ".*_hx": 0.0,
-            ".*_hy": 1.04,
-            ".*_kn": -1.8,
-            "arm_sh0": 0.0,
-            "arm_sh1": -1.57,
-            "arm_el0": 1.57,
-            "arm_el1": 0.0,
-            "arm_wr0": 0.0,
-            "arm_wr1": 0.0,
-            "arm_f1x": -1.57,
-        },
-        actuators=(
-            *_spot_leg_actuators(),
-            ActuatorGroup(
-                joint_names=("arm_sh0", "arm_sh1", "arm_el0", "arm_el1", "arm_wr0", "arm_wr1"),
-                stiffness=60.0,
-                damping=2.0,
-                armature=0.01,
-                effort_limit=60.0,
-                velocity_limit=10.0,
-                friction=0.01,
-            ),
-            ActuatorGroup(
-                joint_names=("arm_f1x",),
-                stiffness=20.0,
-                damping=0.5,
-                armature=0.01,
-                effort_limit=15.0,
-                velocity_limit=10.0,
-                friction=0.01,
-            ),
-        ),
+        joint_position={**_SPOT_LEG_POSITION, **_SPOT_ARM_POSITION},
+        actuators=(*_spot_leg_actuators(), *_spot_arm_actuators()),
         joint_mirror=mirrored({
             **_spot_leg_joint_mirror(),
             **{name: (name, sign) for name, sign in _SPOT_ARM_JOINTS.items()},

@@ -93,7 +93,9 @@ for action size, channel order, previous-action observations, and symmetry.
 The step output contains the true successor
 observation, MDP outputs, optional physical snapshot, reward and ending flags.
 Implement action interfaces through the `ActionConfig` and `Action` ABCs.
-Use separate action classes for different command semantics.
+Use separate action classes for different command semantics. Joints outside
+the policy use `CommandedJointPosition`, which writes a decision-time MDP
+command field to their targets each control step.
 
 The shared collector in [rollout.py](src/newrl/algos/rollout.py) assembles a
 TensorDict with batch size `[num_envs]` for each real transition.

@@ -5,7 +5,7 @@ from .base import (
     SymmetryChannel, Target, WorldIds,
 )
 from .joint import (
-    JointActionChannel, JointPosition, JointPositionDelta, JointReferenceModel, JointValues,
+    CommandedJointPosition, JointActionChannel, JointPosition, JointPositionDelta, JointReferenceModel, JointValues,
     JointVelocity,
 )
 
@@ -14,6 +14,7 @@ __all__ = [
     "ActionChannel",
     "ActionConfig",
     "ActionLayout",
+    "CommandedJointPosition",
     "JointActionChannel",
     "JointOutput",
     "JointPosition",

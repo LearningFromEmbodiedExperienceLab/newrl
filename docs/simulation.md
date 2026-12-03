@@ -296,6 +296,31 @@ Actions that update at physics rate set `every_substep` and implement
 `apply_substep()`. Stateful actions expose their persistent tensors through
 `checkpoint_views()` and reset only the selected worlds.
 
+`CommandedJointPosition(joint_names=..., command=...)` drives joints that are
+outside the policy. It has no policy channels; each control step the layout
+calls `process_command(mdp_state)` after `process_action()`, and the component
+writes the decision-time `mdp_state[command]` (absolute positions, entity joint
+order) to the joints' targets. The MDP samples and replays the command like
+any other task state.
+
+### Spot with arm
+
+`task=SpotArmLoco` trains a leg policy for planner-steered loco-manipulation,
+following Sumo's split (arXiv 2604.08508): the policy controls the 12 leg
+joints, while the arm and gripper follow commanded joint targets. Its
+`ArmLocomotionMDP` extends velocity tracking with a body command (base height
+and pitch, positive nose down) and arm targets that move toward sampled goals
+at sampled joint speeds (0.5–4 rad/s), holding for 0.5–3 s, within Sumo's
+planner soft limits. A fifth of velocity resamples command standing still. The
+policy observes the velocity, body and arm commands. Training adds base pushes,
+horizontal gripper pulls of about 10–40 N, a payload of up to 2.2 kg at the
+finger, and foot friction and gain randomization.
+
+Both Spot robots use the gains and torque limits of Spot's RL locomotion
+policy on hardware (legs kp 75, kd 1.5, 45/45/60 N m; arm kp 120/100, kd 2),
+the standing pose `hx ±0.12, hy 0.72, kn −1.45`, and judo's body inertials
+(31.8 kg, 39.3 kg with the arm). The menagerie inertials weighed 50.5 kg.
+
 Use `env.scene.actions.channels` and `.slices` to inspect the bound policy
 order. A checkpoint's policy expects the same channel order and mapping
 during playback.

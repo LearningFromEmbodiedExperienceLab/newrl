@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, override
 import newton
 import torch
 import warp as wp
+from tensordict import TensorDict
 
 from newrl.utils.string import resolve_scene_names
 
@@ -141,6 +142,60 @@ class JointReferenceModel(_JointConfig):
         return _ReferenceJointAction(
             self.entity, joints, self.channels(labels, scales, "reference"), omega, zeta,
         )
+
+
+@dataclass(frozen=True, kw_only=True)
+class CommandedJointPosition(ActionConfig):
+    """Drive joints to absolute position targets taken from an MDP command field.
+
+    The component has no policy channels: the joints are outside the policy.
+    Each control step it writes the decision-time ``mdp_state[command]``
+    (``[num_envs, joints]``, in the entity's joint order) to their targets.
+    """
+
+    entity: str = "robot"
+    joint_names: str | tuple[str, ...] = ".*"
+    command: str = "joint_command"
+
+    @override
+    def build(self, robots: RobotTemplates, sim_dt: float) -> Action:
+        if self.entity not in robots:
+            raise ValueError(f"Action requires robot {self.entity!r}")
+        builder, joints = robots[self.entity]
+        labels = [builder.joint_label[joint] for joint in joints]
+        selected = tuple(resolve_scene_names(self.joint_names, labels))
+        if not selected:
+            raise ValueError(f"No joints match {self.joint_names!r}")
+        return _CommandedJointPosition(self.entity, selected, self.command)
+
+
+class _CommandedJointPosition(Action):
+    channels = ()
+
+    def __init__(self, entity: str, joints: tuple[int, ...], command: str) -> None:
+        self.command = command
+        self.joint_outputs = (JointOutput(entity, joints, "position"),)
+
+    @override
+    def _initialize(self, scene: "Scene", outputs: Mapping[Target, torch.Tensor]) -> None:
+        self.output = outputs["position"]
+
+    @override
+    def process_action(self, action: torch.Tensor) -> None:
+        pass
+
+    @override
+    def process_command(self, mdp_state: TensorDict) -> None:
+        command = mdp_state[self.command]
+        if command.shape != self.output.shape:
+            raise ValueError(
+                f"Command {self.command!r} has shape {tuple(command.shape)}, expected {tuple(self.output.shape)}"
+            )
+        self.output.copy_(command)
+
+    @override
+    def symmetry_channels(self) -> tuple[SymmetryChannel, ...]:
+        return ()
 
 
 def _values(spec: JointValues):

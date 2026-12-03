@@ -8,6 +8,7 @@ from typing import Literal, TYPE_CHECKING
 import newton
 import torch
 import warp as wp
+from tensordict import TensorDict
 
 from newrl.utils.symmetry import SymmetryTransform
 
@@ -57,6 +58,9 @@ class Action(ABC):
     @abstractmethod
     def process_action(self, action: torch.Tensor) -> None:
         """Consume this component's slice of the policy action once per control step."""
+
+    def process_command(self, mdp_state: TensorDict) -> None:
+        """Consume decision-time MDP command fields once per control step, after process_action."""
 
     def apply_substep(self, state: newton.State) -> None:
         """Update outputs before each solver substep if every_substep is set.
@@ -236,6 +240,10 @@ class ActionLayout:
             self._components.values(), action.split(self._widths, dim=-1), strict=True
         ):
             component.process_action(values)
+
+    def process_commands(self, mdp_state: TensorDict) -> None:
+        for component in self._components.values():
+            component.process_command(mdp_state)
 
     def apply_substep(
         self, control: newton.Control, state: newton.State, *, first_substep: bool,

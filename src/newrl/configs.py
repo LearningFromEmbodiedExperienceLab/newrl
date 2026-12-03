@@ -1,5 +1,6 @@
 """Scene, simulation, and task configuration for the batched environment."""
 
+from math import pi
 from typing import Any
 from functools import partial
 
@@ -9,7 +10,7 @@ from dataclasses import dataclass, field, replace
 import newton
 
 from .assets.objects import BoxConfig, CylinderConfig, ObjectConfig, ObjectVariants, SphereConfig, TableConfig
-from .mdp.actions import ActionConfig, JointPosition, JointVelocity
+from .mdp.actions import ActionConfig, CommandedJointPosition, JointPosition, JointVelocity
 from .assets.robots.g1 import g1_actuators
 from .mdp.base import MDP, ObservationGroup, RewardGroup
 from .mdp.episode_ends import HeightTermination, TiltTermination, Timeout
@@ -39,6 +40,9 @@ from .mdp.rewards import (
     BodyLinearVelocity2,
 )
 from .mdp.velocity import VelocityMDP
+from .mdp.arm_locomotion import (
+    ArmCommandObservation, ArmLocomotionMDP, BodyCommandObservation, TrackBodyHeight, TrackBodyPitch,
+)
 from .mdp.hiking import HikingFailure, HikingFinish, HikingGoal, HikingMDP, HikingProgress
 from .mdp.motion_tracking import MotionTrackingMDP
 from .mdp.episode_ends import ClipEnd, TrackingDeviation
@@ -48,7 +52,7 @@ from .randomization import BodyMassScale, DomainRandomizationConfig, JointGainSc
 from .perturbations import PerturbationConfig, RandomForcePulse
 from .assets.robots import (
     RobotConfig, assetx_as2, assetx_as2w, assetx_as2w_sphere,
-    assetx_m20s, assetx_spot, newton_anymal_c,
+    assetx_m20s, assetx_spot, assetx_spot_arm, newton_anymal_c,
     assetx_g1,
 )
 from .collision import CollisionConfig, NewrlCollisionConfig, NewtonCollisionConfig
@@ -330,6 +334,83 @@ def SpotLocomotion(
     )
 
 
+_SPOT_LEG_JOINTS = r"(fl|fr|hl|hr)_(hx|hy|kn)"
+# Sumo's planner soft limits around the unstowed arm (judo ARM_SOFT_*_JOINT_LIMITS)
+# and the gripper's closed (0) to open (-1.54) range.
+_SPOT_ARM_RANGES = {
+    "arm_sh0": (-1.0, 1.0),
+    "arm_sh1": (-1.9, -0.1),
+    "arm_el0": (1.0, 2.4),
+    "arm_el1": (-pi / 2, pi / 2),
+    "arm_wr0": (-1.6, 0.0),
+    "arm_wr1": (-pi / 4, pi / 4),
+    "arm_f1x": (-1.54, 0.0),
+}
+
+
+def SpotArmLocomotion(
+    *,
+    history: int = 1,
+    contact_observation: bool = False,
+    foot_slip_weight: float = 0.1,
+    **overrides: Any,
+) -> EnvironmentConfig:
+    """Leg policy for Spot with arm, steered by base velocity, height, pitch and arm targets.
+
+    The arm and gripper are outside the policy: the MDP samples planner-like
+    joint targets and ``CommandedJointPosition`` drives them, as in Sumo. The
+    policy keeps balance and tracks base commands under arm motion, end-effector
+    loads and pushes.
+    """
+    config = _velocity_locomotion(
+        assetx_spot_arm,
+        actions={
+            "legs": JointPosition(joint_names=_SPOT_LEG_JOINTS, scale=0.5),
+            "arm": CommandedJointPosition(joint_names="arm_.*", command="arm_command"),
+        },
+        base="base_link",
+        feet=".*_foot",
+        undesired_bodies=r"(fl|fr|hl|hr)_lleg",
+        history=history, contact_observation=contact_observation,
+        foot_slip_weight=foot_slip_weight,
+        mdp_type=ArmLocomotionMDP,
+        name="SpotArmLoco",
+    )
+    mdp = config.mdp
+    mdp.arm_joints = "arm_.*"
+    mdp.arm_ranges = dict(_SPOT_ARM_RANGES)
+    mdp.vy = (-0.7, 0.7)
+    mdp.observations["command"] = ObservationGroup({
+        "velocity_command": velocity_command,
+        "body_command": BodyCommandObservation(),
+        "arm_command": ArmCommandObservation(arm_joints="arm_.*"),
+    })
+    mdp.rewards["tracking"] = RewardGroup((
+        *mdp.rewards["tracking"].terms,
+        ("track_height", TrackBodyHeight(BodyHeight("robot", "base_link"), weight=1.0, sigma=0.05)),
+        ("track_pitch", TrackBodyPitch(ProjectedGravity("robot", "base_link"), weight=1.0, sigma=0.2)),
+    ))
+    # Effort penalties cover the policy's legs; the arm follows its command.
+    mdp.rewards["regularization"] = RewardGroup(tuple(
+        (name, replace(term, joint_names=_SPOT_LEG_JOINTS) if name in ("joint_energy1", "joint_vel2") else term)
+        for name, term in mdp.rewards["regularization"].terms
+    ))
+    config.perturbations = {
+        "push": RandomForcePulse(body="base_link"),
+        # Horizontal pulls at the gripper, about 10-40 N on the 39 kg robot.
+        "gripper_pull": RandomForcePulse(
+            body="arm_link_fngr", wait_s=(1.0, 4.0), duration_s=(0.5, 2.0), acceleration=(0.25, 1.0),
+        ),
+    }
+    config.randomization = DomainRandomizationConfig(
+        # Payload: the 0.22 kg finger link scaled up to 2.2 kg.
+        mass=BodyMassScale(body_names="arm_link_fngr", bounds=(1.0, 10.0)),
+        friction=ShapeFriction(body_names=".*_foot", bounds=(0.5, 1.5)),
+        gains=JointGainScale(joint_names=".*", bounds=(0.9, 1.1)),
+    )
+    return replace(config, **overrides)
+
+
 def AS2Locomotion(
     *,
     history: int = 1,
@@ -395,9 +476,10 @@ def _velocity_locomotion(
     contact_observation: bool,
     foot_slip_weight: float | None,
     undesired_bodies: str | None = None,
+    mdp_type: type[VelocityMDP] = VelocityMDP,
     **overrides: Any,
 ) -> EnvironmentConfig:
-    mdp = locomotion_mdp(VelocityMDP, base, history=history)
+    mdp = locomotion_mdp(mdp_type, base, history=history)
     mdp.root_body = base
     mdp.actions = actions
     mdp.observations["command"] = ObservationGroup(
@@ -557,6 +639,7 @@ for name, factory in (
     ("AnymalLocoFlat", AnymalLocomotion),
     ("AnymalHikingTrack", AnymalHikingTrack),
     ("SpotLocoFlat", SpotLocomotion),
+    ("SpotArmLoco", SpotArmLocomotion),
     ("AS2LocoFlat", AS2Locomotion),
     ("AS2WLocoFlat", AS2WLocomotion),
     ("M20SLocoFlat", M20SLocomotion),
