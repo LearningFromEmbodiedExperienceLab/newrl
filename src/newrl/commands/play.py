@@ -44,8 +44,6 @@ def _end_reason(transition, finished) -> str:
 
 @config_main(PlayConfig, defaults={"task.num_envs": 4})
 def play(cfg: PlayConfig) -> None:
-    if cfg.status:
-        quiet_simulator_logs()
     viewer = None
     log = None
     board = StatusBoard() if cfg.status else None
@@ -82,6 +80,8 @@ def play(cfg: PlayConfig) -> None:
         url = viewer_url(viewer)
         take_reset = getattr(viewer, "take_reset_ids", None)
 
+        compiling = board is not None
+
         def show(force: bool = False) -> None:
             nonlocal shown
             if board is None:
@@ -94,6 +94,7 @@ def play(cfg: PlayConfig) -> None:
                 name=env.config.name, worlds=env.num_envs, step=steps,
                 time_s=steps * env.control_dt, paused=paused, resets=resets,
                 last=last, url=url,
+                activity="compiling" if compiling else None,
             ))
             shown = now
 
@@ -112,6 +113,10 @@ def play(cfg: PlayConfig) -> None:
 
         # The browser waits on this manifest. Publish the reset pose before the
         # first control step, which compiles kernels before it can return.
+        if compiling:
+            board.event(
+                "Compiling the first simulation step. Kernel logs below are cached for later runs."
+            )
         publish()
         show(force=True)
         while (cfg.steps is None or steps < cfg.steps) and (
@@ -127,6 +132,9 @@ def play(cfg: PlayConfig) -> None:
                 transition = env.step(decision)
                 carry = transition.select(*carry.keys())
                 steps += 1
+                if compiling:
+                    compiling = False
+                    quiet_simulator_logs()
                 if log is not None:
                     sample = {
                         "step": steps,

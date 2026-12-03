@@ -6,7 +6,7 @@ import torch
 import warp as wp
 from tensordict import TensorDict
 
-from newrl.sensors.contact import _update_contact_history
+from newrl.sensors.contact import _accumulate_forces, _update_contact_history
 from newrl.mdp.rewards import FeetAirTime
 
 
@@ -50,6 +50,22 @@ class ContactHistoryTests(unittest.TestCase):
         self.assertAlmostEqual(wp.to_torch(history[2]).item(), 0.1)
         self.assertAlmostEqual(wp.to_torch(history[3]).item(), 0.2)
         self.assertTrue(wp.to_torch(history[5]).item())
+
+    def test_readings_aggregate_over_substeps(self):
+        """force_w is the substep mean; loaded holds a touch on any substep."""
+        device = "cpu"
+        substep_force = wp.zeros(2, dtype=wp.vec3, device=device)
+        force = wp.zeros(2, dtype=wp.vec3, device=device)
+        loaded = wp.zeros(2, dtype=wp.bool, device=device)
+        # Body 0 touches only on the second of four substeps; body 1 is pushed lightly throughout.
+        loads = ((0.0, 0.5), (8.0, 0.5), (0.0, 0.5), (0.0, 0.5))
+        for body0, body1 in loads:
+            matrix = wp.array([[[0.0, 0.0, body0]], [[0.0, 0.0, body1]]], dtype=wp.vec3, device=device)
+            wp.launch(_accumulate_forces, dim=2, inputs=[matrix, 1.0, 0.25],
+                      outputs=[substep_force, force, loaded], device=device)
+        torch.testing.assert_close(wp.to_torch(force)[:, 2], torch.tensor([2.0, 0.5]))
+        self.assertEqual(wp.to_torch(loaded).tolist(), [True, False])
+        torch.testing.assert_close(wp.to_torch(substep_force)[:, 2], torch.tensor([0.0, 0.5]))
 
     def test_air_time_reward_strict_thresholds(self):
         reward = FeetAirTime("feet", weight=2.0, threshold_min=0.1, threshold_max=0.5)

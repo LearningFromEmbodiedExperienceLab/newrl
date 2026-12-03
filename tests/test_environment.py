@@ -920,12 +920,12 @@ class EnvironmentTests(unittest.TestCase):
 
     def test_physical_read_plan_and_requested_fields(self):
         from newrl.mdp.base import MDP, ObservationGroup
-        from newrl.mdp.observations import EntityField
+        from newrl.mdp.observations import JointPosition, ProjectedGravity
 
         cfg = AnymalLocomotion(num_envs=2)
         cfg.mdp = MDP(
             observations={
-                "policy": ObservationGroup({"joint": EntityField("robot", "joint_pos")})
+                "policy": ObservationGroup({"joint": JointPosition("robot")})
             }
         )
         env = StatefulEnvironment(cfg)
@@ -937,7 +937,7 @@ class EnvironmentTests(unittest.TestCase):
         gravity_cfg = replace(
             cfg,
             mdp=MDP(observations={
-                "policy": ObservationGroup({"gravity": EntityField("robot", "projected_gravity")})
+                "policy": ObservationGroup({"gravity": ProjectedGravity("robot", "base")})
             }),
         )
         gravity_env = StatefulEnvironment(gravity_cfg)

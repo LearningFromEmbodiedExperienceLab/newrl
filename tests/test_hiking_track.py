@@ -208,7 +208,7 @@ class HikingTrackTests(unittest.TestCase):
         env.reset()
         route = env.scene.terrain.meta["hiking_track"]
         _, state = env.snapshot()
-        action = state["previous_action"]
+        action = state["action_history"][:, -1]
         terms = env.mdp
         pose = torch.zeros((3, 1, 7), device=env.device)
         pose[..., 6] = 1
@@ -254,12 +254,12 @@ class HikingTrackTests(unittest.TestCase):
         pose[:, 1] = route.center_y[corner]
         physical["trail_clearance", "height"].fill_(-0.45)
         physical["trail_clearance", "valid"].fill_(True)
-        turning, _ = env.mdp.step(physical, state, state["previous_action"])
+        turning, _ = env.mdp.step(physical, state, state["action_history"][:, -1])
         self.assertFalse(turning["track_failed"].any())
         self.assertTrue((turning["track_goal"][:, 1] > 0.2).all())
         pose[:, 0] = route.x[mid]
         pose[:, 1] = route.route_y[0][mid]
-        successor, _ = env.mdp.step(physical, state, state["previous_action"])
+        successor, _ = env.mdp.step(physical, state, state["action_history"][:, -1])
         self.assertEqual(successor["track_failed"].flatten().tolist(), [False, True])
         self.assertGreater((successor["track_goal"][0, 1] - successor["track_goal"][1, 1]).item(), 1.0)
         env.reset(torch.tensor([0], device=env.device))
@@ -279,14 +279,17 @@ class HikingTrackTests(unittest.TestCase):
         valid = initial["physical_state", "trail_scan", "valid"]
         self.assertTrue(valid.any())
         self.assertGreater((height[valid].max() - height[valid].min()).item(), 1.0)
-        action = TensorDict({"action": torch.zeros_like(mdp["previous_action"])}, [2])
+        action = TensorDict({"action": torch.zeros_like(mdp["action_history"][:, -1])}, [2])
         a = env.step(sim, mdp, action)
         b = env.step(sim, mdp, action)
         for actual, expected in zip(a, b, strict=True):
             torch.testing.assert_close(actual, expected)
         _, partial, _ = env.reset(a[0], a[1], env_ids=torch.tensor([0], device=env.device))
-        torch.testing.assert_close(partial[0].exclude("track_branch"), mdp[0].exclude("track_branch"))
+        # Per-episode streams advance on reset; everything else is the first reset's state.
+        advancing = ("track_branch", "noise_key")
+        torch.testing.assert_close(partial[0].exclude(*advancing), mdp[0].exclude(*advancing))
         self.assertEqual(partial["track_branch"][0].item(), 1)
+        self.assertNotEqual(partial["noise_key"][0].item(), mdp["noise_key"][0].item())
         torch.testing.assert_close(partial[1], a[1][1])
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")

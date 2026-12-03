@@ -30,7 +30,7 @@ class VelocityResetMDP(MDP):
         state, poses = super().prepare_reset(state, ids)
         if self.velocities:
             count = len(state["episode_step"][ids])
-            root = state["previous_action"].new_tensor([1., 2., 3., .2, .3, .4]).expand(count, -1)
+            root = state["action_history"].new_tensor([1., 2., 3., .2, .3, .4]).expand(count, -1)
             poses["robot"] = TensorDict({
                 "joint_vel": torch.full((count, 29), .2, device=root.device),
                 "root_twist": root,

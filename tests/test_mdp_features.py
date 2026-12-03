@@ -124,12 +124,12 @@ class MDPTests(unittest.TestCase):
         torch.testing.assert_close(reset[1], state[1])
 
     def test_finalize_reset_seeds_history_and_preserves_other_worlds(self):
-        from newrl.mdp.observations import EntityField
+        from newrl.mdp.observations import JointVelocity
         mdp = MDP()
         robot = SimpleNamespace(joint_q_indices=torch.zeros(3, 2, dtype=torch.long),
                                 joint_qd_indices=torch.zeros(3, 2, dtype=torch.long),
                                 model_parameters={}, body_names=())
-        reader = EntityField("robot", "joint_vel")._initialize(SimpleNamespace(entities={"robot": robot}))
+        reader = JointVelocity("robot")._initialize(SimpleNamespace(entities={"robot": robot}))
         mdp._history = {"previous_joint_vel": reader}
         initial = mdp.initial_state(3, 2, torch.device("cpu"))
         initial["previous_joint_vel"].fill_(9)
@@ -182,7 +182,7 @@ class MDPTests(unittest.TestCase):
         state = TensorDict(
             {
                 "episode_step": torch.tensor([[[2], [3], [4]], [[1], [2], [3]]]),
-                "previous_action": torch.zeros(2, 3, 2),
+                "action_history": torch.zeros(2, 3, 1, 2),
             },
             batch_size=[2, 3],
         )

@@ -300,7 +300,12 @@ class ActionLayout:
         return SymmetryTransform(indices, [channel.sign for channel in channels])
 
     def inverse_position_mapping(self, entity: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return policy-ordered joint indices, nominal offsets and inverse scales."""
+        """Return policy-ordered joint indices, nominal offsets and inverse scales.
+
+        Every channel must be a direct position target of a distinct joint of
+        ``entity``. Joints without a channel, such as passive joints driven by a
+        linkage (mimic) constraint, are not part of the mapping.
+        """
         order, scales = [], []
         robot = self._robots[entity]
         for component in self._components.values():
@@ -309,8 +314,8 @@ class ActionLayout:
                 raise ValueError("Residual actions require direct position control")
             order.extend(mapping[1])
             scales.append(mapping[2])
-        if not scales or sorted(order) != list(range(len(robot.joint_names))):
-            raise ValueError("Residual actions require full position control")
+        if not scales or len(set(order)) != len(order):
+            raise ValueError("Residual actions require one position channel per controlled joint")
         indices = torch.tensor(order, device=robot.default_position.device, dtype=torch.long)
         scale = torch.cat(scales)
         if torch.any(scale <= 0):

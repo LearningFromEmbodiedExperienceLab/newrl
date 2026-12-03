@@ -19,7 +19,9 @@ from .mdp.observations import (
     BodyHeight,
     BodyLinearVelocity,
     ContactObservation,
-    EntityField,
+    BodyPose,
+    JointPosition as JointPositionObservation,
+    JointVelocity as JointVelocityObservation,
     History,
     HeightMapObservation,
     ProjectedGravity,
@@ -112,10 +114,11 @@ def _g1_actions() -> dict[str, ActionConfig]:
     return {"position": JointPosition(scale=scales)}
 
 
-def _joint_observation(field: str, history: int):
+def _joint_observation(field: str, history: int, noise_std: float = 0.0):
     if isinstance(history, bool) or not isinstance(history, int) or history < 1:
         raise ValueError("Task history must be a positive integer")
-    term = EntityField("robot", field)
+    reader = {"joint_pos": JointPositionObservation, "joint_vel": JointVelocityObservation}[field]
+    term = reader("robot", noise_std=noise_std)
     return term if history == 1 else History(term, steps=history)
 
 
@@ -124,8 +127,8 @@ def locomotion_mdp(mdp_type: type[MDP] = MDP, base: str = "base", *, history: in
         observations={
             "proprio": ObservationGroup(
                 {
-                    "joint_pos": _joint_observation("joint_pos", history),
-                    "joint_vel": _joint_observation("joint_vel", history),
+                    "joint_pos": _joint_observation("joint_pos", history, noise_std=0.05),
+                    "joint_vel": _joint_observation("joint_vel", history, noise_std=0.2),
                     "projected_gravity": ProjectedGravity("robot", base),
                     "previous_action": previous_action,
                     "root_ang_vel_b": BodyAngularVelocity(
@@ -168,7 +171,7 @@ def G1Tabletop(*, history: int = 1) -> EnvironmentConfig:
             actions=_g1_actions(),
             observations={
                 "proprio": ObservationGroup({"joint_pos": _joint_observation("joint_pos", history)}),
-                "privileged": ObservationGroup({"object_pose": EntityField("object", "body_pose_w")}),
+                "privileged": ObservationGroup({"object_pose": BodyPose("object")}),
             },
             rewards={"survival": RewardGroup({"survival": Survival(weight=1.0)})},
             truncations={"timeout": Timeout(1000)},

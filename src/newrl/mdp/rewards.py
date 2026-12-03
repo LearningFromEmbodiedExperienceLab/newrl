@@ -8,7 +8,7 @@ import torch
 
 from newrl.utils.config import runtime_field
 
-from .observations import BodyAngularVelocity, BodyLinearVelocity, EntityField
+from .observations import BodyAngularVelocity, BodyLinearVelocity, JointVelocity
 
 if TYPE_CHECKING:
     from newrl.scene import Scene
@@ -40,17 +40,33 @@ class Survival:
 
 @dataclass(frozen=True)
 class ActionRate:
-    """Penalize squared changes in normalized action per environment."""
+    """Penalize the squared finite difference of normalized actions per environment.
+
+    ``order=1`` penalizes the change from the previous action, ``order=2`` the
+    second difference ``a - 2 a[-1] + a[-2]`` (action jerk).
+    """
 
     weight: float
+    order: int = 1
     physical_fields: ClassVar[frozenset] = frozenset()
+
+    def __post_init__(self) -> None:
+        if self.order not in (1, 2):
+            raise ValueError("ActionRate order must be 1 or 2")
+
+    @property
+    def action_history_steps(self) -> int:
+        return self.order
 
     @property
     def range(self) -> tuple[float, float]:
         return _weighted_range(-self.weight)
 
     def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
-        delta = mdp_state["action"] - mdp_state["previous_action"]
+        history = mdp_state["action_history"]
+        delta = mdp_state["action"] - history[..., -1, :]
+        if self.order == 2:
+            delta = delta - (history[..., -1, :] - history[..., -2, :])
         return -self.weight * delta.square().sum(dim=-1, keepdim=True)
 
 
@@ -127,8 +143,8 @@ class JointAcc2(_JointTerm):
     _control_dt: float | None = runtime_field()
 
     @property
-    def state_history(self) -> dict[str, EntityField]:
-        return {"previous_joint_vel": EntityField(self.entity, "joint_vel")}
+    def state_history(self) -> dict[str, JointVelocity]:
+        return {"previous_joint_vel": JointVelocity(self.entity)}
 
     @override
     def _initialize(self, scene: "Scene") -> Self:
@@ -375,6 +391,9 @@ class TrackBodyMotion:
 
     Position/orientation targets may be aligned to an anchor's current XY/yaw,
     retaining reference height. Velocity targets remain in the world frame.
+    ``xy_only`` compares positions horizontally only. ``mean_body_scores``
+    averages each body's exponential score instead of exponentiating the mean
+    error, so one badly tracked body cannot zero the whole reward.
     Weights apply directly; reward terms never scale rewards by dt.
     """
 
@@ -384,6 +403,8 @@ class TrackBodyMotion:
     entity: str = "robot"
     body_names: str | Sequence[str] = ".*"
     anchor_body: str | None = None
+    xy_only: bool = field(default=False, kw_only=True)
+    mean_body_scores: bool = field(default=False, kw_only=True)
     preserve_order: bool = field(default=False, kw_only=True)
     _indices: torch.Tensor | None = runtime_field()
     _anchor: int | None = runtime_field()
@@ -392,6 +413,8 @@ class TrackBodyMotion:
     def __post_init__(self) -> None:
         if not isfinite(self.sigma) or self.sigma <= 0:
             raise ValueError("Tracking sigma must be finite and positive")
+        if self.xy_only and self.quantity != "position":
+            raise ValueError("xy_only applies to position tracking")
         if self.quantity not in ("position", "orientation", "linear_velocity", "angular_velocity"):
             raise ValueError(f"Unknown tracking quantity {self.quantity!r}")
         if self.anchor_body is not None and "velocity" in self.quantity:
@@ -440,7 +463,8 @@ class TrackBodyMotion:
             orientation = quat_mul(rotation.unsqueeze(-2), target[..., 3:])
             target = torch.cat((position, orientation), -1)
         if self.quantity == "position":
-            error = (actual[..., :3] - target[..., :3]).square().sum(-1)
+            dims = 2 if self.xy_only else 3
+            error = (actual[..., :dims] - target[..., :dims]).square().sum(-1)
         elif self.quantity == "orientation":
             relative = quat_mul(actual[..., 3:], quat_conjugate(target[..., 3:]))
             angle = 2 * torch.atan2(relative[..., :3].norm(dim=-1), relative[..., 3].abs())
@@ -456,6 +480,8 @@ class TrackBodyMotion:
                 velocity = twist[..., 3:]
                 target_velocity = mdp_state["reference", "body_twist_w"][..., 3:]
             error = (velocity.index_select(-2, self._indices) - target_velocity.index_select(-2, self._indices)).square().sum(-1)
+        if self.mean_body_scores:
+            return self.weight * (-error / self.sigma**2).exp().mean(-1, keepdim=True)
         return self.weight * (-error.mean(-1, keepdim=True) / self.sigma**2).exp()
 
 

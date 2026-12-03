@@ -382,6 +382,19 @@ pose corrections on top of motion integrated from the old and new velocities.
 Maximal coordinates predict body and joint states independently, which removes
 forward kinematics from imagination and allows the two predictions to disagree.
 
+Tasks whose terms read passive objects, contact sensors or actuator torque list
+them in the representation, since imagination must predict every field the
+MDP reads. `algo.representation.objects=[box]` adds each single-body free
+object's pose and twist, predicted relative to the robot root.
+`algo.representation.sensor_fields` adds `(sensor, field)` readings: `force_w`
+(root frame, asinh scale `contact_force_scale`), the flags `loaded` and
+`first_contact`, and `current_air_time`/`last_air_time`. `joint_torque=true`
+adds the robot's actuator torque (asinh scale `torque_scale`). Sensor readings
+and torques are predicted as next values, not integrated. These fields join the
+outputs `prepare_task()` requests. Residual actions allow passive objects beside
+the single tracked robot, and joints without an action channel, such as hand
+joints that a linkage (mimic) constraint moves.
+
 The learner collects noisy actor actions into a compact real-transition replay,
 fits autoregressive physical dynamics and analytic reward consistency, then
 improves a deterministic actor by differentiating through imagined transitions.

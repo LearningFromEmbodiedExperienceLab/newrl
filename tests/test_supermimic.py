@@ -123,6 +123,80 @@ class RepresentationTests(unittest.TestCase):
                     gradient, = torch.autograd.grad(loss, prediction)
                     self.assertTrue(torch.isfinite(gradient).all())
 
+    def _scene_with_object_and_sensor(self):
+        """The fixture robot plus a free box and a two-body contact sensor."""
+        builder = newton.ModelBuilder()
+        root = builder.add_link(label='pelvis', com=wp.vec3(.1, .03, -.04))
+        builder.add_joint_free(child=root, label='root')
+        arm = builder.add_link(label='arm', com=wp.vec3(.2, -.04, .02))
+        hinge = builder.add_joint_revolute(parent=root, child=arm, axis=wp.vec3(0, 1, 0), label='hinge')
+        builder.add_articulation([0, 1])
+        box = builder.add_link(label='box', com=wp.vec3(.05, -.02, .01))
+        builder.add_joint_free(child=box, label='box_root')
+        builder.add_articulation([2])
+        model = builder.finalize(device='cpu')
+        q = torch.tensor([builder.joint_q_start[hinge]])
+        robot = RobotEntity(
+            joint_target_indices=None, default_position=None, root_q_indices=torch.arange(7).unsqueeze(0),
+            body_indices=torch.arange(2).unsqueeze(0), joint_q_indices=q.unsqueeze(0), joint_qd_indices=q.unsqueeze(0),
+            joint_names=('hinge',), body_names=('pelvis', 'arm'),
+        )
+        box_entity = SimpleNamespace(root_q_indices=torch.arange(8, 15).unsqueeze(0), body_names=('box',),
+                                     body_indices=torch.tensor([[2]]))
+        scene = SimpleNamespace(model=model, entities={'robot': robot, 'box': box_entity},
+                                sensors={'hands': SimpleNamespace(body_ids=torch.tensor([[0, 1]]))})
+        rows = []
+        for i in range(3):
+            state = model.state()
+            joint_q, joint_qd = wp.to_torch(state.joint_q), wp.to_torch(state.joint_qd)
+            joint_q[:3] = torch.tensor([i * .3, -.2, 1.])
+            joint_q[3:7] = torch.tensor([.1, -.2, .3, .9]) / torch.tensor([.1, -.2, .3, .9]).norm()
+            joint_q[8:11] = torch.tensor([.5, .1 * i, .4])
+            joint_q[11:15] = torch.tensor([0., .2, 0., .98]) / torch.tensor([0., .2, 0., .98]).norm()
+            joint_qd[:] = torch.linspace(-.4, .5, model.joint_dof_count)
+            newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+            body_q, body_qd = wp.to_torch(state.body_q).clone(), wp.to_torch(state.body_qd).clone()
+            rows.append(TensorDict({
+                'robot': {'joint_pos': joint_q[q].clone(), 'joint_vel': joint_qd[[builder.joint_qd_start[hinge]]].clone(),
+                          'body_pose_w': body_q[:2], 'body_twist_w': body_qd[:2],
+                          'joint_torque': torch.tensor([4. - 3 * i])},
+                'box': {'body_pose_w': body_q[2:], 'body_twist_w': body_qd[2:]},
+                'hands': {'force_w': torch.tensor([[0., 3. * i, 20.], [1., 0., 0.]]),
+                          'loaded': torch.tensor([True, i == 1]),
+                          'last_air_time': torch.tensor([.1 * i, .4])},
+            }, batch_size=[]))
+        return scene, torch.stack(rows)
+
+    def test_objects_sensor_fields_and_torque_in_the_state(self):
+        from newrl.algos.supermimic import MaximalCoordinatesConfig
+
+        scene, physical = self._scene_with_object_and_sensor()
+        for config in (GeneralizedCoordinatesConfig, MaximalCoordinatesConfig):
+            with self.subTest(config=config.__name__):
+                fields = (('hands', 'force_w'), ('hands', 'loaded'), ('hands', 'last_air_time'))
+                rep = config(objects=('box',), sensor_fields=fields, joint_torque=True).build(scene)
+                self.assertLessEqual({('box', 'body_pose_w'), *fields, ('robot', 'joint_torque')}, rep.physical_fields)
+                state = rep.encode(physical)
+                decoded = rep.decode(state)
+                for key in physical.keys(True, True):
+                    torch.testing.assert_close(decoded[key], physical[key], atol=2e-6, rtol=2e-6)
+                self.assertEqual(rep.features(state).shape, (3, rep.feature_dim))
+                # Zero increments keep robot and object state; sensor readings are predicted outright.
+                prediction = torch.zeros(3, rep.prediction_dim, requires_grad=True)
+                successor = rep.apply_prediction(state, prediction)
+                for key in ('root_pose', 'joint_pos', 'object_pose', 'object_twist'):
+                    torch.testing.assert_close(successor[key], state[key])
+                self.assertEqual(successor['sensor_force'].abs().max().item(), 0.0)
+                self.assertEqual(successor['joint_torque'].abs().max().item(), 0.0)
+                loss = rep.compute_loss(successor, state, torch.ones(3, 1, dtype=torch.bool))
+                gradient, = torch.autograd.grad(loss, prediction)
+                self.assertTrue(torch.isfinite(gradient).all())
+                self.assertGreater(gradient[..., rep._robot_prediction_dim:].abs().sum(), 0)
+        with self.assertRaisesRegex(ValueError, "Objects must be distinct"):
+            GeneralizedCoordinatesConfig(objects=('robot',))
+        with self.assertRaisesRegex(ValueError, "Unsupported sensor fields"):
+            GeneralizedCoordinatesConfig(sensor_fields=(('hands', 'last_contact_pos_w'),))
+
     def test_task_preparation_independent_of_policy_observations(self):
         task = G1MotionTracking()
         task.output_physical_fields = (('robot', 'projected_gravity'),)
@@ -141,11 +215,11 @@ class RepresentationTests(unittest.TestCase):
 
     def test_build_rejects_missing_outputs_and_unsupported_fields(self):
         from newrl.mdp.base import ObservationGroup
-        from newrl.mdp.observations import EntityField
+        from newrl.mdp.observations import JointPosition
 
         cfg = SuperMimicConfig(residual_action=False, policy_obs_keys=('state',), critic_obs_keys=('state',),
                               actor_hidden=(16,), critic_hidden=(16,), wm_hidden=(16,), wm_observations={})
-        mdp = MDP(observations={'state':ObservationGroup({'q':EntityField('robot','joint_pos')})})._initialize(self.scene)
+        mdp = MDP(observations={'state':ObservationGroup({'q':JointPosition('robot')})})._initialize(self.scene)
         env = SimpleNamespace(scene=self.scene, mdp=mdp, device=torch.device('cpu'), action_dim=2,
                               config=SimpleNamespace(output_physical_fields=(), terrain='plane', randomization=None), output_mdp_fields=())
         with self.assertRaisesRegex(ValueError, 'prepare_task'):

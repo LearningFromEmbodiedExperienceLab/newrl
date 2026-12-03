@@ -74,7 +74,10 @@ a partial reset.
   includes joint coordinates, persistent solver buffers, and action-component
   state. Body pose and twist are rebuilt by forward kinematics on restore, so
   each `step` repeats that pass. Prefer `rollout_policy` or
-  `rollout_action_sequence` for more than one step. The optional
+  `rollout_action_sequence` for more than one step, and `rollout_rewards`
+  when only rewards and validity are needed, as in sampling planners. Follow
+  the [sampling MPC skill](skills/tune-sampling-mpc/SKILL.md) when building
+  or tuning a sampling planner. The optional
   `physical_state` in the transition is a physical snapshot. Use the explicit
   simulator checkpoint for branching or replay. A partial stateless reset
   requires both prior checkpoints and `env_ids`.
@@ -238,9 +241,10 @@ next/
   [solver and collision tuning skill](skills/tune-solver-collision/SKILL.md)
   when changing solver, gap, capacity, or collision settings.
 - Terrain contact sensors bind named robot bodies and terrain shape IDs at
-  initialization. The physical read plan enables solved-force export on the
-  final physics substep when needed. Sensor fields are `force_w` (net force in
-  newtons) and `loaded` (force magnitude above the configured threshold).
+  initialization and read solved forces on every physics substep. Sensor
+  fields aggregate over the control step: `force_w` is the net force in
+  newtons averaged over substeps (impulse per control period), and `loaded`
+  is set when the force exceeded the configured threshold on any substep.
   Reset clears selected sensor rows. Stateless checkpoints preserve reduced
   forces for unselected worlds without storing raw contact rows.
   Optional first-contact, air-time, and touchdown-position tracking samples

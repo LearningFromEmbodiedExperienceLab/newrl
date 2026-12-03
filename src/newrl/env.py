@@ -4,6 +4,7 @@ import math
 import warnings
 from contextlib import nullcontext, AbstractContextManager
 from collections.abc import Callable
+from functools import partial
 
 import newton
 import torch
@@ -145,11 +146,8 @@ class _EnvironmentCore:
                 actions.apply_substep(
                     self.control, state, first_substep=substep == 0,
                 )
-            final = substep == self.config.substeps - 1
-            sample_contacts = any(
-                sensor.track_history or final
-                for sensor in self.scene.contact_sensors.values()
-            )
+            # Contact sensors aggregate their readings over every substep.
+            sample_contacts = bool(self.scene.contact_sensors)
             with self._profile_stage("collision") if profile else nullcontext():
                 state.clear_forces()
                 if self.collision is not None:
@@ -170,13 +168,13 @@ class _EnvironmentCore:
                     self._profile_stage("contact_sensor") if profile else nullcontext()
                 ):
                     for sensor in self.scene.contact_sensors.values():
-                        if sensor.track_history or final:
-                            sensor.update(
-                                self.contacts,
-                                self._solver.contact_observables,
-                                state,
-                                self.config.sim_dt,
-                            )
+                        sensor.update(
+                            self.contacts,
+                            self._solver.contact_observables,
+                            state,
+                            self.config.sim_dt,
+                            1.0 / self.config.substeps,
+                        )
             state, state_next = state_next, state
         return state, state_next
 
@@ -282,6 +280,16 @@ class _EnvironmentCore:
         return next_mdp_state, result
 
     def _step(self, sim_inputs: TensorDict, mdp_state: TensorDict) -> tuple[TensorDict, TensorDict]:
+        action, physical_state = self._physics_step(sim_inputs)
+        with self._profile_stage("mdp"):
+            next_mdp_state, result = self.mdp.step(physical_state, mdp_state, action)
+            transition = self._transition(physical_state, next_mdp_state, result)
+        if self.nan_guard:
+            self._check_step(action, transition)
+        return next_mdp_state, transition
+
+    def _physics_step(self, sim_inputs: TensorDict) -> tuple[torch.Tensor, TensorDict]:
+        """Apply the action, advance physics one control step and read the successor physical state."""
         action = sim_inputs["action"]
         if action.shape != (self.num_envs, self.action_dim):
             raise ValueError(
@@ -304,12 +312,7 @@ class _EnvironmentCore:
         self._sample_cameras()
         with self._profile_stage("state_read"):
             physical_state = self.scene.read(self.state, self.observables)
-        with self._profile_stage("mdp"):
-            next_mdp_state, result = self.mdp.step(physical_state, mdp_state, action)
-            transition = self._transition(physical_state, next_mdp_state, result)
-        if self.nan_guard:
-            self._check_step(action, transition)
-        return next_mdp_state, transition
+        return action, physical_state
 
     def _check_capacity(self) -> None:
         """Reject a physics step in which the solver dropped constraints for lack of capacity."""
@@ -482,6 +485,7 @@ class StatelessEnvironment(_EnvironmentCore):
         super().__init__(config, mdp, nan_guard=nan_guard)
         if self.model.particle_count:
             raise ValueError("Simulator checkpoints currently support rigid scenes")
+        self._mdp_step_compiled = None
 
     @torch.no_grad()
     def reset(
@@ -577,6 +581,76 @@ class StatelessEnvironment(_EnvironmentCore):
             return row
 
         return self._rollout(sim_state, mdp_state, initial_output, actions.shape[1], act, snapshot_final)
+
+    @torch.no_grad()
+    def rollout_rewards(
+        self,
+        sim_state: TensorDict,
+        mdp_state: TensorDict,
+        action_sequence: torch.Tensor,
+        *,
+        compile_mdp: bool = False,
+    ) -> TensorDict:
+        """Score a fixed action sequence from a checkpoint: rewards and validity only.
+
+        For sampling planners, which need each world's reward per step and
+        nothing else. Steps match ``rollout_action_sequence`` but skip
+        observations, output snapshots and per-step transition rows.
+
+        Args:
+            sim_state: Full simulator checkpoint for this scene and world layout.
+            mdp_state: Full MDP checkpoint at the same instant, batch [num_envs].
+            action_sequence: Actions shaped [num_envs, steps, action_dim].
+            compile_mdp: Fuse the MDP step with ``torch.compile``. Reward terms
+                launch many small kernels, which dominate when physics is cheap;
+                fusing them can make the step several times faster. The first
+                call compiles for a few seconds; results match the eager step to
+                float rounding.
+
+        Returns:
+            A TensorDict with batch size [num_envs, steps]: reward groups under
+            ``reward`` and boolean ``valid`` [num_envs, steps, 1], marking each
+            world's rows up to and including its first ending, as in
+            ``rollout_action_sequence``. Worlds keep simulating after ending.
+
+        Inputs are not mutated. Calls on the same environment must be sequential.
+        """
+        if (action_sequence.ndim != 3 or action_sequence.shape[0] != self.num_envs
+                or action_sequence.shape[2] != self.action_dim):
+            raise ValueError("Expected action sequence [num_envs, steps, action_dim]")
+        if mdp_state.batch_size != torch.Size([self.num_envs]):
+            raise ValueError("MDP checkpoint does not match the environment")
+        actions = action_sequence.to(device=self.device, dtype=torch.float32)
+        steps = actions.shape[1]
+        with self._stream():
+            with self._profile_stage("checkpoint_restore"):
+                self._restore(sim_state)
+            current_mdp = mdp_state.clone()
+            valid = torch.ones(self.num_envs, steps, 1, dtype=torch.bool, device=self.device)
+            reward = None
+            mdp_step = self._compiled_mdp_step() if compile_mdp else partial(self.mdp.step, observe=False)
+            for step in range(steps):
+                action, physical_state = self._physics_step(TensorDict({"action": actions[:, step]}, [self.num_envs]))
+                with self._profile_stage("mdp"):
+                    current_mdp, result = mdp_step(physical_state, current_mdp, action)
+                if self.nan_guard:
+                    self._check_step(action, result)
+                if reward is None:
+                    reward = TensorDict(
+                        {name: torch.empty(self.num_envs, steps, *value.shape[1:], dtype=value.dtype, device=self.device)
+                         for name, value in result["reward"].items()},
+                        batch_size=[self.num_envs, steps],
+                    )
+                for name, value in result["reward"].items():
+                    reward[name][:, step] = value
+                if step + 1 < steps:
+                    valid[:, step + 1] = valid[:, step] & ~result["done"]
+        return TensorDict({"reward": reward, "valid": valid}, batch_size=[self.num_envs, steps])
+
+    def _compiled_mdp_step(self) -> Callable[[TensorDict, TensorDict, torch.Tensor], tuple[TensorDict, TensorDict]]:
+        if self._mdp_step_compiled is None:
+            self._mdp_step_compiled = torch.compile(partial(self.mdp.step, observe=False), dynamic=False)
+        return self._mdp_step_compiled
 
     @torch.no_grad()
     def rollout_policy(

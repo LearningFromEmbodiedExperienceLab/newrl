@@ -31,8 +31,6 @@ class TimelinePlayConfig(PlaybackConfig):
 
 @config_main(TimelinePlayConfig, defaults={"task.num_envs": 1})
 def play_timeline(cfg: TimelinePlayConfig) -> None:
-    if cfg.status:
-        quiet_simulator_logs()
     board = StatusBoard() if cfg.status else None
     env, policy = build_playback(
         cfg, default_worlds=1, num_envs=1,
@@ -67,6 +65,8 @@ def play_timeline(cfg: TimelinePlayConfig) -> None:
         shown = 0.0
         url = viewer_url(viewer)
 
+        compiling = board is not None
+
         def show(force: bool = False) -> None:
             nonlocal shown
             if board is None:
@@ -78,9 +78,14 @@ def play_timeline(cfg: TimelinePlayConfig) -> None:
                 name=env.config.name, worlds=1, step=tick,
                 time_s=tick * env.control_dt, paused=viewer.is_paused(),
                 resets=resets, last=last, url=url,
+                activity="compiling" if compiling else None,
             ))
             shown = now
 
+        if compiling:
+            board.event(
+                "Compiling the first simulation step. Kernel logs below are cached for later runs."
+            )
         publish(tick, carry)
         show(force=True)
         while viewer.is_running():
@@ -111,6 +116,9 @@ def play_timeline(cfg: TimelinePlayConfig) -> None:
                 decision = policy.act(decision, deterministic=cfg.deterministic)
             transition = env.step(decision)
             tick += 1
+            if compiling:
+                compiling = False
+                quiet_simulator_logs()
             finished = transition["done"].squeeze(-1).nonzero(as_tuple=True)[0]
             if requested is not None:
                 finished = torch.unique(torch.cat((finished, requested))) if finished.numel() else requested

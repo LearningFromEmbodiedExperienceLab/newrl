@@ -80,11 +80,11 @@ Observation terms can also request history directly:
 
 ```python
 from newrl.mdp.base import ObservationGroup
-from newrl.mdp.observations import EntityField, History
+from newrl.mdp.observations import History, JointPosition, JointVelocity
 
 cfg.mdp.observations["joint_history"] = ObservationGroup({
-    "position": History(EntityField("robot", "joint_pos"), steps=4),
-    "velocity": History(EntityField("robot", "joint_vel"), steps=4),
+    "position": History(JointPosition("robot"), steps=4),
+    "velocity": History(JointVelocity("robot"), steps=4),
 })
 ```
 
@@ -148,9 +148,18 @@ planners use this to branch many candidates from one state:
 ```python
 rows = torch.arange(num_states, device=device).repeat_interleave(candidates)
 planner = StatelessEnvironment(replace(config, num_envs=num_states * candidates))
-planner.rollout_action_sequence(
-    sim_state[rows], mdp_state[rows], actions, initial_output=output[rows])
+scored = planner.rollout_rewards(sim_state[rows], mdp_state[rows], actions, compile_mdp=True)
+scored["reward"], scored["valid"]  # reward groups and validity, batch [num_envs, steps]
 ```
+
+`rollout_rewards` steps exactly like `rollout_action_sequence` but returns only
+reward groups and `valid`: it skips observations, output snapshots and
+per-step transition rows. Reward terms launch many small kernels, which
+dominate the step when physics is cheap. `compile_mdp=True` fuses the MDP step
+with `torch.compile` (a few seconds on the first call; equal to the eager step
+to float rounding). For a 12-DoF quadruped at 1228 worlds and one 20 ms
+physics step, the step fell from 1.01 ms (`rollout_action_sequence`) to
+0.78 ms without and 0.32 ms with fusion; physics-bound scenes gain little.
 
 The scene and every task setting must be identical, including perturbations,
 randomization and object variants; with variants, a row only replays in a world
@@ -164,7 +173,11 @@ In Python, use `AnymalLocomotion(contact_observation=True, foot_slip_weight=0.1)
 to add privileged foot load flags and a horizontal foot slip penalty.
 For diagnostics, request `("feet_ground", "force_w")` or
 `("feet_ground", "loaded")` in `output_physical_fields`. These fields report
-solved terrain force in world coordinates on the final physics substep.
+solved terrain force in world coordinates over the control step: `force_w` is
+the force averaged over the physics substeps (the contact impulse divided by
+the control period), and `loaded` is set if the force exceeded
+`load_threshold` on any substep, so contacts that begin and end between control
+steps still register.
 Immediately after reset, selected worlds report zero force until they step.
 
 `ContactSensorConfig` can enable `track_first_contact`, `track_air_time`, and
@@ -270,6 +283,14 @@ policy channel per match, in scene joint order. The environment concatenates
 the components in declaration order. The resulting layout defines the width
 and order of `sim_inputs["action"]`, the previous-action observation, and
 action symmetry.
+
+`mdp_state["action_history"]` holds the last applied actions, `[num_envs,
+steps, action_dim]`, oldest first and zero before an episode's first step. Its
+depth is the most any term reads: `PreviousAction(steps=K)` observes the last K
+actions (shape `[K, action_dim]`, flattened time-major), and
+`ActionRate(weight, order=1|2)` penalizes the first or second finite
+difference of the action. Each step appends the applied action after rewards
+are scored, so rewards compare the new action with the decision-time history.
 
 ```python
 from newrl.mdp.actions import JointPosition, JointVelocity
@@ -379,13 +400,28 @@ full label. Results follow scene order by default; `preserve_order=True` follows
 query order. Unmatched or overlapping queries raise an error during scene binding.
 
 ```python
-EntityField("robot", "joint_pos", joint_names=".*_knee_joint")
+JointPosition("robot", joint_names=".*_knee_joint")
 BodyLinearVelocity("robot", ".*_foot", frame="body")
 JointLimit(2.0, joint_names="(left|right)_knee_joint")
 ```
 
-`EntityField` also accepts `body_names` for body pose/twist fields. Selectors
-resolve once during initialization, and observation shapes reflect the selection.
+Raw entity fields have one observation class each: `JointPosition`,
+`JointVelocity` and `JointTorque` accept `joint_names`, `BodyPose` (world
+pose) accepts `body_names`, and `ModelParameter` reads a randomized model
+parameter such as `body_mass_scale`. Body velocities come from
+`BodyLinearVelocity` and `BodyAngularVelocity`. Selectors resolve once during
+initialization, and observation shapes reflect the selection.
+
+`JointPosition` and `JointVelocity` (and `JointTorque`) take `noise_std`, one
+value or a joint-pattern mapping, for per-joint Gaussian noise clamped to
+three standard deviations; `ProjectedGravity` takes a per-axis `noise_std` and
+renormalizes the noisy vector to unit length. The noise is a pure function of each world's
+`mdp_state.noise_key`, its `episode_step`, the term's `noise_seed` and the
+joint, so observations stay pure, replay and branching reproduce it, and
+SuperMimic imagination sees the same noise. `MDP.noise_seed` seeds the
+per-world keys; each reset advances the reset worlds' keys, so every episode
+draws new noise. Wrapped in `History`, samples keep the noise of the step they
+were observed at.
 
 ## Procedural locomotion terrain
 

@@ -105,7 +105,7 @@ class VelocityMDP(MDP):
             mdp_state["command_rng"] * 48271 + 7919
         ) % 2147483646 + 1
         mdp_state["command_steps_left"] = torch.zeros_like(worlds)
-        mdp_state["velocity_command"] = mdp_state["previous_action"].new_zeros(
+        mdp_state["velocity_command"] = mdp_state["action_history"].new_zeros(
             (num_envs, 3)
         )
         mdp_state["heading_target"] = mdp_state["velocity_command"].new_zeros((num_envs, 1))

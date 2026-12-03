@@ -35,12 +35,23 @@ class ContactSensorConfig:
 
 
 @wp.kernel
-def _sum_forces(matrix: wp.array2d[wp.vec3], force: wp.array[wp.vec3]) -> None:
+def _accumulate_forces(
+    matrix: wp.array2d[wp.vec3],
+    threshold: float,
+    weight: float,
+    substep_force: wp.array[wp.vec3],
+    force: wp.array[wp.vec3],
+    loaded: wp.array[wp.bool],
+) -> None:
+    """Sum one substep's solved force per body and fold it into the control-step readings."""
     row = wp.tid()
     total = wp.vec3(0.0)
     for column in range(matrix.shape[1]):
         total += matrix[row, column]
-    force[row] = total
+    substep_force[row] = total
+    force[row] += weight * total
+    if wp.length(total) > threshold:
+        loaded[row] = True
 
 
 @wp.kernel
@@ -104,6 +115,15 @@ class ContactSensor:
             or self.config.track_contact_position
         )
 
+    """Per-body contact readings over one control step.
+
+    ``force_w`` is the solved force averaged over the step's physics substeps
+    (the contact impulse divided by the control period). ``loaded`` is true when
+    the force exceeded ``load_threshold`` on any substep, so brief touches
+    between control steps are not missed. Contact history (first contact, air
+    time, touchdown position) advances on every substep's own force.
+    """
+
     def __init__(self, config: ContactSensorConfig, entity: "Entity") -> None:
         self.config = config
         indices, _ = entity.find_bodies(config.body_names)
@@ -129,7 +149,10 @@ class ContactSensor:
             **targets,
             measure_total=False,
         )
-        self.force = wp.zeros(self.body_ids.numel(), dtype=wp.vec3, device=model.device)
+        count = self.body_ids.numel()
+        self.substep_force = wp.zeros(count, dtype=wp.vec3, device=model.device)
+        self.force = wp.zeros(count, dtype=wp.vec3, device=model.device)
+        self.loaded = wp.zeros(count, dtype=wp.bool, device=model.device)
         self.history = {}
         if self.track_history:
             for name, dtype in (
@@ -148,7 +171,10 @@ class ContactSensor:
         return wp.to_torch(self.force).reshape(*self.body_ids.shape, 3)
 
     def checkpoint_views(self) -> dict[str, torch.Tensor]:
-        views = {"force": self.force_view()}
+        views = {
+            "force": self.force_view(),
+            "loaded": wp.to_torch(self.loaded).reshape(*self.body_ids.shape, 1),
+        }
         views.update(
             {
                 name: wp.to_torch(value).reshape(*self.body_ids.shape, -1)
@@ -162,6 +188,8 @@ class ContactSensor:
             view[ids] = 0
 
     def begin_step(self) -> None:
+        self.force.zero_()
+        self.loaded.zero_()
         if self.track_history:
             self.history["first_contact"].zero_()
 
@@ -171,17 +199,19 @@ class ContactSensor:
         observables: newton.solvers.SolverMuJoCo.Observables | newton.solvers.SolverSteel.Observables | None,
         state: newton.State,
         dt: float,
+        weight: float,
     ) -> None:
+        """Read one substep's contacts; ``weight`` is this substep's share of the control step."""
         self.sensor.update(
             state if self.config.track_contact_position else None,
             contacts,
             observables=observables,
         )
         wp.launch(
-            _sum_forces,
+            _accumulate_forces,
             dim=self.force.size,
-            inputs=[self.sensor.force_matrix],
-            outputs=[self.force],
+            inputs=[self.sensor.force_matrix, self.config.load_threshold, weight],
+            outputs=[self.substep_force, self.force, self.loaded],
             device=self.force.device,
         )
         if self.track_history:
@@ -189,7 +219,7 @@ class ContactSensor:
                 _update_contact_history,
                 dim=self.force.size,
                 inputs=[
-                    self.force,
+                    self.substep_force,
                     self.sensor.position_matrix,
                     self.sensor._position_weight,
                     self.config.load_threshold,
@@ -207,9 +237,7 @@ class ContactSensor:
         if "force_w" in fields:
             values["force_w"] = force.clone()
         if "loaded" in fields:
-            values["loaded"] = (
-                torch.linalg.vector_norm(force, dim=-1) > self.config.load_threshold
-            )
+            values["loaded"] = wp.to_torch(self.loaded).reshape(self.body_ids.shape).clone()
         history_views = self.checkpoint_views() if self.history else {}
         for name in fields:
             if name in self.history and name != "previous_loaded":

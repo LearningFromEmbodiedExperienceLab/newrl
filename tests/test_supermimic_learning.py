@@ -14,7 +14,7 @@ from newrl.algos.common.normalization import RewardNormalization
 from newrl.algos.supermimic.supermimic import lambda_returns
 from newrl.configs import EnvironmentConfig
 from newrl.mdp.base import MDP, ObservationGroup, RewardGroup
-from newrl.mdp.observations import EntityField
+from newrl.mdp.observations import JointPosition, JointTorque, JointVelocity
 from newrl.mdp.episode_ends import Timeout
 from newrl.mdp.rewards import ActionRate
 
@@ -35,7 +35,7 @@ class LearningTests(unittest.TestCase):
             imagination_batch=8, horizon=3, critic_epochs=1, critic_minibatches=1, wm_lr=.003,
         )
         task = self.cfg.prepare_task(EnvironmentConfig(mdp=MDP(
-            observations={'state':ObservationGroup({'q':EntityField('robot','joint_pos'), 'v':EntityField('robot','joint_vel')})},
+            observations={'state':ObservationGroup({'q':JointPosition('robot'), 'v':JointVelocity('robot')})},
             rewards={'tracking':RewardGroup({'height':height, 'action':ActionRate(.01)})}, truncations={'timeout':Timeout(4)},
         )))
         mdp = task.mdp._initialize(self.scene)
@@ -143,7 +143,7 @@ class LearningTests(unittest.TestCase):
         self.assertEqual(replay.sample_starts(2,horizon=1,motion=motion).batch_size,(2,))
 
     def test_unused_diagnostic_observations_do_not_constrain_representation(self):
-        unused = EntityField('robot', 'joint_torque')._initialize(self.scene)
+        unused = JointTorque('robot')._initialize(self.scene)
         self.env.mdp.observations['diagnostic'] = ObservationGroup({'torque':unused})
         learner = self.cfg.build(self.env)
         self.assertNotIn('diagnostic', learner.mdp.observations)

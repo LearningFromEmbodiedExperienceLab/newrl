@@ -6,7 +6,7 @@ import torch
 from tensordict import TensorDict
 
 from newrl.configs import EnvironmentConfig
-from newrl.mdp.observations import EntityField, History
+from newrl.mdp.observations import History, JointPosition, JointVelocity
 from newrl.utils.config import ConfigStore, cs, dump, load, resolve
 from newrl.commands.train import TrainConfig
 
@@ -26,7 +26,7 @@ class TaskFactoryTests(unittest.TestCase):
                 originals = dict(baseline.mdp.observations["proprio"].terms)
                 for key in ("joint_pos", "joint_vel"):
                     if key in originals:
-                        self.assertIsInstance(originals[key], EntityField)
+                        self.assertIsInstance(originals[key], (JointPosition, JointVelocity))
                         self.assertIsInstance(terms[key], History)
                         self.assertEqual(terms[key].steps, 4)
                 config.mdp.observations.clear()

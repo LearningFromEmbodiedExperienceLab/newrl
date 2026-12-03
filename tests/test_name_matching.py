@@ -8,7 +8,7 @@ import warp as wp
 from tensordict import TensorDict
 
 from newrl.scene import RobotEntity
-from newrl.mdp.observations import BodyHeight, BodyLinearVelocity, EntityField
+from newrl.mdp.observations import BodyHeight, BodyLinearVelocity, BodyPose, JointVelocity
 from newrl.mdp.rewards import JointLimit, JointVel2, TrackBodyMotion
 from newrl.utils.string import resolve_matching_names, resolve_matching_names_values, resolve_scene_names
 
@@ -59,7 +59,7 @@ class TermSelectionTests(unittest.TestCase):
     def test_bound_term_serializes_as_unbound_config(self):
         from newrl.utils.config import dump, load
 
-        term = EntityField("robot", "joint_vel", joint_names=".*_knee")
+        term = JointVelocity("robot", joint_names=".*_knee")
         bound = term._initialize(self.scene)
         self.assertEqual(dump(bound), dump(term))
         with self.assertRaises(RuntimeError):
@@ -92,20 +92,18 @@ class TermSelectionTests(unittest.TestCase):
         self.memory = TensorDict({},[2])
 
     def test_joint_and_body_observations_select_and_report_shapes(self):
-        observation = EntityField('robot','joint_vel',joint_names=('left_.*','right_.*'),preserve_order=True)._initialize(self.scene)
+        observation = JointVelocity('robot', joint_names=('left_.*','right_.*'),preserve_order=True)._initialize(self.scene)
         self.assertEqual(observation.shape,(2,))
         torch.testing.assert_close(observation(self.physical,self.memory),self.physical['robot','joint_vel'][:,[1,0]])
         mirror = observation.symmetry_transform(self.scene)
         torch.testing.assert_close(mirror(torch.tensor([[3.,2.]])),torch.tensor([[2.,3.]]))
-        pose = EntityField('robot','body_pose_w',body_names='.*_foot')._initialize(self.scene)
+        pose = BodyPose('robot', body_names='.*_foot')._initialize(self.scene)
         self.assertEqual(pose.shape,(2,7))
         torch.testing.assert_close(pose(self.physical,self.memory),self.physical['robot','body_pose_w'][:,[0,2]])
         feet = BodyLinearVelocity('robot',('left_foot','right_foot'),preserve_order=True)._initialize(self.scene)
         torch.testing.assert_close(feet(self.physical,self.memory),self.physical['robot','body_twist_w'][:,[2,0],:3])
         height = BodyHeight('robot','b.*')._initialize(self.scene)
         torch.testing.assert_close(height(self.physical,self.memory),torch.full((2,1),2.))
-        for term in (EntityField('robot','joint_vel',body_names='.*'),EntityField('robot','body_pose_w',joint_names='.*')):
-            with self.assertRaises(ValueError):term._initialize(self.scene)
 
     def test_joint_reward_and_limits_ignore_unselected_joints(self):
         speed = JointVel2(.5,joint_names='.*_knee')._initialize(self.scene)
