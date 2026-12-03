@@ -386,15 +386,38 @@ class BodyAngularVelocity(_BodyVelocity):
         return self._velocity(physical_state, slice(3, 6))
 
 
+@dataclass(frozen=True)
 class ProjectedGravity(_BodyObservation):
+    """Gravity direction in each selected body's frame.
+
+    ``noise_std`` adds per-axis Gaussian noise clamped to three standard
+    deviations, a pure function of the world's ``noise_key``, ``episode_step``,
+    ``noise_seed`` and the body axis, as for the joint observations. The noisy
+    vector is renormalized, so the observation stays a unit direction.
+    """
+
+    noise_std: float = field(default=0.0, kw_only=True)
+    noise_seed: int = field(default=0, kw_only=True)
     _mirror_signs = _POLAR_SIGNS
+    stream: ClassVar[int] = 4
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.noise_std) or self.noise_std < 0:
+            raise ValueError("noise_std must be finite and nonnegative")
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
         return frozenset({(self.entity, "projected_gravity")})
 
     def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
-        return self._read(physical_state, "projected_gravity")
+        gravity = self._read(physical_state, "projected_gravity")
+        if self.noise_std == 0:
+            return gravity
+        channels = (3 * self._indices[:, None] + torch.arange(3, device=self._indices.device)).flatten()
+        normal = hashed_normal(mdp_state["noise_key"], mdp_state["episode_step"],
+                               self.stream + 1009 * self.noise_seed, channels)
+        noisy = gravity + self.noise_std * normal.clamp(-3.0, 3.0).unflatten(-1, gravity.shape[-2:])
+        return noisy / noisy.norm(dim=-1, keepdim=True)
 
 
 class BodyHeight(_BodyObservation):

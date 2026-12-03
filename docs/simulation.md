@@ -389,7 +389,8 @@ initialization, and observation shapes reflect the selection.
 
 `JointPosition` and `JointVelocity` (and `JointTorque`) take `noise_std`, one
 value or a joint-pattern mapping, for per-joint Gaussian noise clamped to
-three standard deviations. The noise is a pure function of each world's
+three standard deviations; `ProjectedGravity` takes a per-axis `noise_std` and
+renormalizes the noisy vector to unit length. The noise is a pure function of each world's
 `mdp_state.noise_key`, its `episode_step`, the term's `noise_seed` and the
 joint, so observations stay pure, replay and branching reproduce it, and
 SuperMimic imagination sees the same noise. `MDP.noise_seed` seeds the

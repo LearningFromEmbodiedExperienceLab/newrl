@@ -48,6 +48,26 @@ class ObservationNoiseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             JointPosition("robot", noise_std=-0.1)
 
+    def test_projected_gravity_noise_is_per_axis_and_bounded(self):
+        from newrl.mdp.observations import ProjectedGravity
+
+        worlds = 20000
+        robot = SimpleNamespace(find_bodies=lambda names, preserve=False: ([1], None),
+                                body_indices=torch.zeros(worlds, 3, dtype=torch.long))
+        term = ProjectedGravity("robot", "pelvis", noise_std=0.02)._initialize(SimpleNamespace(entities={"robot": robot}))
+        down = torch.zeros(worlds, 3, 3)
+        down[..., 2] = -1
+        physical = TensorDict({"robot": {"projected_gravity": down}}, [worlds])
+        keys = initial_keys(1, worlds, "cpu")
+        observed = term(physical, state(keys, 2))
+        self.assertEqual(observed.shape, (worlds, 1, 3))
+        torch.testing.assert_close(term(physical, state(keys, 2)), observed)
+        torch.testing.assert_close(observed.norm(dim=-1), torch.ones(worlds, 1))  # still a unit direction
+        tilt = observed[..., :2]  # horizontal components: the noise, rescaled by about 1
+        self.assertLessEqual(tilt.abs().max().item(), 0.06 / 0.94 + 1e-6)  # 3 std, over the shortest norm
+        self.assertAlmostEqual(tilt.std().item(), 0.02 * 0.9865, delta=0.0005)
+        self.assertLess((tilt[..., 0] * tilt[..., 1]).mean().abs().item(), 1e-5)
+
     def test_resets_advance_keys_of_reset_worlds_only(self):
         mdp = MDP(observations={"policy": ObservationGroup({"q": JointPosition("robot", noise_std=0.1)})})
         mdp = mdp._initialize(scene())
