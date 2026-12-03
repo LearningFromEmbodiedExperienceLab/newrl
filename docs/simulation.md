@@ -80,11 +80,11 @@ Observation terms can also request history directly:
 
 ```python
 from newrl.mdp.base import ObservationGroup
-from newrl.mdp.observations import EntityField, History
+from newrl.mdp.observations import History, JointPosition, JointVelocity
 
 cfg.mdp.observations["joint_history"] = ObservationGroup({
-    "position": History(EntityField("robot", "joint_pos"), steps=4),
-    "velocity": History(EntityField("robot", "joint_vel"), steps=4),
+    "position": History(JointPosition("robot"), steps=4),
+    "velocity": History(JointVelocity("robot"), steps=4),
 })
 ```
 
@@ -284,6 +284,14 @@ the components in declaration order. The resulting layout defines the width
 and order of `sim_inputs["action"]`, the previous-action observation, and
 action symmetry.
 
+`mdp_state["action_history"]` holds the last applied actions, `[num_envs,
+steps, action_dim]`, oldest first and zero before an episode's first step. Its
+depth is the most any term reads: `PreviousAction(steps=K)` observes the last K
+actions (shape `[K, action_dim]`, flattened time-major), and
+`ActionRate(weight, order=1|2)` penalizes the first or second finite
+difference of the action. Each step appends the applied action after rewards
+are scored, so rewards compare the new action with the decision-time history.
+
 ```python
 from newrl.mdp.actions import JointPosition, JointVelocity
 
@@ -367,13 +375,27 @@ full label. Results follow scene order by default; `preserve_order=True` follows
 query order. Unmatched or overlapping queries raise an error during scene binding.
 
 ```python
-EntityField("robot", "joint_pos", joint_names=".*_knee_joint")
+JointPosition("robot", joint_names=".*_knee_joint")
 BodyLinearVelocity("robot", ".*_foot", frame="body")
 JointLimit(2.0, joint_names="(left|right)_knee_joint")
 ```
 
-`EntityField` also accepts `body_names` for body pose/twist fields. Selectors
-resolve once during initialization, and observation shapes reflect the selection.
+Raw entity fields have one observation class each: `JointPosition`,
+`JointVelocity` and `JointTorque` accept `joint_names`, `BodyPose` (world
+pose) accepts `body_names`, and `ModelParameter` reads a randomized model
+parameter such as `body_mass_scale`. Body velocities come from
+`BodyLinearVelocity` and `BodyAngularVelocity`. Selectors resolve once during
+initialization, and observation shapes reflect the selection.
+
+`JointPosition` and `JointVelocity` (and `JointTorque`) take `noise_std`, one
+value or a joint-pattern mapping, for per-joint Gaussian noise clamped to
+three standard deviations. The noise is a pure function of each world's
+`mdp_state.noise_key`, its `episode_step`, the term's `noise_seed` and the
+joint, so observations stay pure, replay and branching reproduce it, and
+SuperMimic imagination sees the same noise. `MDP.noise_seed` seeds the
+per-world keys; each reset advances the reset worlds' keys, so every episode
+draws new noise. Wrapped in `History`, samples keep the noise of the step they
+were observed at.
 
 ## Procedural locomotion terrain
 

@@ -8,7 +8,7 @@ import torch
 
 from newrl.utils.config import runtime_field
 
-from .observations import BodyAngularVelocity, BodyLinearVelocity, EntityField
+from .observations import BodyAngularVelocity, BodyLinearVelocity, JointVelocity
 
 if TYPE_CHECKING:
     from newrl.scene import Scene
@@ -40,17 +40,33 @@ class Survival:
 
 @dataclass(frozen=True)
 class ActionRate:
-    """Penalize squared changes in normalized action per environment."""
+    """Penalize the squared finite difference of normalized actions per environment.
+
+    ``order=1`` penalizes the change from the previous action, ``order=2`` the
+    second difference ``a - 2 a[-1] + a[-2]`` (action jerk).
+    """
 
     weight: float
+    order: int = 1
     physical_fields: ClassVar[frozenset] = frozenset()
+
+    def __post_init__(self) -> None:
+        if self.order not in (1, 2):
+            raise ValueError("ActionRate order must be 1 or 2")
+
+    @property
+    def action_history_steps(self) -> int:
+        return self.order
 
     @property
     def range(self) -> tuple[float, float]:
         return _weighted_range(-self.weight)
 
     def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
-        delta = mdp_state["action"] - mdp_state["previous_action"]
+        history = mdp_state["action_history"]
+        delta = mdp_state["action"] - history[..., -1, :]
+        if self.order == 2:
+            delta = delta - (history[..., -1, :] - history[..., -2, :])
         return -self.weight * delta.square().sum(dim=-1, keepdim=True)
 
 
@@ -127,8 +143,8 @@ class JointAcc2(_JointTerm):
     _control_dt: float | None = runtime_field()
 
     @property
-    def state_history(self) -> dict[str, EntityField]:
-        return {"previous_joint_vel": EntityField(self.entity, "joint_vel")}
+    def state_history(self) -> dict[str, JointVelocity]:
+        return {"previous_joint_vel": JointVelocity(self.entity)}
 
     @override
     def _initialize(self, scene: "Scene") -> Self:

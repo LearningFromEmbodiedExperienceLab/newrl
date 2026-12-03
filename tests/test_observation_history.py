@@ -6,7 +6,7 @@ import torch
 from tensordict import TensorDict
 
 from newrl.mdp.base import MDP, ObservationGroup
-from newrl.mdp.observations import EntityField, History, previous_action
+from newrl.mdp.observations import History, JointPosition, JointVelocity, previous_action
 
 
 class ObservationHistoryTests(unittest.TestCase):
@@ -16,7 +16,7 @@ class ObservationHistoryTests(unittest.TestCase):
                                 model_parameters={}, body_names=())
         scene = SimpleNamespace(entities={"robot": robot})
         source = MDP(observations={"policy": ObservationGroup({
-            "q": History(EntityField("robot", "joint_pos"), steps=steps)})})
+            "q": History(JointPosition("robot"), steps=steps)})})
         mdp = source._initialize(scene)
         self.assertEqual(source.replay_fields, mdp.replay_fields)
         return mdp
@@ -78,18 +78,18 @@ class ObservationHistoryTests(unittest.TestCase):
 
     def test_config_roundtrip(self):
         from newrl.utils.config import dump, load
-        term = History(EntityField("robot", "joint_vel", joint_names=".*"), 4)
+        term = History(JointVelocity("robot", joint_names=".*"), 4)
         restored = load(dump(term))
         self.assertEqual(term, restored)
-        self.assertIsInstance(restored.term, EntityField)
+        self.assertIsInstance(restored.term, JointVelocity)
 
     def test_rejects_invalid_history_sources(self):
         with self.assertRaisesRegex(ValueError, "positive integer"):
-            History(EntityField("robot", "joint_pos"), 0)
+            History(JointPosition("robot"), 0)
         with self.assertRaisesRegex(ValueError, "physical fields"):
             History(previous_action, 2)
         with self.assertRaisesRegex(ValueError, "without task history"):
-            History(History(EntityField("robot", "joint_pos"), 2), 2)
+            History(History(JointPosition("robot"), 2), 2)
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_environment_checkpoint_replay_and_partial_reset(self):
@@ -97,8 +97,8 @@ class ObservationHistoryTests(unittest.TestCase):
         from newrl.env import StatefulEnvironment, StatelessEnvironment
         cfg = AS2WLocomotion(num_envs=2, graph_capture=True, substeps=3, deterministic=True)
         cfg.mdp.observations["history"] = ObservationGroup({
-            "q": History(EntityField("robot", "joint_pos"), 3),
-            "v": History(EntityField("robot", "joint_vel"), 2)})
+            "q": History(JointPosition("robot"), 3),
+            "v": History(JointVelocity("robot"), 2)})
         live, branch = StatefulEnvironment(cfg), StatelessEnvironment(cfg)
         output = live.reset()
         sim, memory = live.snapshot()

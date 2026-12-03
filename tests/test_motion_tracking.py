@@ -134,7 +134,7 @@ class MotionTrackingTests(unittest.TestCase):
         self.assertEqual(transition["done"].shape, (2, 1))
         self.assertEqual(transition["observation", "command"].shape, (2, 85))
         self.assertTrue((successor["episode_step"] == 1).all())
-        self.assertTrue((successor["previous_action"] == 1).all())
+        self.assertTrue((successor["action_history"][:, -1] == 1).all())
         next_again, output_again = mdp.step(physical, state, torch.ones(2, 29))
         torch.testing.assert_close(next_again, successor)
         torch.testing.assert_close(output_again, transition)

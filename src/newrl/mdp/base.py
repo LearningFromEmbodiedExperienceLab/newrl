@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Self, TypeVar
 import torch
 from tensordict import TensorDict
 
+from newrl.utils.hashing import advance_key, initial_keys
 from newrl.utils.symmetry import SymmetryTransform
 
 from .actions import ActionConfig
@@ -233,9 +234,13 @@ class MDP:
     terminations: dict[str, EpisodeEndTerm] = field(default_factory=dict)
     truncations: dict[str, EpisodeEndTerm] = field(default_factory=dict)
     actions: dict[str, ActionConfig] = field(default_factory=dict)
+    # Seed of the per-world noise keys that noisy observation terms hash.
+    noise_seed: int = 0
     _history: dict[str, ObservationTerm] = field(default_factory=dict, init=False, repr=False)
 
     _observation_history: dict[str, History] = field(default_factory=dict, init=False, repr=False)
+    # Past actions kept in mdp_state["action_history"]: the most any term reads, at least one.
+    _action_steps: int = field(default=1, init=False, repr=False)
 
     def _initialize(self, scene: "Scene") -> Self:
         """Bind terms that supply a scene initialization hook."""
@@ -265,9 +270,10 @@ class MDP:
             bound.observations[group_name] = replace(group, terms=tuple(terms))
         terms = [term for group in (*bound.observations.values(), *bound.rewards.values()) for _, term in group.terms]
         terms.extend((*bound.terminations.values(), *bound.truncations.values()))
+        bound._action_steps = max((1, *(getattr(term, "action_history_steps", 0) for term in terms)))
         for term in terms:
             for name, reader in getattr(term, "state_history", {}).items():
-                if name in ("episode_step", "previous_action", "action") or name.startswith("observation_history:"):
+                if name in ("episode_step", "action_history", "action") or name.startswith("observation_history:"):
                     raise ValueError(f"Reserved MDP history name {name!r}")
                 reader = _bind(reader, scene)
                 if name in bound._history and bound._history[name] != reader:
@@ -331,7 +337,8 @@ class MDP:
                 "episode_step": torch.zeros(
                     (num_envs, 1), dtype=torch.long, device=device
                 ),
-                "previous_action": torch.zeros((num_envs, action_dim), device=device),
+                "action_history": torch.zeros((num_envs, self._action_steps, action_dim), device=device),
+                "noise_key": initial_keys(self.noise_seed, num_envs, device),
                 **{name: torch.zeros((num_envs, *reader.shape), device=device) for name, reader in self._history.items()},
                 **{name: torch.zeros((num_envs, *term.shape), device=device)
                    for name, term in self._observation_history.items()},
@@ -355,7 +362,7 @@ class MDP:
             for group_name, group in self.observations.items()
             for term_name, term in group.terms if isinstance(term, History)
         )
-        return ("episode_step", "previous_action", *history, *observation_history)
+        return ("episode_step", "action_history", "noise_key", *history, *observation_history)
 
     def restore_replay_state(self, state: TensorDict) -> TensorDict:
         """Rebuild task state without advancing time or sampling randomness."""
@@ -373,7 +380,9 @@ class MDP:
         """
         next_mdp_state = mdp_state.clone()
         next_mdp_state["episode_step"][ids] = 0
-        next_mdp_state["previous_action"][ids] = 0
+        next_mdp_state["action_history"][ids] = 0
+        # Each episode draws fresh observation noise; other worlds keep their keys.
+        next_mdp_state["noise_key"][ids] = advance_key(next_mdp_state["noise_key"][ids])
         for name in (*self._history, *self._observation_history):
             next_mdp_state[name][ids] = 0
         return next_mdp_state, {}
@@ -416,11 +425,13 @@ class MDP:
         reward = self.compute_reward(physical_state, state)
         del state["action"]
         state["episode_step"] += 1
-        state["previous_action"] = action
+        # Oldest first: drop the oldest action, append the one just applied.
+        state["action_history"] = torch.cat((state["action_history"][..., 1:, :], action.unsqueeze(-2)), -2)
         for name, reader in self._history.items():
             state[name] = reader(physical_state, mdp_state).clone()
         for name, term in self._observation_history.items():
-            sample = term.term(physical_state, mdp_state)
+            # The successor step count, as the direct observation of this sample sees.
+            sample = term.term(physical_state, state)
             axis = len(mdp_state.batch_size)
             state[name] = torch.cat((mdp_state[name].narrow(axis, 1, term.steps - 1),
                                      sample.unsqueeze(axis)), dim=axis)

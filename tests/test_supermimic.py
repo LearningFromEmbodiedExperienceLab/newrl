@@ -215,11 +215,11 @@ class RepresentationTests(unittest.TestCase):
 
     def test_build_rejects_missing_outputs_and_unsupported_fields(self):
         from newrl.mdp.base import ObservationGroup
-        from newrl.mdp.observations import EntityField
+        from newrl.mdp.observations import JointPosition
 
         cfg = SuperMimicConfig(residual_action=False, policy_obs_keys=('state',), critic_obs_keys=('state',),
                               actor_hidden=(16,), critic_hidden=(16,), wm_hidden=(16,), wm_observations={})
-        mdp = MDP(observations={'state':ObservationGroup({'q':EntityField('robot','joint_pos')})})._initialize(self.scene)
+        mdp = MDP(observations={'state':ObservationGroup({'q':JointPosition('robot')})})._initialize(self.scene)
         env = SimpleNamespace(scene=self.scene, mdp=mdp, device=torch.device('cpu'), action_dim=2,
                               config=SimpleNamespace(output_physical_fields=(), terrain='plane', randomization=None), output_mdp_fields=())
         with self.assertRaisesRegex(ValueError, 'prepare_task'):

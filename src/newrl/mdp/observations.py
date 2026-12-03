@@ -1,12 +1,15 @@
 from tensordict import TensorDict
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
+import math
 from typing import override, ClassVar, Literal, Self, TYPE_CHECKING
 
 import torch
 
 from newrl.utils.config import runtime_field
+from newrl.utils.hashing import hashed_normal
 from newrl.utils.math import quat_rotate_inverse, yaw_rotate
+from newrl.utils.string import resolve_matching_names_values
 from newrl.utils.symmetry import SymmetryTransform
 from .terms import ObservationTerm
 
@@ -22,12 +25,13 @@ _AXIAL_SIGNS = (-1, 1, -1)
 class History:
     """Last ``steps`` control-step samples, oldest first and current last.
 
-    Wrap a physical observation reader, e.g. History(EntityField("robot",
-    "joint_pos"), steps=4). Shape is [steps, *term.shape]; observation groups
-    flatten it in time-major order. Reset fills every slot with the spawned
-    sample. The MDP owns the explicit buffer; evaluation never shifts it.
-    MDP-dependent readers, nested History wrappers and spatial (grid or image)
-    terms are unsupported.
+    Wrap a physical observation reader, e.g. History(JointPosition("robot"),
+    steps=4). Shape is [steps, *term.shape]; observation groups flatten it in
+    time-major order. Reset fills every slot with the spawned sample. The MDP
+    owns the explicit buffer; evaluation never shifts it. Each sample sees the
+    successor ``episode_step``, so a noisy joint reader's stored samples equal
+    its direct observations. Other MDP-dependent readers, nested History
+    wrappers and spatial (grid or image) terms are unsupported.
     """
 
     term: "ObservationTerm"
@@ -67,65 +71,89 @@ class History:
 
 
 @dataclass(frozen=True)
-class EntityField:
-    entity: str
-    field: str
-    joint_names: str | Sequence[str] | None = field(default=None, kw_only=True)
-    body_names: str | Sequence[str] | None = field(default=None, kw_only=True)
+class _EntityReader:
+    """Read one physical field of an entity, optionally a selection of its joints or bodies."""
+
+    entity: str = "robot"
     preserve_order: bool = field(default=False, kw_only=True)
     _indices: torch.Tensor | None = runtime_field()
     _shape: torch.Size | None = runtime_field()
+    field_name: ClassVar[str]
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
-        return frozenset({(self.entity, self.field)})
-
-    def _initialize(self, scene: "Scene") -> Self:
-        entity = scene.entities[self.entity]
-        if self.field in entity.model_parameters:
-            if self.joint_names is not None or self.body_names is not None:
-                raise ValueError("Select randomization indices in the randomization config")
-            return replace(self, _shape=entity.model_parameters[self.field].shape[1:])
-        shapes = {
-            "joint_pos": entity.joint_q_indices.shape[1:],
-            "joint_vel": entity.joint_qd_indices.shape[1:],
-            "joint_torque": entity.joint_qd_indices.shape[1:],
-            "body_pose_w": torch.Size((len(entity.body_names), 7)),
-            "body_twist_w": torch.Size((len(entity.body_names), 6)),
-        }
-        indices = None
-        shape = shapes[self.field]
-        if self.joint_names is not None and not self.field.startswith('joint_'):
-            raise ValueError('joint_names requires a joint field')
-        if self.body_names is not None and not self.field.startswith('body_'):
-            raise ValueError('body_names requires a body field')
-        names = self.joint_names if self.field.startswith('joint_') else self.body_names
-        if names is not None:
-            joint = self.field.startswith('joint_')
-            find = entity.find_joints if joint else entity.find_bodies
-            selected, _ = find(names, self.preserve_order)
-            indices = torch.tensor(selected, device=(entity.joint_q_indices if joint else entity.body_indices).device, dtype=torch.long)
-            shape = torch.Size((len(selected), *shape[1:]))
-        return replace(self, _shape=shape, _indices=indices)
+        return frozenset({(self.entity, self.field_name)})
 
     @property
     def shape(self) -> torch.Size:
         """Shape of one world's observation, excluding the batch dimension."""
         if self._shape is None:
-            raise RuntimeError(
-                "Initialize the observation against a scene before reading its shape"
-            )
+            raise RuntimeError("Initialize the observation against a scene before reading its shape")
         return self._shape
 
+
+@dataclass(frozen=True)
+class _JointReader(_EntityReader):
+    """Scalar joint field in entity joint order, or for the joints matching ``joint_names``.
+
+    ``noise_std`` adds per-joint Gaussian noise, clamped to three standard
+    deviations: one value for every joint, or a pattern mapping (unmatched joints
+    get none). The noise is a pure function of the world's ``noise_key``, its
+    ``episode_step``, ``noise_seed`` and the joint, so observations stay pure and
+    replay exactly; it changes with every step and episode.
+    """
+
+    joint_names: str | Sequence[str] | None = field(default=None, kw_only=True)
+    noise_std: float | dict[str, float] = field(default=0.0, kw_only=True)
+    noise_seed: int = field(default=0, kw_only=True)
+    _joint_ids: torch.Tensor | None = runtime_field()
+    _noise_std: torch.Tensor | None = runtime_field()
+    stream: ClassVar[int]
+
+    def __post_init__(self) -> None:
+        values = self.noise_std.values() if isinstance(self.noise_std, dict) else (self.noise_std,)
+        if any(not math.isfinite(value) or value < 0 for value in values):
+            raise ValueError("noise_std must be finite and nonnegative")
+
+    @property
+    def noisy(self) -> bool:
+        values = self.noise_std.values() if isinstance(self.noise_std, dict) else (self.noise_std,)
+        return any(value > 0 for value in values)
+
+    def _initialize(self, scene: "Scene") -> Self:
+        entity = scene.entities[self.entity]
+        device = entity.joint_q_indices.device
+        if self.joint_names is None:
+            selected = list(range(entity.joint_q_indices.shape[1]))
+            indices = None
+        else:
+            selected, _ = entity.find_joints(self.joint_names, self.preserve_order)
+            indices = torch.tensor(selected, device=device, dtype=torch.long)
+        std = None
+        if self.noisy:
+            labels = [entity.joint_names[index] for index in selected]
+            if isinstance(self.noise_std, dict):
+                values = [0.0] * len(selected)
+                ids, _, stds = resolve_matching_names_values(self.noise_std, labels)
+                for index, value in zip(ids, stds, strict=True):
+                    values[index] = float(value)
+            else:
+                values = [float(self.noise_std)] * len(selected)
+            std = torch.tensor(values, device=device)
+        return replace(self, _shape=torch.Size((len(selected),)), _indices=indices,
+                       _joint_ids=torch.tensor(selected, device=device, dtype=torch.long), _noise_std=std)
+
     def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
-        values = physical_state[self.entity, self.field]
-        if self._indices is None:
+        values = physical_state[self.entity, self.field_name]
+        if self._indices is not None:
+            values = values.index_select(-1, self._indices)
+        if self._noise_std is None:
             return values
-        return values.index_select(-1 if self.field.startswith('joint_') else -2, self._indices)
+        normal = hashed_normal(mdp_state["noise_key"], mdp_state["episode_step"],
+                               self.stream + 1009 * self.noise_seed, self._joint_ids)
+        return values + self._noise_std * normal.clamp(-3.0, 3.0)
 
     def symmetry_transform(self, scene: "Scene") -> SymmetryTransform:
-        if self.entity not in scene.entities or self.field not in ("joint_pos", "joint_vel", "joint_torque"):
-            raise ValueError(f"No reflection defined for entity field {self.field!r}")
         entity = scene.entities[self.entity]
         if self._indices is None:
             return entity.joint_symmetry_transform()
@@ -134,9 +162,108 @@ class EntityField:
 
 
 @dataclass(frozen=True)
+class JointPosition(_JointReader):
+    """Joint positions (``joint_pos``)."""
+
+    field_name: ClassVar[str] = "joint_pos"
+    stream: ClassVar[int] = 1
+
+
+@dataclass(frozen=True)
+class JointVelocity(_JointReader):
+    """Joint velocities (``joint_vel``)."""
+
+    field_name: ClassVar[str] = "joint_vel"
+    stream: ClassVar[int] = 2
+
+
+@dataclass(frozen=True)
+class JointTorque(_JointReader):
+    """Actuator joint torques (``joint_torque``)."""
+
+    field_name: ClassVar[str] = "joint_torque"
+    stream: ClassVar[int] = 3
+
+
+@dataclass(frozen=True)
+class _BodyReader(_EntityReader):
+    """Per-body world field in entity body order, or for the bodies matching ``body_names``."""
+
+    body_names: str | Sequence[str] | None = field(default=None, kw_only=True)
+    width: ClassVar[int]
+
+    def _initialize(self, scene: "Scene") -> Self:
+        entity = scene.entities[self.entity]
+        if self.body_names is None:
+            return replace(self, _shape=torch.Size((len(entity.body_names), self.width)))
+        selected, _ = entity.find_bodies(self.body_names, self.preserve_order)
+        indices = torch.tensor(selected, device=entity.body_indices.device, dtype=torch.long)
+        return replace(self, _shape=torch.Size((len(selected), self.width)), _indices=indices)
+
+    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
+        values = physical_state[self.entity, self.field_name]
+        return values if self._indices is None else values.index_select(-2, self._indices)
+
+
+@dataclass(frozen=True)
+class BodyPose(_BodyReader):
+    """World body poses, XYZ and XYZW (``body_pose_w``).
+
+    For velocities use ``BodyLinearVelocity``/``BodyAngularVelocity``; for
+    positions relative to a root body, ``BodyPosition``.
+    """
+
+    field_name: ClassVar[str] = "body_pose_w"
+    width: ClassVar[int] = 7
+
+
+@dataclass(frozen=True)
+class ModelParameter:
+    """A randomized model parameter of an entity, e.g. ``body_mass_scale``."""
+
+    entity: str
+    name: str
+    _shape: torch.Size | None = runtime_field()
+
+    @property
+    def physical_fields(self) -> frozenset[tuple[str, str]]:
+        return frozenset({(self.entity, self.name)})
+
+    def _initialize(self, scene: "Scene") -> Self:
+        parameters = scene.entities[self.entity].model_parameters
+        if self.name not in parameters:
+            raise ValueError(f"{self.entity!r} has no randomized parameter {self.name!r}")
+        return replace(self, _shape=parameters[self.name].shape[1:])
+
+    @property
+    def shape(self) -> torch.Size:
+        if self._shape is None:
+            raise RuntimeError("Initialize the observation against a scene before reading its shape")
+        return self._shape
+
+    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
+        return physical_state[self.entity, self.name]
+
+
+@dataclass(frozen=True)
 class PreviousAction:
+    """The last ``steps`` applied actions, oldest first: shape ``[steps, action_dim]``.
+
+    Read from ``mdp_state["action_history"]``, which the MDP sizes for the
+    largest request; actions before the episode's first step are zero.
+    """
+
     physical_fields: ClassVar[frozenset] = frozenset()
+    steps: int = 1
     _size: int | None = runtime_field()
+
+    def __post_init__(self) -> None:
+        if isinstance(self.steps, bool) or not isinstance(self.steps, int) or self.steps < 1:
+            raise ValueError("PreviousAction steps must be a positive integer")
+
+    @property
+    def action_history_steps(self) -> int:
+        return self.steps
 
     def _initialize(self, scene: "Scene") -> Self:
         return replace(self, _size=scene.actions.dim)
@@ -147,13 +274,13 @@ class PreviousAction:
             raise RuntimeError(
                 "Initialize the observation against a scene before reading its shape"
             )
-        return torch.Size((self._size,))
+        return torch.Size((self.steps, self._size))
 
     def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
-        return mdp_state["previous_action"]
+        return mdp_state["action_history"][..., -self.steps:, :]
 
     def symmetry_transform(self, scene: "Scene") -> SymmetryTransform:
-        return scene.action_symmetry_transform()
+        return SymmetryTransform.cat([scene.action_symmetry_transform()] * self.steps)
 
 
 previous_action = PreviousAction()
