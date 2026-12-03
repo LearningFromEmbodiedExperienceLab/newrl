@@ -400,13 +400,16 @@ class MDP:
         return state
 
     def step(
-        self, physical_state: TensorDict, mdp_state: TensorDict, action: torch.Tensor
+        self, physical_state: TensorDict, mdp_state: TensorDict, action: torch.Tensor,
+        *, observe: bool = True,
     ) -> tuple[TensorDict, TensorDict]:
         """Advance task memory using successor physics, without resetting.
 
         Rewards see decision-time goals, counters and history, plus the executed
         action. Endings and observations see successor task state. Inputs are
         never mutated; tensor operations retain gradients for imagination.
+        With ``observe=False`` the transition omits the observation, for callers
+        that only score rewards and endings.
         """
         state = mdp_state.clone()
         state["action"] = action
@@ -426,7 +429,7 @@ class MDP:
         truncation_terms = self.compute_truncation(physical_state, state)
         terminated = self._any(termination_terms, state)
         truncated = self._any(truncation_terms, state)
-        return state, TensorDict(
+        transition = TensorDict(
             {
                 **extra,
                 "reward": reward,
@@ -435,10 +438,12 @@ class MDP:
                 "terminated": terminated,
                 "truncated": truncated,
                 "done": terminated | truncated,
-                "observation": self.compute_observation(physical_state, state),
             },
             batch_size=state.batch_size, device=state.device,
         )
+        if observe:
+            transition["observation"] = self.compute_observation(physical_state, state)
+        return state, transition
 
     def _advance_task_state(self, physical_state: TensorDict, state: TensorDict) -> dict[str, torch.Tensor]:
         """Update owned successor memory after scoring; return extra transition fields."""

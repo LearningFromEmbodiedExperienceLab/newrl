@@ -74,7 +74,10 @@ a partial reset.
   includes joint coordinates, persistent solver buffers, and action-component
   state. Body pose and twist are rebuilt by forward kinematics on restore, so
   each `step` repeats that pass. Prefer `rollout_policy` or
-  `rollout_action_sequence` for more than one step. The optional
+  `rollout_action_sequence` for more than one step, and `rollout_rewards`
+  when only rewards and validity are needed, as in sampling planners. Follow
+  the [sampling MPC skill](skills/tune-sampling-mpc/SKILL.md) when building
+  or tuning a sampling planner. The optional
   `physical_state` in the transition is a physical snapshot. Use the explicit
   simulator checkpoint for branching or replay. A partial stateless reset
   requires both prior checkpoints and `env_ids`.

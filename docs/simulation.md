@@ -148,9 +148,18 @@ planners use this to branch many candidates from one state:
 ```python
 rows = torch.arange(num_states, device=device).repeat_interleave(candidates)
 planner = StatelessEnvironment(replace(config, num_envs=num_states * candidates))
-planner.rollout_action_sequence(
-    sim_state[rows], mdp_state[rows], actions, initial_output=output[rows])
+scored = planner.rollout_rewards(sim_state[rows], mdp_state[rows], actions, compile_mdp=True)
+scored["reward"], scored["valid"]  # reward groups and validity, batch [num_envs, steps]
 ```
+
+`rollout_rewards` steps exactly like `rollout_action_sequence` but returns only
+reward groups and `valid`: it skips observations, output snapshots and
+per-step transition rows. Reward terms launch many small kernels, which
+dominate the step when physics is cheap. `compile_mdp=True` fuses the MDP step
+with `torch.compile` (a few seconds on the first call; equal to the eager step
+to float rounding). For a 12-DoF quadruped at 1228 worlds and one 20 ms
+physics step, the step fell from 1.01 ms (`rollout_action_sequence`) to
+0.78 ms without and 0.32 ms with fusion; physics-bound scenes gain little.
 
 The scene and every task setting must be identical, including perturbations,
 randomization and object variants; with variants, a row only replays in a world

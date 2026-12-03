@@ -117,6 +117,29 @@ class BranchRolloutTests(unittest.TestCase):
                 # Different settings give a different, nearby model, not an exact replay.
                 torch.testing.assert_close(planned_sim["joint_q"], expected_sim["joint_q"], atol=5e-2, rtol=0)
 
+    def test_rollout_rewards_match_action_sequence(self):
+        """The rewards-only rollout scores exactly what the full rollout records."""
+        for solver in (MujocoSimConfig(), SteelSimConfig()):
+            with self.subTest(solver=type(solver).__name__):
+                env = StatelessEnvironment(AnymalLocomotion(num_envs=3, solver=solver, deterministic=True))
+                env.mdp.terminations.clear()
+                env.mdp.truncations.clear()
+                env.mdp.truncations["timeout"] = Timeout(3)
+                sim, mdp, decision = env.reset()
+                mdp["episode_step"][:] = torch.arange(3, device=env.device)[:, None]
+                decision["mdp_state", "episode_step"].copy_(mdp["episode_step"])
+                actions = torch.randn(3, 4, env.action_dim, device=env.device,
+                                      generator=torch.Generator(env.device).manual_seed(0)) * 0.1
+                _, _, rows = env.rollout_action_sequence(sim, mdp, actions, initial_output=decision)
+                scored = env.rollout_rewards(sim, mdp, actions)
+                self.assertEqual(scored.batch_size, torch.Size([3, 4]))
+                torch.testing.assert_close(scored["reward"], rows["next", "reward"], atol=2e-4, rtol=2e-4)
+                torch.testing.assert_close(scored["valid"], rows["valid"])
+                self.assertFalse(scored["valid"][:, -1].all())
+                compiled = env.rollout_rewards(sim, mdp, actions, compile_mdp=True)
+                torch.testing.assert_close(compiled["reward"], scored["reward"], atol=1e-5, rtol=1e-5)
+                torch.testing.assert_close(compiled["valid"], scored["valid"])
+
     def test_invalid_horizon_and_action_shape(self):
         env = StatelessEnvironment(AnymalLocomotion(num_envs=2, graph_capture=False))
         sim, mdp, decision = env.reset()
