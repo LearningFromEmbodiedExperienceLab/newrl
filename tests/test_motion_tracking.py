@@ -162,6 +162,21 @@ class MotionTrackingTests(unittest.TestCase):
         loss.backward()
         self.assertTrue(torch.isfinite(pose.grad).all())
         self.assertGreater(pose.grad.abs().sum(), 0)
+        # xy_only ignores height; mean_body_scores averages per-body scores.
+        lifted = reference["body_pose_w"].clone()
+        lifted[:, 0, 2] += 1.0  # only the first body, only in height
+        physical["robot", "body_pose_w"] = lifted
+        torch.testing.assert_close(TrackBodyMotion(1, .3, xy_only=True)._initialize(scene)(physical, state),
+                                   torch.ones(2, 1))
+        bodies = lifted.shape[1]
+        expected = (bodies - 1 + torch.exp(torch.tensor(-1 / .3**2))) / bodies
+        torch.testing.assert_close(TrackBodyMotion(1, .3, mean_body_scores=True)._initialize(scene)(physical, state),
+                                   expected.expand(2, 1))
+        mean_error = torch.exp(torch.tensor(-1 / bodies / .3**2))
+        torch.testing.assert_close(TrackBodyMotion(1, .3)._initialize(scene)(physical, state), mean_error.expand(2, 1))
+        with self.assertRaises(ValueError):
+            TrackBodyMotion(1, .3, "orientation", xy_only=True)
+        physical["robot", "body_pose_w"] = pose + torch.tensor([.1, 0, 0, 0, 0, 0, 0])
         # Non-world batch shapes use the same tensor-only reward path.
         term = TrackBodyMotion(1, .3)._initialize(scene)
         self.assertEqual(term(physical.unsqueeze(1).expand(2, 3), state.unsqueeze(1).expand(2, 3)).shape, (2, 3, 1))

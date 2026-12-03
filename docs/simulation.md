@@ -173,7 +173,11 @@ In Python, use `AnymalLocomotion(contact_observation=True, foot_slip_weight=0.1)
 to add privileged foot load flags and a horizontal foot slip penalty.
 For diagnostics, request `("feet_ground", "force_w")` or
 `("feet_ground", "loaded")` in `output_physical_fields`. These fields report
-solved terrain force in world coordinates on the final physics substep.
+solved terrain force in world coordinates over the control step: `force_w` is
+the force averaged over the physics substeps (the contact impulse divided by
+the control period), and `loaded` is set if the force exceeded
+`load_threshold` on any substep, so contacts that begin and end between control
+steps still register.
 Immediately after reset, selected worlds report zero force until they step.
 
 `ContactSensorConfig` can enable `track_first_contact`, `track_air_time`, and

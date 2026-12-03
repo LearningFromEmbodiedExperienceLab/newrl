@@ -202,7 +202,8 @@ class SuperMimicConfig:
             raise ValueError('SuperMimic currently requires plane terrain; nonuniform terrain needs dynamics context')
         action_mapping = None
         if self.residual_action:
-            if not isinstance(mdp, MotionTrackingMDP) or set(env.scene.entities) != {mdp.entity}:
+            # Passive objects may share the scene; the actions drive one tracked robot.
+            if not isinstance(mdp, MotionTrackingMDP) or set(env.scene.robots) != {mdp.entity}:
                 raise ValueError('Residual actions require a single motion-tracking robot')
             if 'future_reference' not in env.output_mdp_fields:
                 raise ValueError('Residual actions require future_reference in MDP outputs')

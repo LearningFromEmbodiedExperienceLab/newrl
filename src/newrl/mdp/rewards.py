@@ -375,6 +375,9 @@ class TrackBodyMotion:
 
     Position/orientation targets may be aligned to an anchor's current XY/yaw,
     retaining reference height. Velocity targets remain in the world frame.
+    ``xy_only`` compares positions horizontally only. ``mean_body_scores``
+    averages each body's exponential score instead of exponentiating the mean
+    error, so one badly tracked body cannot zero the whole reward.
     Weights apply directly; reward terms never scale rewards by dt.
     """
 
@@ -384,6 +387,8 @@ class TrackBodyMotion:
     entity: str = "robot"
     body_names: str | Sequence[str] = ".*"
     anchor_body: str | None = None
+    xy_only: bool = field(default=False, kw_only=True)
+    mean_body_scores: bool = field(default=False, kw_only=True)
     preserve_order: bool = field(default=False, kw_only=True)
     _indices: torch.Tensor | None = runtime_field()
     _anchor: int | None = runtime_field()
@@ -392,6 +397,8 @@ class TrackBodyMotion:
     def __post_init__(self) -> None:
         if not isfinite(self.sigma) or self.sigma <= 0:
             raise ValueError("Tracking sigma must be finite and positive")
+        if self.xy_only and self.quantity != "position":
+            raise ValueError("xy_only applies to position tracking")
         if self.quantity not in ("position", "orientation", "linear_velocity", "angular_velocity"):
             raise ValueError(f"Unknown tracking quantity {self.quantity!r}")
         if self.anchor_body is not None and "velocity" in self.quantity:
@@ -440,7 +447,8 @@ class TrackBodyMotion:
             orientation = quat_mul(rotation.unsqueeze(-2), target[..., 3:])
             target = torch.cat((position, orientation), -1)
         if self.quantity == "position":
-            error = (actual[..., :3] - target[..., :3]).square().sum(-1)
+            dims = 2 if self.xy_only else 3
+            error = (actual[..., :dims] - target[..., :dims]).square().sum(-1)
         elif self.quantity == "orientation":
             relative = quat_mul(actual[..., 3:], quat_conjugate(target[..., 3:]))
             angle = 2 * torch.atan2(relative[..., :3].norm(dim=-1), relative[..., 3].abs())
@@ -456,6 +464,8 @@ class TrackBodyMotion:
                 velocity = twist[..., 3:]
                 target_velocity = mdp_state["reference", "body_twist_w"][..., 3:]
             error = (velocity.index_select(-2, self._indices) - target_velocity.index_select(-2, self._indices)).square().sum(-1)
+        if self.mean_body_scores:
+            return self.weight * (-error / self.sigma**2).exp().mean(-1, keepdim=True)
         return self.weight * (-error.mean(-1, keepdim=True) / self.sigma**2).exp()
 
 

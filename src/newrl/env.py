@@ -146,11 +146,8 @@ class _EnvironmentCore:
                 actions.apply_substep(
                     self.control, state, first_substep=substep == 0,
                 )
-            final = substep == self.config.substeps - 1
-            sample_contacts = any(
-                sensor.track_history or final
-                for sensor in self.scene.contact_sensors.values()
-            )
+            # Contact sensors aggregate their readings over every substep.
+            sample_contacts = bool(self.scene.contact_sensors)
             with self._profile_stage("collision") if profile else nullcontext():
                 state.clear_forces()
                 if self.collision is not None:
@@ -171,13 +168,13 @@ class _EnvironmentCore:
                     self._profile_stage("contact_sensor") if profile else nullcontext()
                 ):
                     for sensor in self.scene.contact_sensors.values():
-                        if sensor.track_history or final:
-                            sensor.update(
-                                self.contacts,
-                                self._solver.contact_observables,
-                                state,
-                                self.config.sim_dt,
-                            )
+                        sensor.update(
+                            self.contacts,
+                            self._solver.contact_observables,
+                            state,
+                            self.config.sim_dt,
+                            1.0 / self.config.substeps,
+                        )
             state, state_next = state_next, state
         return state, state_next
 

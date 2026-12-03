@@ -17,6 +17,12 @@ if TYPE_CHECKING:
     from newrl.scene import Scene
 
 
+# Per-body width of each predictable contact sensor field.
+SENSOR_FIELD_WIDTHS = {
+    "force_w": 3, "loaded": 1, "first_contact": 1, "current_air_time": 1, "last_air_time": 1,
+}
+
+
 @dataclass(frozen=True)
 class GeneralizedCoordinatesConfig:
     # Robot entity to encode and reconstruct.
@@ -28,6 +34,16 @@ class GeneralizedCoordinatesConfig:
     state_scales: tuple[float, ...] = (0.25, 0.5, 1.0, 3.14, 0.5, 5.0)
     # Interpret pose predictions as direct increments or corrections to velocity drift.
     integration: str = "direct"
+    # Passive single-body free objects whose pose and twist the dynamics also predict.
+    objects: tuple[str, ...] = ()
+    # Contact sensor readings the dynamics also predict, as (sensor, field) pairs:
+    # force_w, the flags loaded/first_contact, and the times current/last_air_time.
+    sensor_fields: tuple[tuple[str, str], ...] = ()
+    # Also predict the robot's actuator torque (its joint_torque field).
+    joint_torque: bool = False
+    # Newtons (force) and newton-metres (torque) at which features turn logarithmic (asinh).
+    contact_force_scale: float = 5.0
+    torque_scale: float = 10.0
 
     def __post_init__(self) -> None:
         import math
@@ -36,19 +52,37 @@ class GeneralizedCoordinatesConfig:
             raise ValueError("integration must be direct or velocity")
         if len(self.state_scales) != 6 or any(not math.isfinite(v) or v <= 0 for v in self.state_scales):
             raise ValueError('Need six positive finite physical state scales')
+        for scale in (self.contact_force_scale, self.torque_scale):
+            if not math.isfinite(scale) or scale <= 0:
+                raise ValueError('contact_force_scale and torque_scale must be positive and finite')
+        unsupported = {field for _, field in self.sensor_fields} - set(SENSOR_FIELD_WIDTHS)
+        if unsupported:
+            raise ValueError(f'Unsupported sensor fields: {sorted(unsupported)}')
+        if self.entity in self.objects or len(set(self.objects)) != len(self.objects):
+            raise ValueError('Objects must be distinct and differ from the robot entity')
 
     @property
     def physical_fields(self) -> tuple[tuple[str, str], ...]:
-        return tuple((self.entity, name) for name in (
-            "joint_pos", "joint_vel", "body_pose_w", "body_twist_w",
-        ))
+        fields = [(self.entity, name) for name in ("joint_pos", "joint_vel", "body_pose_w", "body_twist_w")]
+        fields += [(name, field) for name in self.objects for field in ("body_pose_w", "body_twist_w")]
+        fields += list(self.sensor_fields)
+        if self.joint_torque:
+            fields.append((self.entity, "joint_torque"))
+        return tuple(fields)
 
     def build(self, scene: "Scene") -> "GeneralizedCoordinates":
         return GeneralizedCoordinates(self, scene)
 
 
 class _Coordinates(nn.Module):
-    """Shared root and scalar joint state with link-origin world twists."""
+    """Shared root and scalar joint state with link-origin world twists.
+
+    Configured objects, sensor fields and joint torque extend the state after the
+    robot's root and joints. Object poses and twists are featurized and predicted
+    in the robot root frame like links. Sensor readings and torques are predicted
+    as next values: forces in the root frame and torques on an asinh scale, flags
+    as values in [0, 1] decoded above 0.5, and air times in seconds.
+    """
 
     def __init__(self, config: GeneralizedCoordinatesConfig, scene: "Scene") -> None:
         super().__init__()
@@ -59,7 +93,22 @@ class _Coordinates(nn.Module):
         self.register_buffer('com', wp.to_torch(scene.model.body_com)[robot.body_indices[0]].clone())
         self.feature_dim = 10 + 2 * len(self.joint_names)
         self.prediction_dim = 12 + 2 * len(self.joint_names)
+        self._robot_prediction_dim = self.prediction_dim
         self.physical_fields = frozenset(config.physical_fields) | {(config.entity, 'projected_gravity')}
+        coms = []
+        for name in config.objects:
+            entity = scene.entities[name]
+            if entity.root_q_indices is None or len(entity.body_names) != 1:
+                raise ValueError(f"Object {name!r} must be a single free body")
+            coms.append(wp.to_torch(scene.model.body_com)[entity.body_indices[0, 0]])
+        if coms:
+            self.register_buffer('object_com', torch.stack(coms).clone())
+        self.sensor_bodies = tuple(scene.sensors[name].body_ids.shape[-1] for name, _ in config.sensor_fields)
+        readings = sum(count * SENSOR_FIELD_WIDTHS[field]
+                       for (_, field), count in zip(config.sensor_fields, self.sensor_bodies, strict=True))
+        torques = len(self.joint_names) if config.joint_torque else 0
+        self.feature_dim += 15 * len(config.objects) + readings + torques
+        self.prediction_dim += 12 * len(config.objects) + readings + torques
         self.control_dt = 0.0
         self.velocity_weight = 0.0
         if config.integration == "velocity":
@@ -95,33 +144,100 @@ class _Coordinates(nn.Module):
         com_velocity = origin_twist[..., :3] + torch.linalg.cross(omega, offset)
         down = torch.zeros_like(pose[..., :3])
         down[..., 2] = -1
-        return TensorDict({self.config.entity: TensorDict({
+        physical = TensorDict({self.config.entity: TensorDict({
             'joint_pos': state['joint_pos'], 'joint_vel': state['joint_vel'],
             'body_pose_w': pose,
             'body_twist_w': torch.cat((com_velocity, omega), -1),
             'projected_gravity': quat_rotate_inverse(pose[..., 3:], down),
         }, batch_size=state.batch_size)}, batch_size=state.batch_size)
+        for index, name in enumerate(self.config.objects):
+            object_pose, twist = state['object_pose'][..., index, :], state['object_twist'][..., index, :]
+            offset = quat_rotate(object_pose[..., 3:], self.object_com[index].expand_as(object_pose[..., :3]))
+            com_twist = torch.cat((twist[..., :3] + torch.linalg.cross(twist[..., 3:], offset), twist[..., 3:]), -1)
+            physical[name] = TensorDict({
+                'body_pose_w': object_pose.unsqueeze(-2), 'body_twist_w': com_twist.unsqueeze(-2),
+            }, batch_size=state.batch_size)
+        for (name, field), value in zip(self.config.sensor_fields, self._sensor_values(state), strict=True):
+            if name not in physical.keys():
+                physical[name] = TensorDict({}, batch_size=state.batch_size)
+            if field == 'force_w':
+                physical[name, field] = value
+            elif field.endswith('air_time'):
+                physical[name, field] = value.clamp_min(0)
+            else:
+                physical[name, field] = value > 0.5
+        if self.config.joint_torque:
+            physical[self.config.entity, 'joint_torque'] = state['joint_torque']
+        return physical
+
+    def _sensor_values(self, state: TensorDict) -> list[torch.Tensor]:
+        """Split the stacked sensor state into one tensor per configured field."""
+        values, scalar_start, force_start = [], 0, 0
+        for (_, field), count in zip(self.config.sensor_fields, self.sensor_bodies, strict=True):
+            if field == 'force_w':
+                values.append(state['sensor_force'][..., force_start:force_start + count, :])
+                force_start += count
+            else:
+                values.append(state['sensor_scalar'][..., scalar_start:scalar_start + count])
+                scalar_start += count
+        return values
 
     def encode(self, physical_state: TensorDict) -> TensorDict:
         body = physical_state[self.config.entity]
         root = body['body_pose_w'][..., self.root, :]
         twist = body['body_twist_w'][..., self.root, :]
-        return TensorDict({
+        state = TensorDict({
             'root_pose': root.clone(),
             'root_twist': self._origin_twist(root, twist, self.com[self.root]),
             'joint_pos': body['joint_pos'].clone(), 'joint_vel': body['joint_vel'].clone(),
         }, batch_size=physical_state.batch_size)
+        if self.config.objects:
+            pose = torch.cat([physical_state[name, 'body_pose_w'] for name in self.config.objects], -2)
+            twist = torch.cat([physical_state[name, 'body_twist_w'] for name in self.config.objects], -2)
+            state['object_pose'] = pose.clone()
+            state['object_twist'] = self._origin_twist(pose, twist, self.object_com)
+        fields = self.config.sensor_fields
+        forces = [physical_state[key] for key in fields if key[1] == 'force_w']
+        scalars = [physical_state[key].float() for key in fields if key[1] != 'force_w']
+        if forces:
+            state['sensor_force'] = torch.cat(forces, -2).clone()
+        if scalars:
+            state['sensor_scalar'] = torch.cat(scalars, -1).clone()
+        if self.config.joint_torque:
+            state['joint_torque'] = body['joint_torque'].clone()
+        return state
+
+    def _local_force(self, force: torch.Tensor, root: torch.Tensor) -> torch.Tensor:
+        """Root-frame sensor forces on the asinh feature scale."""
+        frame = root[..., None, 3:].expand(*force.shape[:-1], 4)
+        return torch.asinh(quat_rotate_inverse(frame, force) / self.config.contact_force_scale)
 
     def features(self, state: TensorDict) -> torch.Tensor:
         root, twist = state['root_pose'], state['root_twist']
         down = torch.zeros_like(root[..., :3])
         down[..., 2] = -1
-        return torch.cat((
+        features = [
             root[..., 2:3], quat_rotate_inverse(root[..., 3:], down),
             quat_rotate_inverse(root[..., 3:], twist[..., :3]),
             quat_rotate_inverse(root[..., 3:], twist[..., 3:]),
             state['joint_pos'], state['joint_vel'],
-        ), -1)
+        ]
+        if self.config.objects:
+            pose, object_twist = state['object_pose'], state['object_twist']
+            frame = root[..., None, 3:].expand_as(pose[..., 3:])
+            features.append(torch.cat((
+                quat_rotate_inverse(frame, pose[..., :3] - root[..., None, :3]),
+                quat_to_6d(quat_mul(quat_conjugate(frame), pose[..., 3:])),
+                quat_rotate_inverse(frame, object_twist[..., :3]),
+                quat_rotate_inverse(frame, object_twist[..., 3:]),
+            ), -1).flatten(-2))
+        if 'sensor_force' in state.keys():
+            features.append(self._local_force(state['sensor_force'], root).flatten(-2))
+        if 'sensor_scalar' in state.keys():
+            features.append(state['sensor_scalar'])
+        if self.config.joint_torque:
+            features.append(torch.asinh(state['joint_torque'] / self.config.torque_scale))
+        return torch.cat(features, -1)
 
     def apply_prediction(self, state: TensorDict, prediction: torch.Tensor) -> TensorDict:
         if prediction.shape != (*state.batch_size, self.prediction_dim):
@@ -133,10 +249,32 @@ class _Coordinates(nn.Module):
         dqd = prediction[..., 12 + joints:12 + 2 * joints]
         if self.config.integration == "velocity":
             dq = dq + self.control_dt * (state['joint_vel'] + self.velocity_weight * dqd)
-        return TensorDict({
+        result = TensorDict({
             'root_pose': pose, 'root_twist': twist,
             'joint_pos': state['joint_pos'] + dq, 'joint_vel': state['joint_vel'] + dqd,
         }, batch_size=state.batch_size)
+        start = self._robot_prediction_dim
+        if self.config.objects:
+            count = len(self.config.objects)
+            delta = prediction[..., start:start + 12 * count].reshape(*state.batch_size, count, 12)
+            frame = state['root_pose'][..., None, 3:].expand_as(state['object_pose'][..., 3:])
+            result['object_pose'], result['object_twist'] = self._pose_step(
+                state['object_pose'], state['object_twist'], delta, frame)
+            start += 12 * count
+        if 'sensor_force' in state.keys():
+            count = state['sensor_force'].shape[-2]
+            local = prediction[..., start:start + 3 * count].reshape(*state.batch_size, count, 3)
+            frame = pose[..., None, 3:].expand(*state.batch_size, count, 4)
+            result['sensor_force'] = quat_rotate(frame, self.config.contact_force_scale * torch.sinh(local.clamp(-12, 12)))
+            start += 3 * count
+        if 'sensor_scalar' in state.keys():
+            count = state['sensor_scalar'].shape[-1]
+            result['sensor_scalar'] = prediction[..., start:start + count]
+            start += count
+        if self.config.joint_torque:
+            count = len(self.joint_names)
+            result['joint_torque'] = self.config.torque_scale * torch.sinh(prediction[..., start:start + count].clamp(-12, 12))
+        return result
 
     def _pose_errors(self, pose: torch.Tensor, twist: torch.Tensor, target: torch.Tensor, target_twist: torch.Tensor) -> tuple[torch.Tensor, ...]:
         q = target[..., 3:]
@@ -152,7 +290,23 @@ class _Coordinates(nn.Module):
     def _scaled_errors(self, predicted: TensorDict, target: TensorDict) -> torch.Tensor:
         errors = (*self._pose_errors(predicted['root_pose'], predicted['root_twist'], target['root_pose'], target['root_twist']),
                   predicted['joint_pos'] - target['joint_pos'], predicted['joint_vel'] - target['joint_vel'])
-        return torch.cat([value / scale for value, scale in zip(errors, self.config.state_scales, strict=True)], -1)
+        scaled = [value / scale for value, scale in zip(errors, self.config.state_scales, strict=True)]
+        if self.config.objects:
+            objects = self._pose_errors(predicted['object_pose'], predicted['object_twist'],
+                                        target['object_pose'], target['object_twist'])
+            scaled.append(torch.cat([
+                error / scale for error, scale in zip(objects, self.config.state_scales[:4], strict=True)
+            ], -1).flatten(-2))
+        if 'sensor_force' in target.keys():
+            root = target['root_pose']
+            force = self._local_force(predicted['sensor_force'], root) - self._local_force(target['sensor_force'], root)
+            scaled.append(force.flatten(-2))
+        if 'sensor_scalar' in target.keys():
+            scaled.append(predicted['sensor_scalar'] - target['sensor_scalar'])
+        if self.config.joint_torque:
+            scale = self.config.torque_scale
+            scaled.append(torch.asinh(predicted['joint_torque'] / scale) - torch.asinh(target['joint_torque'] / scale))
+        return torch.cat(scaled, -1)
 
     def compute_loss(self, predicted: TensorDict, target: TensorDict, valid: torch.Tensor) -> torch.Tensor:
         squared = self._scaled_errors(predicted, target.detach()).square().mean(-1, keepdim=True)
