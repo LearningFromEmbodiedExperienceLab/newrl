@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 class HeightMapConfig:
     """Yaw-aligned height grid with forward rows and lateral columns.
 
-    Heights are relative to the mounting body's Z position. All lengths are
+    Heights are terrain Z minus the mounting body's Z. All lengths are
     in meters. The center offset moves the grid forward from the body.
     Each world samples on reset and holds the grid for ``update_every``
     control steps between refreshes.
@@ -82,14 +82,14 @@ def _sample_height_map(
     y = (0.5 * float(cols - 1) - float(col)) * spacing
     c = wp.cos(yaw)
     s = wp.sin(yaw)
-    origin = wp.transform_get_translation(pose) + wp.vec3(
-        c * x - s * y, s * x + c * y, ray_start_height
-    )
+    body = wp.transform_get_translation(pose)
+    origin = body + wp.vec3(c * x - s * y, s * x + c * y, ray_start_height)
     hit = wp.mesh_query_ray(mesh, origin, wp.vec3(0.0, 0.0, -1.0), ray_length)
     if hit.result:
-        height[world, row, col] = ray_start_height - hit.t
+        hit_z = origin[2] - hit.t
+        height[world, row, col] = hit_z - body[2]
         valid[world, row, col] = True
-        hit_pos[world, row, col] = wp.vec3(origin[0], origin[1], origin[2] - hit.t)
+        hit_pos[world, row, col] = wp.vec3(origin[0], origin[1], hit_z)
     else:
         height[world, row, col] = 0.0
         valid[world, row, col] = False

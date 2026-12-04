@@ -13,7 +13,7 @@ import warp as wp
 
 from newrl.configs import AS2WLocomotion, M20SLocomotion
 from newrl.env import StatefulEnvironment
-from newrl.terrains import GeneratedTerrainConfig, PyramidSlopeTileConfig
+from newrl.terrains import GeneratedTerrainConfig, HfPyramidSlope
 from newrl.utils.math import quat_mul, quat_rotate, quat_rotate_inverse
 
 
@@ -93,7 +93,7 @@ class WheelTerrainTests(unittest.TestCase):
                     ):
                         terrain = GeneratedTerrainConfig(
                             tiles={
-                                "slope": PyramidSlopeTileConfig(
+                                "slope": HfPyramidSlope(
                                     slope=slope, inverted=inverted
                                 )
                             },

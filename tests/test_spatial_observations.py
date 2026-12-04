@@ -12,7 +12,7 @@ from newrl.algos.common.normalization import EmpiricalNormalization
 from newrl.algos.ppo import PPO, PPOConfig
 from newrl.algos.ppo_symaug import PPOSymAug, PPOSymAugConfig
 from newrl.mdp.base import ObservationGroup
-from newrl.mdp.observations import History
+from newrl.mdp.observations import HeightMapObservation, History
 from newrl.utils.symmetry import SymmetryTransform
 
 
@@ -50,6 +50,28 @@ class Vector:
 
 def mdp_state(n=3):
     return TensorDict({}, [n])
+
+
+class HeightMapObservationTests(unittest.TestCase):
+    def test_clips_body_relative_height_and_keeps_validity(self):
+        term = HeightMapObservation("scan", clip=(-1.5, 1.5))
+        physical = TensorDict({
+            "scan": {
+                "height": torch.tensor([[[-2.0, 0.2], [3.0, -0.4]]]),
+                "valid": torch.tensor([[[True, True], [False, True]]]),
+            },
+        }, [1])
+        value = term(physical, mdp_state(1))
+        self.assertEqual(value.shape, (1, 2, 2, 2))
+        torch.testing.assert_close(
+            value[0, 0].float(), torch.tensor([[-1.5, 0.2], [1.5, -0.4]]),
+            atol=1e-3, rtol=1e-3,
+        )
+        torch.testing.assert_close(
+            value[0, 1].float(), torch.tensor([[1.0, 1.0], [0.0, 1.0]])
+        )
+        with self.assertRaisesRegex(ValueError, "clip"):
+            HeightMapObservation("scan", clip=(1.5, -1.5))
 
 
 class SpatialGroupTests(unittest.TestCase):

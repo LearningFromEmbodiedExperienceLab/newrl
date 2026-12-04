@@ -622,10 +622,29 @@ class RGBCameraObservation:
 
 @dataclass(frozen=True)
 class HeightMapObservation(_GridObservation):
-    """Terrain height in meters and optional validity channel, CHW, FP16."""
+    """Body-relative terrain height in meters, clipped, CHW, FP16.
 
+    Values are terrain Z minus the mounting body's Z, then clamped to ``clip``.
+    The optional validity channel is not clipped.
+    """
+
+    clip: tuple[float, float] = (-1.5, 1.5)
     value_field: ClassVar[str] = "height"
     dtype: ClassVar[torch.dtype] = torch.float16
+
+    def __post_init__(self) -> None:
+        low, high = self.clip
+        if not (math.isfinite(low) and math.isfinite(high) and low < high):
+            raise ValueError("Height map clip must be a finite ordered (low, high) pair")
+
+    @override
+    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
+        low, high = self.clip
+        values = physical_state[self.sensor, self.value_field].clamp(low, high).to(self.dtype)
+        if self.include_valid:
+            valid = physical_state[self.sensor, "valid"].to(self.dtype)
+            return torch.stack((values, valid), dim=-3)
+        return values.unsqueeze(-3)
 
 
 @dataclass(frozen=True)

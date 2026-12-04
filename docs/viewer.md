@@ -64,7 +64,8 @@ simulation stepping. **Reset selected** restores the followed world;
 including while paused at the latest step, and is disabled while scrubbing the
 timeline. The camera and recording remain active while paused.
 Use `viewer.port` to select the preferred port. The **Scene** panel toggles
-ground, robot visuals, collision geometry, camera frustums, and individual
+ground (collision terrain), scan mesh (height-scan tessellation), robot visuals,
+collision geometry, camera frustums, and individual
 Gaussian clouds. Frustums follow the selected world and remain available
 when playback skips camera observations.
 **Shadows** is on by default for mesh and plane terrain and turns off while
@@ -72,7 +73,12 @@ a Gaussian cloud is visible. Only robot geometry in view casts shadows.
 **1 m grid** is on by default. Toggle it under **Scene** to hide or show the
 world-aligned grid. Fine lines fade smoothly with distance.
 On mesh terrain, enable **Terrain triangles** under **Scene** to inspect
-the triangle edges. The viewer builds the overlay the first time it is enabled.
+the triangle edges. The overlay follows **Ground** and **Scan mesh**
+independently. Generated terrains keep native boxes and heightfields on
+**Ground** and the tessellated scan surface on **Scan mesh**. Hiking and other
+mesh-only terrains show the same triangles in both items so you can toggle
+them apart. The viewer builds the overlay the first time it is enabled.
+Hide the scan overlay with `viewer.terrain_scan_mesh=false`.
 Gaussian clouds load the first time they are enabled. Pass
 `viewer.splat_path=/path/to/scene.ply` (or `.spz`) to add a cloud already aligned to
 simulation coordinates.

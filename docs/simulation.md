@@ -664,7 +664,9 @@ support alone does not supply those task-level contracts.
 ## Spatial observations
 
 Height maps (`HeightMapObservation`), depth (`DepthCameraObservation`) and RGB
-(`RGBCameraObservation`) are spatial terms with shape `[C, H, W]`. Height and
+(`RGBCameraObservation`) are spatial terms with shape `[C, H, W]`. Height is
+terrain Z minus the mounting body's Z, clipped to ``clip`` (default
+``(-1.5, 1.5)``). Height and
 depth return FP16, in meters, followed by an optional validity channel; RGB
 returns uint8. An observation group is either all vector terms, flattened and
 concatenated into one vector as before, or all spatial terms concatenated

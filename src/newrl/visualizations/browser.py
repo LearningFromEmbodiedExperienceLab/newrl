@@ -91,7 +91,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
     def __init__(
         self, scene, port, splat_path=None, *, recording_dir="recordings",
         task_name="viewport", timeline=None, terrain_origin_frames=True,
-        paused=False,
+        terrain_scan_mesh=True, paused=False,
     ):
         assets = Path(__file__).with_name("browser_assets")
         if not (assets / "index.html").is_file():
@@ -146,6 +146,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
         self.gpu_stats = b"null"
         self._stop_stats = Event()
         self._terrain_shapes = set(scene.terrain_shapes)
+        self._scan_mesh = scene.terrain.mesh if terrain_scan_mesh else None
         self._body_names = {
             body: name
             for name, entity in scene.entities.items()
@@ -438,6 +439,29 @@ class BrowserViewer(newton.viewer.ViewerNull):
     def set_model(self, model):
         super().set_model(model)
         self._batches_by_name = {batch.name: batch for batch in self._shape_instances.values()}
+        self._publish_scan_mesh()
+
+    def _publish_scan_mesh(self) -> None:
+        """Publish Terrain.mesh as a separate overlay from collision ground."""
+        mesh = self._scan_mesh
+        if mesh is None or not len(mesh.indices):
+            return
+        name = "terrain_scan_mesh"
+        self.meshes[name] = {
+            "points": _pack(np.asarray(mesh.vertices, dtype=np.float32).reshape(-1, 3), "<f4"),
+            "indices": _pack(np.asarray(mesh.indices, dtype=np.uint32).ravel(), "<u4"),
+            "normals": None,
+        }
+        self.poses[name] = _pack([[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]], "<f4")
+        self.instances[name] = {
+            "mesh": name,
+            "count": 1,
+            "layers": [["Scan mesh"]],
+            "meshGeometry": True,
+            "scales": [[1.0, 1.0, 1.0]],
+            "colors": [[0.333, 0.867, 0.933]],
+            "opacities": [0.45],
+        }
 
     def add_marker(self, marker: Marker) -> None:
         """Register a marker before publishing the first viewport frame."""
