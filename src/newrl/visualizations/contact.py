@@ -19,8 +19,8 @@ class ContactPositions:
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
         return frozenset({
-            (self.sensor, "last_contact_pos_w"),
-            (self.sensor, "last_contact_pos_valid"),
+            (self.sensor, "last_contact_pose_w"),
+            (self.sensor, "last_contact_pose_valid"),
         })
 
     @property
@@ -42,7 +42,7 @@ class ContactPositions:
         sensor = physical_state[self.sensor]
         return {
             f"{self.sensor}/last_contact": (
-                sensor["last_contact_pos_w"],
-                sensor["last_contact_pos_valid"],
+                sensor["last_contact_pose_w"][..., :3],
+                sensor["last_contact_pose_valid"],
             ),
         }

@@ -1,24 +1,31 @@
 """Shared lifecycle for cameras sampled after the control step."""
 
+from abc import ABC, abstractmethod
+
 import newton
-
-from typing import Protocol, runtime_checkable
-
 import torch
 
+from .base import Sensor
 
-@runtime_checkable
-class FrameCamera(Protocol):
+
+class FrameCamera(Sensor, ABC):
+    """Body-mounted camera sampled after the control step."""
+
     requires_bvh_refit: bool
 
+    @abstractmethod
     def sample(
         self,
         state: newton.State,
         *,
         reset: bool = False,
         reset_mask: torch.Tensor | None = None,
-    ) -> None: ...
-    def checkpoint_views(self) -> dict[str, torch.Tensor]: ...
+    ) -> None:
+        """Refresh due worlds or the worlds selected for an immediate reset frame."""
+
+    @abstractmethod
+    def checkpoint_views(self) -> dict[str, torch.Tensor]:
+        """Live buffers that replay must restore."""
 
 
 def camera_refresh_mask(

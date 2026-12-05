@@ -12,7 +12,7 @@ from newrl.algos.common.normalization import EmpiricalNormalization
 from newrl.algos.ppo import PPO, PPOConfig
 from newrl.algos.ppo_symaug import PPOSymAug, PPOSymAugConfig
 from newrl.mdp.base import ObservationGroup
-from newrl.mdp.observations import HeightMapObservation, History
+from newrl.mdp.observations import HeightMapObservation, History, LastContactPosition
 from newrl.utils.symmetry import SymmetryTransform
 
 
@@ -72,6 +72,39 @@ class HeightMapObservationTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "clip"):
             HeightMapObservation("scan", clip=(1.5, -1.5))
+
+
+class LastContactPositionTests(unittest.TestCase):
+    def test_world_body_and_yaw_frames(self):
+        pose = torch.tensor([[[1.0, 2.0, 0.5, 0.0, 0.0, 0.0, 1.0]]])
+        physical = TensorDict({
+            "feet": {"last_contact_pose_w": pose},
+            "robot": {"body_pose_w": torch.tensor([[
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.70710678, 0.70710678],
+            ]])},
+        }, [1])
+        slots = torch.tensor([0])
+        world = LastContactPosition(
+            "feet", frame="world", _root=0, _indices=slots, _shape=torch.Size((1, 3)),
+        )
+        torch.testing.assert_close(world(physical, mdp_state(1)), pose[..., :3])
+        body = LastContactPosition(
+            "feet", frame="body", _root=0, _indices=slots, _shape=torch.Size((1, 3)),
+        )
+        relative = body(physical, mdp_state(1))
+        torch.testing.assert_close(relative, torch.tensor([[[1.0, -1.0, 0.5]]]), atol=1e-5, rtol=1e-5)
+        yaw = LastContactPosition(
+            "feet", frame="yaw", _root=0, _indices=slots, _shape=torch.Size((1, 3)),
+        )
+        torch.testing.assert_close(yaw(physical, mdp_state(1)), relative, atol=1e-5, rtol=1e-5)
+
+    def test_selects_a_subset_of_sensor_bodies(self):
+        pose = torch.tensor([[[1.0, 0.0, 0.0, 0, 0, 0, 1], [4.0, 5.0, 6.0, 0, 0, 0, 1]]])
+        physical = TensorDict({"feet": {"last_contact_pose_w": pose}}, [1])
+        term = LastContactPosition(
+            "feet", _indices=torch.tensor([1]), _shape=torch.Size((1, 3)),
+        )
+        torch.testing.assert_close(term(physical, mdp_state(1)), pose[:, 1:, :3])
 
 
 class SpatialGroupTests(unittest.TestCase):

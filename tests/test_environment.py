@@ -464,8 +464,8 @@ class EnvironmentTests(unittest.TestCase):
                             "first_contact",
                             "current_air_time",
                             "last_air_time",
-                            "last_contact_pos_w",
-                            "last_contact_pos_valid",
+                            "last_contact_pose_w",
+                            "last_contact_pose_valid",
                         )
                     ))
                 cfg.sensors["feet_ground"] = ContactSensorConfig(
@@ -473,7 +473,7 @@ class EnvironmentTests(unittest.TestCase):
                     r"(LF|LH|RF|RH)_FOOT",
                     track_air_time=True,
                     track_first_contact=True,
-                    track_contact_position=True,
+                    track_contact_pose=True,
                 )
                 env = StatelessEnvironment(cfg)
                 stateful = StatefulEnvironment(cfg)
@@ -483,7 +483,7 @@ class EnvironmentTests(unittest.TestCase):
                 )
                 self.assertFalse(
                     initial[
-                        "physical_state", "feet_ground", "last_contact_pos_valid"
+                        "physical_state", "feet_ground", "last_contact_pose_valid"
                     ].any()
                 )
                 inputs = TensorDict(
@@ -498,8 +498,9 @@ class EnvironmentTests(unittest.TestCase):
                     seen |= transition["physical_state", "feet_ground", "first_contact"]
                 self.assertTrue(seen.any(dim=-1).all())
                 sensor = transition["physical_state", "feet_ground"]
-                self.assertTrue(sensor["last_contact_pos_valid"].any(dim=-1).all())
-                self.assertTrue(torch.isfinite(sensor["last_contact_pos_w"]).all())
+                self.assertTrue(sensor["last_contact_pose_valid"].any(dim=-1).all())
+                self.assertTrue(torch.isfinite(sensor["last_contact_pose_w"]).all())
+                self.assertEqual(sensor["last_contact_pose_w"].shape[-1], 7)
                 air = sensor["current_air_time"]
                 weight = dict(env.mdp.rewards["regularization"].terms)["feet_air_time"].weight
                 expected_reward = weight * ((air > 0.05) & (air < 0.5)).sum(
@@ -515,7 +516,7 @@ class EnvironmentTests(unittest.TestCase):
                 torch.testing.assert_close(replay, expected, atol=2e-3, rtol=2e-3)
                 reset_sim, _, reset = env.reset(sim, mdp, env_ids=torch.tensor([0]))
                 self.assertFalse(
-                    reset["physical_state", "feet_ground", "last_contact_pos_valid"][
+                    reset["physical_state", "feet_ground", "last_contact_pose_valid"][
                         0
                     ].any()
                 )

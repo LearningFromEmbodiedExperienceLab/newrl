@@ -1,15 +1,15 @@
 """Batched downward raycasts against the shared terrain mesh."""
 
-from typing import TYPE_CHECKING
-
 from dataclasses import dataclass
 from math import isfinite
+from typing import TYPE_CHECKING, override
 
 import newton
 import torch
 import warp as wp
 from tensordict import TensorDict
 
+from .base import Sensor, SensorConfig
 from .camera import camera_refresh_mask
 
 if TYPE_CHECKING:
@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
-class HeightMapConfig:
+class HeightMapConfig(SensorConfig):
     """Yaw-aligned height grid with forward rows and lateral columns.
 
     Heights are terrain Z minus the mounting body's Z. All lengths are
@@ -49,6 +49,7 @@ class HeightMapConfig:
         if type(self.update_every) is not int or self.update_every < 1:
             raise ValueError("Height map update_every must be a positive integer")
 
+    @override
     def build(self, scene: "Scene") -> "HeightMap":
         return HeightMap(self, scene.entities[self.entity], scene.model)
 
@@ -96,9 +97,7 @@ def _sample_height_map(
         hit_pos[world, row, col] = wp.vec3(0.0, 0.0, 0.0)
 
 
-class HeightMap:
-    fields = ("height", "valid", "hit_pos_w")
-
+class HeightMap(Sensor):
     def __init__(self, config: HeightMapConfig, entity: "Entity", model: newton.Model) -> None:
         self.config = config
         self.model = model
@@ -106,11 +105,17 @@ class HeightMap:
         self._bodies = wp.from_torch(entity.body_indices[:, body].to(torch.int32), dtype=wp.int32)
         self.shape = torch.Size((config.rows, config.cols))
 
+    @property
+    @override
+    def fields(self) -> tuple[str, ...]:
+        return ("height", "valid", "hit_pos_w")
+
     def visualizations(self, name: str) -> tuple["TaskVisualization", ...]:
         from newrl.visualizations.height_map import HeightScan
 
         return (HeightScan(name, min(0.025, self.config.spacing * 0.25)),)
 
+    @override
     def initialize(self, scene: "Scene") -> None:
         if scene.terrain_mesh is None:
             raise ValueError("HeightMap requires a static terrain triangle mesh")
@@ -166,6 +171,7 @@ class HeightMap:
             views["steps_until_refresh"] = self._steps_until_refresh.unsqueeze(-1)
         return views
 
+    @override
     def read(self, state: newton.State, fields: tuple[str, ...]) -> TensorDict:
         values = {
             "height": self._height_view,

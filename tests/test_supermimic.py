@@ -195,7 +195,7 @@ class RepresentationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Objects must be distinct"):
             GeneralizedCoordinatesConfig(objects=('robot',))
         with self.assertRaisesRegex(ValueError, "Unsupported sensor fields"):
-            GeneralizedCoordinatesConfig(sensor_fields=(('hands', 'last_contact_pos_w'),))
+            GeneralizedCoordinatesConfig(sensor_fields=(('hands', 'last_contact_pose_w'),))
 
     def test_task_preparation_independent_of_policy_observations(self):
         task = G1LAFAN1Tracking()

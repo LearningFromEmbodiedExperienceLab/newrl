@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 _POLAR_SIGNS = (1, -1, 1)
 _AXIAL_SIGNS = (-1, 1, -1)
+_POSE_SIGNS = (1, -1, 1, 1, -1, 1, -1)
 
 
 @dataclass(frozen=True)
@@ -489,8 +490,8 @@ class ContactObservation:
         "first_contact",
         "current_air_time",
         "last_air_time",
-        "last_contact_pos_w",
-        "last_contact_pos_valid",
+        "last_contact_pose_w",
+        "last_contact_pose_valid",
     ] = "loaded"
 
     @property
@@ -508,7 +509,8 @@ class ContactObservation:
     def _initialize(self, scene: "Scene") -> Self:
         scene.resolve_physical_fields(self.physical_fields)
         count = scene.sensors[self.sensor].body_ids.shape[1]
-        shape = (count, 3) if self.field in ("force_w", "last_contact_pos_w") else (count,)
+        widths = {"force_w": 3, "last_contact_pose_w": 7}
+        shape = (count, widths[self.field]) if self.field in widths else (count,)
         return replace(self, _shape=torch.Size(shape))
 
     def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
@@ -517,8 +519,13 @@ class ContactObservation:
     def symmetry_transform(self, scene: "Scene") -> SymmetryTransform:
         sensor = scene.sensors[self.sensor]
         entity = scene.entities[sensor.config.entity]
-        indices, _ = entity.find_bodies(sensor.config.body_names)
-        signs = _POLAR_SIGNS if self.field in ("force_w", "last_contact_pos_w") else (1,)
+        indices = list(sensor.local_indices)
+        if self.field == "last_contact_pose_w":
+            signs = _POSE_SIGNS
+        elif self.field == "force_w":
+            signs = _POLAR_SIGNS
+        else:
+            signs = (1,)
         return entity.body_symmetry_transform(indices, signs)
 
 
@@ -697,3 +704,82 @@ class ReferenceMotion:
             future["joint_pos"],
         ), -1).flatten(-2)
         return torch.cat((current, goals), -1)
+
+
+@dataclass(frozen=True)
+class LastContactPosition:
+    """Last touchdown positions from a contact sensor, in ``frame``.
+
+    World coordinates are the stored contact midpoints. ``body`` and ``yaw``
+    subtract the entity's free-root origin and rotate into that root's full
+    frame or yaw frame. ``body_names`` selects a subset of the sensor's bodies;
+    ``None`` keeps all of them. Requires ``track_contact_pose`` on the named sensor.
+    """
+
+    sensor: str
+    entity: str = "robot"
+    body_names: str | Sequence[str] | None = None
+    frame: Literal["world", "body", "yaw"] = "world"
+    _root: int | None = runtime_field()
+    _indices: torch.Tensor | None = runtime_field()
+    _shape: torch.Size | None = runtime_field()
+
+    def __post_init__(self) -> None:
+        if self.frame not in ("world", "body", "yaw"):
+            raise ValueError(f"Unknown contact position frame {self.frame!r}")
+
+    @property
+    def physical_fields(self) -> frozenset[tuple[str, str]]:
+        fields = {(self.sensor, "last_contact_pose_w")}
+        if self.frame != "world":
+            fields.add((self.entity, "body_pose_w"))
+        return frozenset(fields)
+
+    @property
+    def shape(self) -> torch.Size:
+        if self._shape is None:
+            raise RuntimeError(
+                "Bind LastContactPosition to a scene before reading its shape"
+            )
+        return self._shape
+
+    def _initialize(self, scene: "Scene") -> Self:
+        from newrl.sensors.contact import ContactSensor
+
+        scene.resolve_physical_fields(self.physical_fields)
+        sensor = scene.sensors[self.sensor]
+        if not isinstance(sensor, ContactSensor) or not sensor.config.track_contact_pose:
+            raise ValueError(
+                f"{self.sensor!r} must be a ContactSensor with track_contact_pose"
+            )
+        if self.body_names is None:
+            slots = list(range(len(sensor.body_names)))
+        else:
+            slots, _ = sensor.find_bodies(self.body_names)
+        device = sensor.body_ids.device
+        indices = torch.tensor(slots, device=device, dtype=torch.long)
+        root = None
+        if self.frame != "world":
+            root = scene.entities[self.entity].root_body_index(scene.model)
+        return replace(
+            self, _root=root, _indices=indices, _shape=torch.Size((len(slots), 3)),
+        )
+
+    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
+        pos_w = physical_state[self.sensor, "last_contact_pose_w"][..., :3]
+        pos_w = pos_w.index_select(-2, self._indices)
+        if self.frame == "world":
+            return pos_w
+        root = physical_state[self.entity, "body_pose_w"][..., self._root, :]
+        delta = pos_w - root[..., None, :3]
+        if self.frame == "body":
+            return quat_rotate_inverse(root[..., None, 3:], delta)
+        x, y, z, w = root[..., 3:7].unbind(dim=-1)
+        yaw = torch.atan2(2 * (w * z + x * y), 1 - 2 * (y.square() + z.square()))
+        return yaw_rotate(-yaw.unsqueeze(-1).expand(delta.shape[:-1]), delta)
+
+    def symmetry_transform(self, scene: "Scene") -> SymmetryTransform:
+        sensor = scene.sensors[self.sensor]
+        entity = scene.entities[sensor.config.entity]
+        selected = [sensor.local_indices[i] for i in self._indices.tolist()]
+        return entity.body_symmetry_transform(selected, _POLAR_SIGNS)

@@ -1,13 +1,17 @@
 """Reduce solved contacts to per-body sensor readings."""
 
-from typing import TYPE_CHECKING
-
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, override
 
 import newton
 import torch
 import warp as wp
 from tensordict import TensorDict
+
+from newrl.utils.string import resolve_scene_names
+
+from .base import Sensor, SensorConfig
 
 if TYPE_CHECKING:
     from newrl.scene import Entity, Scene
@@ -16,13 +20,13 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
-class ContactSensorConfig:
+class ContactSensorConfig(SensorConfig):
     entity: str
     body_names: str | tuple[str, ...]
     load_threshold: float = 1.0  # N
     track_first_contact: bool = False
     track_air_time: bool = False
-    track_contact_position: bool = False
+    track_contact_pose: bool = False
 
     counterpart: str | None = None  # None selects terrain shapes.
 
@@ -30,6 +34,7 @@ class ContactSensorConfig:
         if not 0.0 < self.load_threshold < float("inf"):
             raise ValueError("load_threshold must be positive and finite")
 
+    @override
     def build(self, scene: "Scene") -> "ContactSensor":
         return ContactSensor(self, scene.entities[self.entity])
 
@@ -62,12 +67,14 @@ def _update_contact_history(
     threshold: float,
     dt: float,
     track_air: bool,
-    track_position: bool,
+    track_pose: bool,
+    body_q: wp.array[wp.transform],
+    body_ids: wp.array[wp.int32],
     previous: wp.array[wp.bool],
     first: wp.array[wp.bool],
     current_air: wp.array[wp.float32],
     last_air: wp.array[wp.float32],
-    last_position: wp.array[wp.vec3],
+    last_pose: wp.array[wp.transform],
     valid: wp.array[wp.bool],
 ) -> None:
     i = wp.tid()
@@ -77,7 +84,7 @@ def _update_contact_history(
         first[i] = True
         if track_air:
             last_air[i] = current_air[i]
-        if track_position:
+        if track_pose:
             weighted = wp.vec3(0.0)
             total = float(0.0)  # noqa: UP018 - mutable Warp variable
             for j in range(positions.shape[1]):
@@ -85,7 +92,9 @@ def _update_contact_history(
                 weighted += positions[i, j] * w
                 total += w
             if total > 0.0:
-                last_position[i] = weighted / total
+                last_pose[i] = wp.transform(
+                    weighted / total, wp.transform_get_rotation(body_q[body_ids[i]])
+                )
                 valid[i] = True
     if track_air:
         if loaded:
@@ -95,16 +104,26 @@ def _update_contact_history(
     previous[i] = loaded
 
 
-class ContactSensor:
+class ContactSensor(Sensor):
+    """Per-body contact readings over one control step.
+
+    ``force_w`` is the solved force averaged over the step's physics substeps
+    (the contact impulse divided by the control period). ``loaded`` is true when
+    the force exceeded ``load_threshold`` on any substep, so brief touches
+    between control steps are not missed. Contact history (first contact, air
+    time, touchdown pose) advances on every substep's own force.
+    """
+
     @property
+    @override
     def fields(self) -> tuple[str, ...]:
         result = ["force_w", "loaded"]
         if self.track_history:
             result.append("first_contact")
         if self.config.track_air_time:
             result.extend(("current_air_time", "last_air_time"))
-        if self.config.track_contact_position:
-            result.extend(("last_contact_pos_w", "last_contact_pos_valid"))
+        if self.config.track_contact_pose:
+            result.extend(("last_contact_pose_w", "last_contact_pose_valid"))
         return tuple(result)
 
     @property
@@ -112,28 +131,29 @@ class ContactSensor:
         return (
             self.config.track_first_contact
             or self.config.track_air_time
-            or self.config.track_contact_position
+            or self.config.track_contact_pose
         )
-
-    """Per-body contact readings over one control step.
-
-    ``force_w`` is the solved force averaged over the step's physics substeps
-    (the contact impulse divided by the control period). ``loaded`` is true when
-    the force exceeded ``load_threshold`` on any substep, so brief touches
-    between control steps are not missed. Contact history (first contact, air
-    time, touchdown position) advances on every substep's own force.
-    """
 
     def __init__(self, config: ContactSensorConfig, entity: "Entity") -> None:
         self.config = config
-        indices, _ = entity.find_bodies(config.body_names)
+        indices, names = entity.find_bodies(config.body_names)
+        self.local_indices = tuple(indices)
+        self.body_names = tuple(names)
         self.body_ids = entity.body_indices[:, indices]
+
+    def find_bodies(
+        self, names: str | Sequence[str], preserve_order: bool = False
+    ) -> tuple[list[int], list[str]]:
+        """Return sensor-local body indices and labels matching the queries."""
+        indices = resolve_scene_names(names, self.body_names, preserve_order)
+        return indices, [self.body_names[index] for index in indices]
 
     def visualizations(self, name: str) -> tuple["TaskVisualization", ...]:
         from newrl.visualizations.contact import ContactPositions
 
-        return (ContactPositions(name),) if self.config.track_contact_position else ()
+        return (ContactPositions(name),) if self.config.track_contact_pose else ()
 
+    @override
     def initialize(self, scene: "Scene") -> None:
         model = scene.model
         counterpart = self.config.counterpart
@@ -154,14 +174,19 @@ class ContactSensor:
         self.force = wp.zeros(count, dtype=wp.vec3, device=model.device)
         self.loaded = wp.zeros(count, dtype=wp.bool, device=model.device)
         self.history = {}
+        self._sensing_bodies = (
+            wp.from_torch(self.body_ids.reshape(-1).to(torch.int32), dtype=wp.int32)
+            if self.track_history
+            else None
+        )
         if self.track_history:
             for name, dtype in (
                 ("previous_loaded", wp.bool),
                 ("first_contact", wp.bool),
                 ("current_air_time", wp.float32),
                 ("last_air_time", wp.float32),
-                ("last_contact_pos_w", wp.vec3),
-                ("last_contact_pos_valid", wp.bool),
+                ("last_contact_pose_w", wp.transform),
+                ("last_contact_pose_valid", wp.bool),
             ):
                 self.history[name] = wp.zeros(
                     self.body_ids.numel(), dtype=dtype, device=model.device
@@ -203,7 +228,7 @@ class ContactSensor:
     ) -> None:
         """Read one substep's contacts; ``weight`` is this substep's share of the control step."""
         self.sensor.update(
-            state if self.config.track_contact_position else None,
+            state if self.config.track_contact_pose else None,
             contacts,
             observables=observables,
         )
@@ -225,12 +250,15 @@ class ContactSensor:
                     self.config.load_threshold,
                     dt,
                     self.config.track_air_time,
-                    self.config.track_contact_position,
+                    self.config.track_contact_pose,
+                    state.body_q,
+                    self._sensing_bodies,
                     *self.history.values(),
                 ],
                 device=self.force.device,
             )
 
+    @override
     def read(self, state: newton.State, fields: tuple[str, ...]) -> TensorDict:
         force = self.force_view()
         values = {}
@@ -243,7 +271,7 @@ class ContactSensor:
             if name in self.history and name != "previous_loaded":
                 view = history_views[name]
                 values[name] = (
-                    view if name == "last_contact_pos_w" else view.squeeze(-1)
+                    view if name == "last_contact_pose_w" else view.squeeze(-1)
                 ).clone()
         return TensorDict(
             values, batch_size=self.body_ids.shape[:1], device=force.device
