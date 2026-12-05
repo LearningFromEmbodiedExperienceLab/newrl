@@ -13,6 +13,12 @@ import torch.nn as nn
 from newrl.utils.distributed import reduce_sum, world_size
 
 
+@torch.compile(fullgraph=True, options={"triton.cudagraphs": False})
+def _spatial_moments(values: torch.Tensor, dims: tuple[int, ...]) -> tuple[torch.Tensor, torch.Tensor]:
+    values = values.float()
+    return values.sum(dims, keepdim=True), values.square().sum(dims, keepdim=True)
+
+
 class EmpiricalNormalization(nn.Module):
     """Normalize trailing dimensions with decayed mean and variance.
 
@@ -72,11 +78,19 @@ class EmpiricalNormalization(nn.Module):
 
     @torch.no_grad()
     def update(self, values: torch.Tensor, *, distributed: bool = False) -> None:
-        flat = values.detach().reshape(-1, *self.input_shape).to(self.sum.dtype)
-        dims = (0, *self.pooled)
-        total = flat.sum(dims, keepdim=True)[0]
-        squares = flat.square().sum(dims, keepdim=True)[0]
-        count = flat.shape[0] * self.pool_factor
+        if self.pooled and values.is_cuda:
+            batch_ndim = values.ndim - len(self.input_shape)
+            dims = tuple(range(batch_ndim)) + tuple(batch_ndim + dim - 1 for dim in self.pooled)
+            total, squares = _spatial_moments(values.detach(), dims)
+            total = total.reshape_as(self.sum)
+            squares = squares.reshape_as(self.sum_sq)
+            count = math.prod(values.shape[:batch_ndim]) * self.pool_factor
+        else:
+            flat = values.detach().reshape(-1, *self.input_shape).to(self.sum.dtype)
+            dims = (0, *self.pooled)
+            total = flat.sum(dims, keepdim=True)[0]
+            squares = flat.square().sum(dims, keepdim=True)[0]
+            count = flat.shape[0] * self.pool_factor
         if distributed and world_size() > 1:
             moments = torch.cat((total.reshape(-1), squares.reshape(-1), self.count.new_tensor([count])))
             reduce_sum(moments)
