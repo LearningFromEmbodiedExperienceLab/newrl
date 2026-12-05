@@ -7,7 +7,7 @@ from math import pi
 import torch
 from tensordict import TensorDict
 
-from newrl.configs import AS2WLocomotion
+from newrl.tasks.locomotion import AS2WLocoFlat
 from newrl.env import StatelessEnvironment
 from newrl.mdp.base import ObservationGroup
 from newrl.mdp.observations import DepthCameraObservation
@@ -33,19 +33,14 @@ class CameraClockTests(unittest.TestCase):
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class DepthCameraTests(unittest.TestCase):
     def test_refresh_schedule_survives_partial_reset_and_replay(self):
-        config = AS2WLocomotion(
-            sphere_wheels=True,
-            num_envs=2,
-            sensors={
-                "front": DepthCameraConfig(
-                    width=8, height=6, pos=(1.5, 0.0, 0.3),
-                    rpy=(0.0, pi / 2, 0.0), update_every=3,
-                )
-            },
-            output_physical_fields=(
+        config = replace(AS2WLocoFlat(sphere_wheels=True), num_envs=2,
+                     output_physical_fields=(
                 ("front", "depth"), ("front", "valid"),
                 ("short_range", "depth"), ("short_range", "valid"),
-            ),
+            ))
+        config.sensors["front"] = DepthCameraConfig(
+            width=8, height=6, pos=(1.5, 0.0, 0.3),
+            rpy=(0.0, pi / 2, 0.0), update_every=3,
         )
         config.sensors["short_range"] = replace(config.sensors["front"], max_depth=0.1)
         config.mdp.observations["depth"] = ObservationGroup(

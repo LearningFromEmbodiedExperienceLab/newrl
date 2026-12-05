@@ -13,7 +13,9 @@ import warp as wp
 from tensordict import TensorDict
 
 from newrl.collision import MujocoCollisionConfig, NewrlCollisionConfig, NewtonCollisionConfig
-from newrl.configs import AnymalHikingTrack, AnymalLocomotion, cs
+from newrl.tasks.hiking import AnymalHikingTrack
+from newrl.tasks.locomotion import AnymalLocoFlat
+from newrl.utils.config import cs
 from newrl.env import StatefulEnvironment
 from newrl.terrains import (
     TERRAIN_CONTACT_DAMPING,
@@ -135,15 +137,18 @@ def collision_case(args, n, terrain_name, detector, graph):
         "hiking": None,
     }[terrain_name]
     if terrain_name == "hiking":
-        cfg = AnymalHikingTrack(
-            num_envs=n, device=args.device, substeps=args.substeps,
-            collision=COLLISION[detector](), graph_capture=graph,
-        )
+        cfg = replace(AnymalHikingTrack(), num_envs=n,
+                  device=args.device,
+                  substeps=args.substeps,
+                  collision=COLLISION[detector](),
+                  graph_capture=graph)
     else:
-        cfg = AnymalLocomotion(
-            num_envs=n, device=args.device, substeps=args.substeps, terrain=terrain,
-            collision=COLLISION[detector](), graph_capture=graph, contact_observation=args.contact_observation,
-        )
+        cfg = replace(AnymalLocoFlat(contact_observation=args.contact_observation), num_envs=n,
+                  device=args.device,
+                  substeps=args.substeps,
+                  terrain=terrain,
+                  collision=COLLISION[detector](),
+                  graph_capture=graph)
     device = torch.device(args.device)
     torch.cuda.init()
     torch.cuda.reset_peak_memory_stats(device)

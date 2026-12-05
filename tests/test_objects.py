@@ -1,12 +1,17 @@
 """Scene assembly, passive object state, and heterogeneous solver replay."""
 
+from newrl.collision import NewtonCollisionConfig
+
+from dataclasses import replace
+
 import unittest
 
 import torch
 import warp as wp
 from tensordict import TensorDict
 
-from newrl.configs import AS2Locomotion, EnvironmentConfig
+from newrl.tasks.locomotion import AS2LocoFlat
+from newrl.configs import EnvironmentConfig
 from newrl.env import StatefulEnvironment, StatelessEnvironment
 from newrl.utils.config import cs
 from newrl.assets.objects import BoxConfig, ChairConfig, DoorConfig, DrawerConfig, ObjectVariants, SphereConfig
@@ -81,15 +86,16 @@ class ObjectTests(unittest.TestCase):
             ChairConfig(position=(2, 0, 1)) if isinstance(solver, SteelSimConfig)
             else BoxConfig(half_extents=(0.2, 0.3, 0.15), position=(2, 0, 1))
         )
-        config = AS2Locomotion(
-            num_envs=3, deterministic=True, solver=solver, graph_capture=False,
-            objects={
+        config = replace(AS2LocoFlat(), num_envs=3,
+                     deterministic=True,
+                     collision=NewtonCollisionConfig(), solver=solver,
+                     graph_capture=False,
+                     objects={
                 "prop": ObjectVariants((BoxConfig(position=(2, 0, 1)), variant)),
                 "door": DoorConfig(position=(3, 0, 0)),
             },
-            output_physical_fields=(("prop", "body_pose_w"), ("door", "joint_pos"),
-                                    ("touch", "force_w")),
-        )
+                     output_physical_fields=(("prop", "body_pose_w"), ("door", "joint_pos"),
+                                    ("touch", "force_w")))
         config.sensors["touch"] = ContactSensorConfig("robot", ".*_foot", counterpart="prop")
         env = StatelessEnvironment(config)
         self.assertEqual(env.action_dim, len(env.scene.robots["robot"].joint_names))

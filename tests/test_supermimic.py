@@ -14,7 +14,7 @@ import warp as wp
 
 from newrl.scene import RobotEntity
 from newrl.algos.supermimic import GeneralizedCoordinatesConfig, SuperMimicConfig
-from newrl.configs import G1MotionTracking
+from newrl.tasks.motion_tracking import G1LAFAN1Tracking
 from newrl.mdp.base import MDP
 
 
@@ -198,7 +198,7 @@ class RepresentationTests(unittest.TestCase):
             GeneralizedCoordinatesConfig(sensor_fields=(('hands', 'last_contact_pos_w'),))
 
     def test_task_preparation_independent_of_policy_observations(self):
-        task = G1MotionTracking()
+        task = G1LAFAN1Tracking()
         task.output_physical_fields = (('robot', 'projected_gravity'),)
         task.output_mdp_fields = ('clip_end',)
         config = SuperMimicConfig(policy_obs_keys=('command',), critic_obs_keys=('proprio',))

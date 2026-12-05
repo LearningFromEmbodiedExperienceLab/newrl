@@ -16,6 +16,7 @@ from tensordict import TensorDict
 from newrl.algos.interfaces import TrainingConfig, Learner
 from newrl.commands import with_used_observations
 from newrl.configs import EnvironmentConfig
+import newrl.tasks  # Register built-in task presets.
 from newrl.env import StatefulEnvironment
 from newrl.projects import load_projects
 from newrl.utils.config import dump, main

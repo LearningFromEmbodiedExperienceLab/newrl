@@ -16,7 +16,7 @@ from newrl.utils.string import resolve_matching_names, resolve_matching_names_va
 class NameMatchingTests(unittest.TestCase):
     def test_g1_config_patterns_preserve_the_original_tracking_bodies(self):
         from newrl.algos.supermimic import SuperMimicConfig
-        from newrl.configs import G1MotionTracking
+        from newrl.tasks.motion_tracking import G1LAFAN1Tracking
         from newrl.assets.robots import assetx_g1
 
         names = assetx_g1().build().body_label
@@ -26,7 +26,7 @@ class NameMatchingTests(unittest.TestCase):
                     'right_shoulder_roll_link','right_elbow_link','right_wrist_yaw_link')
         expected = resolve_scene_names(original,names)
         self.assertEqual(len(expected),14)
-        task = G1MotionTracking()
+        task = G1LAFAN1Tracking()
         for name in ('body_pos','body_ori','body_lin_vel','body_ang_vel'):
             self.assertEqual(resolve_scene_names(dict(task.mdp.rewards['tracking'].terms)[name].body_names,names),expected)
         self.assertEqual(resolve_scene_names(SuperMimicConfig().wm_observations['body_pos_b'].body_names,names),expected)

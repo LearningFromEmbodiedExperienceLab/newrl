@@ -30,7 +30,11 @@ class ObservationTerm(Protocol):
 class RewardTerm(Protocol):
     @property
     def range(self) -> tuple[float, float]:
-        """Lower and upper per-step bounds, including the term's weight."""
+        """Lower and upper per-step bounds, including the term's weight.
+
+        The upper bound must be finite once the term is bound to a scene. The
+        lower bound may be -inf.
+        """
         ...
 
     def __call__(

@@ -8,6 +8,7 @@ import torch
 from newrl.algos.interfaces import LearnerConfig
 from newrl.commands import with_used_observations
 from newrl.configs import EnvironmentConfig
+import newrl.tasks  # Register built-in task presets.
 from newrl.env import StatefulEnvironment
 from newrl.mdp.episode_ends import Timeout
 from newrl.mdp.hiking import HikingMDP

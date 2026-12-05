@@ -1,7 +1,7 @@
 """Spatial ([C, H, W]) observation groups, per-channel normalization and CNN fusion."""
 
 import unittest
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import ClassVar
 
 import torch
@@ -238,10 +238,10 @@ class SpatialShapeTests(unittest.TestCase):
 class HikingExteroTests(unittest.TestCase):
     def test_hiking_scan_is_a_compact_spatial_group(self):
         from newrl.commands import with_used_observations
-        from newrl.configs import AnymalHikingTrack
+        from newrl.tasks.hiking import AnymalHikingTrack
         from newrl.env import StatefulEnvironment
 
-        task = AnymalHikingTrack(num_envs=2)
+        task = replace(AnymalHikingTrack(), num_envs=2)
         kept = with_used_observations(task, PPOConfig())
         self.assertIn("extero", kept.mdp.observations)
         env = StatefulEnvironment(kept)

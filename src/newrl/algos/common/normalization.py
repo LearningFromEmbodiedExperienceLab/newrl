@@ -240,12 +240,17 @@ class RewardNormalization(ReturnNormalization):
     def scale(self) -> torch.Tensor:
         count = self.count.clamp_min(1)
         variance = (self.square_sum / count - (self.sum / count).square()).clamp_min(0)
-        return torch.maximum(
+        scale = torch.maximum(
             (variance + self.eps).sqrt(), self.max_return / self.max_return_bound
-        ).clamp_min(self.eps).detach()
+        ).clamp_min(self.eps)
+        # Before two samples the variance is meaningless and sqrt(eps) would be a
+        # tiny divisor, so keep raw units until statistics exist.
+        return torch.where(self.count < 2.0, 1.0, scale).detach()
 
 
 def step_reward_bound(group: Any) -> float:
-    """Positive per-step upper bound for one reward group, or 1 if unbounded."""
+    """Positive per-step upper bound for one bound reward group, or 1 if it is never positive."""
     total = sum(max(term.range[1], 0.0) for _, term in group.terms)
-    return total if math.isfinite(total) and total > 0 else 1.0
+    if not math.isfinite(total):
+        raise ValueError("Reward terms need finite upper bounds")
+    return total if total > 0 else 1.0

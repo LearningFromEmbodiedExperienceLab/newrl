@@ -98,32 +98,55 @@ Select online SAC with `algo=sac`. Set `algo.critic=scalar`, `c51`, or
 one value head per reward group, plus a final head for the soft entropy bonus.
 Task heads learn their reward groups only. The entropy head earns no reward and
 accumulates the bootstrapped bonus `-alpha * log pi * entropy_scale`. The actor
-and Qflex's action ascent maximize the sum over all heads, the soft value.
+and Qflex's action ascent maximize the soft value: every task head converted to
+one unit (`Q * D * (1 - gamma)`, optionally normalized; see below), so each
+reward group keeps its true weight, plus the entropy head.
 `critic/value_mean`, `critic/value_terminated`, prior advantages, `nstep_bias`
 and the `explore/*` gains cover task heads only. The entropy head is logged as
 `critic/entropy_value_mean` in the critic's own units; the bonus is not a
-reward, so no reward scale applies. The C51 support (`algo.v_range`) bounds
-this head as well. Replay stores raw rewards. The critic learns them divided by a
-per-group divisor `D`, logged as `reward/scale`:
+reward, so no reward scale applies. Replay stores raw rewards. The critic
+learns them divided by a per-group divisor `D`, logged as `reward/scale`:
 
-- With `algo.normalize_reward=true` (default), `D` is the SuperMimic
+- By default, `D = 1 / (1 - gamma)`, the effective-horizon scaling. Values are
+  discounted averages of raw reward per step.
+- With `algo.normalize_reward=true` (scalar critic only), `D` is the SuperMimic
   return-std normalizer, with the MDP's positive term bounds as the max-return
-  safeguard. Task heads then predict about `E[discounted return] / std`,
-  roughly 1 to 5, which fills the default C51 support `v_range=(-0.5, 5)`.
-- With `false`, `D = 1 / (1 - gamma)`, the effective-horizon scaling.
+  safeguard.
 
 Logged values (`critic/value_mean`, `critic/value_terminated`, prior
-advantages, `nstep_bias`) are `Q * D * (1 - gamma)`. They read as discounted
-average raw reward per step in both modes, comparable across runs and with
-Qflex.
+advantages, `nstep_bias`) are `Q * D * (1 - gamma)` in both modes, comparable
+across runs and with Qflex.
 
-**Be careful with these scales.** Never combine the return-std division with an
-extra `1 - gamma` factor. Earlier versions did, which made values about 100×
-too small. The C51 distribution collapsed onto the two atoms around zero, and
-the entropy bonus, which is added in critic units, dominated Q, driving `alpha`
-down by orders of magnitude. When you change reward scaling, recheck `v_range`,
-`alpha_init` and `critic/value_mean`. Configure the
-categorical support with `algo.v_range` and `algo.num_atoms`. Replay stores
+The actor's own units decide what `alpha` means. SAC's improvement step
+projects the policy onto `exp(Q / alpha)`: where `Q` is locally quadratic with
+curvature `H`, that projection has variance `alpha / H`. Both are in reward
+units, so rescaling the rewards moves the exploration noise unless `alpha`
+follows. `algo.normalize_policy_value=true` (default) divides the actor's task
+values by `S`, the running std of the discounted total raw return, logged as
+`actor/value_scale`. The actor then maximizes soft returns of `r / S` and
+`alpha` is dimensionless, like PPO's entropy coefficient on normalized
+advantages, so a value tuned on one task carries to another with different
+reward magnitudes. `S` ignores the policy's own noise on purpose: dividing by
+the advantage scale, about `sigma^2 H`, would cancel the curvature and leave
+`sigma` without a fixed point. `S` starts at one and settles over the first
+episodes, so `alpha` moves early in a run. Set
+`algo.normalize_policy_value=false` to keep the actor in raw reward per step
+times `1 - gamma`.
+
+Categorical critics (`c51`, `classification`) keep `algo.num_atoms` uniformly
+spaced atoms per head. Every reward term declares a per-step `range` whose upper
+bound is finite, so a reward group's value lies in
+`[min(0, low), max(0, high)]`, with zero covering termination. Task heads anchor
+the finite ends of that interval. An infinite lower bound, and both ends of the
+entropy head, adapt to the scalar Bellman targets of each critic update: an end
+moves toward the `algo.support_quantile` (or `1 - support_quantile`) target at
+`algo.support_expand_rate` when that widens the support and at
+`algo.support_shrink_rate` when it narrows it, so rare outliers are ignored and
+atoms move slowly. Adaptive ends start `algo.support_initial_span` from the
+opposite end. Supports extend `algo.support_margin` core widths beyond each end.
+`critic/support_clip` logs the fraction of targets outside the support that
+built them, and `critic/support_low/<head>` and `critic/support_high/<head>` the
+current ends. Replay stores
 `algo.buffer_steps` control steps per world and samples windows of
 `algo.n_steps` transitions.
 With `n_steps > 1`, the last critic update of each iteration logs the off-policy
@@ -466,11 +489,12 @@ SuperMimic's representation interfaces are available from
 
 ```python
 from newrl.algos.supermimic import SuperMimicConfig
-from newrl.configs import G1MotionTracking
+from dataclasses import replace
+from newrl.tasks.motion_tracking import G1LAFAN1Tracking
 from newrl.env import StatefulEnvironment
 
 algo = SuperMimicConfig()
-env = StatefulEnvironment(algo.prepare_task(G1MotionTracking(num_envs=4)))
+env = StatefulEnvironment(algo.prepare_task(replace(G1LAFAN1Tracking(), num_envs=4)))
 learner = algo.build(env)
 transition = env.reset()
 state = learner.representation.encode(transition["physical_state"])

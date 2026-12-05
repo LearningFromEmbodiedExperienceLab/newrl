@@ -1,5 +1,6 @@
 """Composable batched task terms evaluated on the simulator successor."""
 
+import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import cached_property
@@ -189,13 +190,28 @@ class RewardGroup:
         object.__setattr__(self, "terms", _term_pairs(self.terms, "reward"))
 
     def _initialize(self, scene: "Scene") -> "RewardGroup":
-        return replace(
+        bound = replace(
             self, terms=tuple((name, _bind(term, scene)) for name, term in self.terms)
         )
+        for name, term in bound.terms:
+            low, high = term.range
+            if not math.isfinite(high) or math.isnan(low) or low > high:
+                raise ValueError(
+                    f"Reward term {name!r} needs a finite upper bound and low <= high, got {(low, high)}"
+                )
+        return bound
 
     @cached_property
     def keys(self) -> tuple[str, ...]:
         return tuple(name for name, _ in self.terms)
+
+    @property
+    def range(self) -> tuple[float, float]:
+        """Per-step bounds of the summed group reward. The lower bound may be -inf."""
+        return (
+            sum(term.range[0] for _, term in self.terms),
+            sum(term.range[1] for _, term in self.terms),
+        )
 
     def contributions(
         self,

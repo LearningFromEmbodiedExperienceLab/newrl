@@ -14,7 +14,7 @@ from newrl.algos.common.capture import CapturedUpdate
 from newrl.algos.common.modules import (
     BODY_ARCHITECTURES, RESIDUAL_NORMS, BodyArchitecture, ResidualNorm, build_body, hold_out_net,
 )
-from newrl.algos.common.normalization import EmpiricalNormalization, RewardNormalization, step_reward_bound
+from newrl.algos.common.normalization import EmpiricalNormalization, RewardNormalization
 from newrl.algos.common.optimizer import build_optimizer
 from newrl.algos.common.policy_evaluation import (
     CRITIC_AGGREGATIONS, CriticAggregation, aggregate_critics, n_step_return,
@@ -22,6 +22,7 @@ from newrl.algos.common.policy_evaluation import (
 from newrl.algos.interfaces import CollectionStats
 from newrl.algos.rollout import EpisodeStats, collect_rollout
 from newrl.algos.common.replay import ReplayBuffer, sample_replay_batches, sample_replay_mix
+from newrl.algos.common.support import ValueSupport
 from newrl.utils.config import cs
 from newrl.utils.distributed import average_gradients
 
@@ -51,9 +52,9 @@ class SACConfig:
     entropy_strategy: Literal["adam", "log_proportional"] = "adam"
     alpha_lr: float = 5e-4
     alpha_gain: float = 0.01
-    # alpha multiplies an entropy bonus added in critic units (see _reward_divisor);
-    # its useful range depends on the critic's value scale.
-    alpha_init: float = 0.004
+    # alpha weighs entropy against task values. With normalize_policy_value it is
+    # dimensionless; otherwise it is in raw reward per step times 1 - gamma.
+    alpha_init: float = 0.05
     target_entropy_sigma: float = 0.15
     tau_actor: float = 0.02
     tau_critic: float = 0.02
@@ -68,16 +69,29 @@ class SACConfig:
     # Critic differentiated by the actor loss: the live critic, or its Polyak-averaged target.
     policy_q_source: Literal["online", "target"] = "online"
     num_atoms: int = 101
-    # Categorical support in critic units (see _reward_divisor). With normalized
-    # rewards, values are about E[discounted return] / return std, roughly O(1-5).
-    v_range: tuple[float, float] = (-0.5, 5.0)
+    # Uniform categorical support per head, in raw reward per step (see _reward_divisor).
+    # Task heads anchor finite reward-group bounds; other ends track Bellman targets.
+    # The support extends support_margin core widths beyond each end.
+    support_margin: float = 0.02
+    # Adaptive ends follow this lower (and 1 - this upper) quantile of the targets.
+    support_quantile: float = 0.01
+    # Per-update rates toward the quantile when widening and when narrowing the support.
+    support_expand_rate: float = 0.5
+    support_shrink_rate: float = 0.001
+    # Initial distance from an adaptive end to the opposite end, or to zero when both adapt.
+    support_initial_span: float = 1.0
     sigma_ratio: float = 0.75
     actor_architecture: BodyArchitecture = "mlp"
     critic_architecture: BodyArchitecture = "mlp"
     residual_norm: ResidualNorm = "rms"
     actor_hidden: tuple[int, ...] = (384, 384)
     critic_hidden: tuple[int, ...] = (512, 512)
-    normalize_reward: bool = True
+    # Scale scalar-critic rewards by the running return std. Categorical critics
+    # use fixed units so their anchored supports stay put.
+    normalize_reward: bool = False
+    # Divide the actor's task values by the running std of the discounted total
+    # return, which makes alpha dimensionless (see _value_scale).
+    normalize_policy_value: bool = True
     policy_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
     critic_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
     prior_data: str | None = None
@@ -97,10 +111,12 @@ class SACConfig:
             raise ValueError(f"{self.algo_id} policy_q_source must be online or target")
         if {self.target_q_aggregation, self.policy_q_aggregation} - set(CRITIC_AGGREGATIONS):
             raise ValueError("SAC critic aggregation must be min or mean")
-        if (self.num_atoms < 3 or len(self.v_range) != 2
-                or not all(math.isfinite(value) for value in self.v_range)
-                or self.v_range[0] >= self.v_range[1] or self.sigma_ratio <= 0):
+        if (self.num_atoms < 3 or self.sigma_ratio <= 0 or self.support_margin < 0
+                or not 0 <= self.support_quantile < 0.5 or self.support_initial_span <= 0
+                or not 0 < self.support_shrink_rate <= self.support_expand_rate <= 1):
             raise ValueError("Invalid categorical critic support")
+        if self.normalize_reward and self.critic != "scalar":
+            raise ValueError("normalize_reward applies to the scalar critic only")
         if not 0 <= self.gamma < 1 or not 0 < self.tau_actor <= 1 or not 0 < self.tau_critic <= 1:
             raise ValueError("Invalid SAC discount or target update rate")
         if self.entropy_strategy not in ("adam", "log_proportional"):
@@ -132,7 +148,7 @@ class SACConfig:
         return SAC(
             self, group_width(env.mdp, self.policy_obs_keys),
             group_width(env.mdp, self.critic_obs_keys), env.action_dim, groups,
-            env.num_envs, tuple(step_reward_bound(env.mdp.rewards[name]) for name in groups),
+            env.num_envs, tuple(env.mdp.rewards[name].range for name in groups),
             device=env.device,
         )
 
@@ -169,7 +185,6 @@ class Critic(nn.Module):
         self.atoms = 1 if cfg.critic == "scalar" else cfg.num_atoms
         self.sigma_ratio = cfg.sigma_ratio
         self.target_aggregation = cfg.target_q_aggregation
-        self.register_buffer("support", torch.linspace(*cfg.v_range, cfg.num_atoms))
         self.nets = nn.ModuleList([
             nn.Sequential(build_body(obs_dim + action_dim, cfg.critic_hidden, cfg.critic_architecture,
                                      residual_norm=cfg.residual_norm),
@@ -190,43 +205,49 @@ class Critic(nn.Module):
             for net in self.nets
         ], dim=-3)
 
-    def values(self, predictions: torch.Tensor) -> torch.Tensor:
+    def values(self, predictions: torch.Tensor, support: torch.Tensor | None) -> torch.Tensor:
+        """Expected values; categorical critics take the ``[heads, atoms]`` support."""
         if self.kind == "scalar":
             return predictions.squeeze(-1)
-        return (predictions.softmax(-1) * self.support).sum(-1)
+        return (predictions.softmax(-1) * support).sum(-1)
 
-    def target(self, predictions: torch.Tensor, reward: torch.Tensor, discount: torch.Tensor) -> torch.Tensor:
-        if self.kind != "c51":
-            target = reward + discount * aggregate_critics(self.values(predictions), self.target_aggregation)
-            if self.kind == "scalar":
-                return target
-            z = self.support
-            sigma = (z[1] - z[0]) * self.sigma_ratio
-            center = target.clamp(z[0], z[-1]).unsqueeze(-1)
-            upper = torch.erf((z + (z[1] - z[0]) / 2 - center) / (sigma * math.sqrt(2)))
-            lower = torch.erf((z - (z[1] - z[0]) / 2 - center) / (sigma * math.sqrt(2)))
+    def target(
+        self, predictions: torch.Tensor, reward: torch.Tensor, discount: torch.Tensor,
+        support: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the loss target and the scalar Bellman target ``[batch, heads]``."""
+        values = self.values(predictions, support)
+        scalar = reward + discount * aggregate_critics(values, self.target_aggregation)
+        if self.kind == "scalar":
+            return scalar, scalar
+        low, high = support[:, :1], support[:, -1:]
+        spacing = support[:, 1:2] - low
+        if self.kind == "classification":
+            sigma = spacing * self.sigma_ratio * math.sqrt(2)
+            center = scalar.unsqueeze(-1).clamp(low, high)
+            upper = torch.erf((support + spacing / 2 - center) / sigma)
+            lower = torch.erf((support - spacing / 2 - center) / sigma)
             probs = (upper - lower).clamp_min(0)
-            return probs / probs.sum(-1, keepdim=True).clamp_min(1e-8)
+            return probs / probs.sum(-1, keepdim=True).clamp_min(1e-8), scalar
 
         if self.target_aggregation == "min":
             # Project the distribution of the critic with the smallest mean.
-            indices = self.values(predictions).argmin(dim=-2)
+            indices = values.argmin(dim=-2)
             selected = predictions.gather(
                 -3, indices.unsqueeze(-2).unsqueeze(-1).expand(-1, 1, -1, self.atoms)
             ).squeeze(-3).softmax(-1)
         else:
             # The equal-weight mixture has the ensemble's mean value.
             selected = predictions.softmax(-1).mean(-3)
-        z = self.support
-        locations = ((reward.unsqueeze(-1) + discount.unsqueeze(-1) * z).clamp(z[0], z[-1])
-                     - z[0]) / (z[1] - z[0])
+        locations = ((reward.unsqueeze(-1) + discount.unsqueeze(-1) * support).clamp(low, high)
+                     - low) / spacing
         lower = locations.floor().long().clamp(0, self.atoms - 1)
         upper = (lower + 1).clamp(max=self.atoms - 1)
         fraction = locations - lower
         target = torch.zeros_like(selected)
         target.scatter_add_(-1, lower, selected * (1 - fraction))
         target.scatter_add_(-1, upper, selected * fraction)
-        return target
+        return target, scalar
 
     def loss(self, predictions: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         if self.kind == "scalar":
@@ -237,7 +258,7 @@ class Critic(nn.Module):
 class SAC(nn.Module):
     def __init__(self, cfg: SACConfig, policy_dim: int, critic_dim: int, action_dim: int,
                  reward_groups: tuple[str, ...], num_envs: int,
-                 reward_bounds: tuple[float, ...] | None = None,
+                 reward_ranges: tuple[tuple[float, float], ...] | None = None,
                  device: torch.device | str = "cpu") -> None:
         super().__init__()
         self.cfg, self.reward_groups, self.num_envs = cfg, reward_groups, num_envs
@@ -249,11 +270,28 @@ class SAC(nn.Module):
         self.critic_target = copy.deepcopy(self.critic).requires_grad_(False)
         self.policy_norm = EmpiricalNormalization(policy_dim)
         self.critic_norm = EmpiricalNormalization(critic_dim)
-        bounds = reward_bounds if reward_bounds is not None else (1.0,) * len(reward_groups)
-        if len(bounds) != len(reward_groups):
-            raise ValueError("Reward bounds must match reward groups")
+        # Per-step bounds of each summed reward group; without an MDP, rewards are at most one.
+        ranges = reward_ranges if reward_ranges is not None else ((-math.inf, 1.0),) * len(reward_groups)
+        if len(ranges) != len(reward_groups):
+            raise ValueError("Reward ranges must match reward groups")
+        if not all(math.isfinite(high) for _, high in ranges):
+            raise ValueError("SAC requires finite reward upper bounds")
         # One vectorized normalizer with a column per reward group.
-        self.return_norm = RewardNormalization(cfg.gamma, bounds) if cfg.normalize_reward else None
+        self.return_norm = RewardNormalization(
+            cfg.gamma, tuple(max(high, 0.0) or 1.0 for _, high in ranges),
+        ) if cfg.normalize_reward else None
+        # One column for the summed reward of all groups, so groups keep their true weights.
+        self.value_norm = RewardNormalization(
+            cfg.gamma, sum(max(high, 0.0) for _, high in ranges) or 1.0,
+        ) if cfg.normalize_policy_value else None
+        # Values of discounted rewards lie between the smallest and largest of zero
+        # (termination) and the per-step bounds. The entropy head adapts at both ends.
+        self.value_support = None if cfg.critic == "scalar" else ValueSupport(
+            [(min(low, 0.0), max(high, 0.0)) for low, high in ranges] + [(-math.inf, math.inf)],
+            cfg.num_atoms, margin=cfg.support_margin, quantile=cfg.support_quantile,
+            expand_rate=cfg.support_expand_rate, shrink_rate=cfg.support_shrink_rate,
+            initial_span=cfg.support_initial_span,
+        )
         self.log_alpha = nn.Parameter(torch.tensor(math.log(cfg.alpha_init)))
         self.to(device)
         capture = cfg.capture_update and self.device.type == "cuda"
@@ -290,6 +328,33 @@ class SAC(nn.Module):
     @property
     def device(self) -> torch.device:
         return self.log_alpha.device
+
+    def _support(self) -> torch.Tensor | None:
+        return None if self.value_support is None else self.value_support()
+
+    def _value_scale(self) -> torch.Tensor:
+        """Per-head factors converting critic values to the actor's units.
+
+        Task heads first become raw reward per step times 1 - gamma,
+        Q * D * (1 - gamma), so every reward group keeps its true weight.
+
+        SAC's improvement step projects the policy onto exp(Q / alpha). Near an
+        optimum where Q is locally quadratic with curvature H, the projection's
+        Gaussian has variance alpha / H. Both are in reward units, so a reward
+        scale that alpha does not follow moves the exploration noise. With
+        normalize_policy_value, task values are further divided by S (1 - gamma),
+        where S is the running std of the discounted total raw return. The
+        actor then maximizes soft returns of the reward r / S, and alpha is
+        dimensionless, like PPO's entropy coefficient on normalized advantages.
+        S deliberately ignores the policy's noise: dividing by the advantage
+        scale, about sigma^2 H, would cancel the curvature and leave sigma with no
+        fixed point. The entropy head accumulates alpha-weighted bonuses, which
+        already are in alpha's units, and keeps factor one.
+        """
+        scale = self._reward_divisor() * (1 - self.cfg.gamma)
+        if self.value_norm is not None:
+            scale = scale / (self.value_norm.scale() * (1 - self.cfg.gamma))
+        return torch.cat((scale, scale.new_ones(1)))
 
     def training_state_dict(self) -> dict:
         return {"policy": self.state_dict(), "actor_optimizer": self.actor_optimizer.state_dict(),
@@ -364,10 +429,14 @@ class SAC(nn.Module):
             values = stack_groups(transition["observation"], keys).float()
             moments[0].add_(values.sum(0))
             moments[1].add_(values.square().sum(0))
-        if self.cfg.normalize_reward:
+        if self.return_norm is not None or self.value_norm is not None:
             reward = torch.cat([transition["next", "reward", name].sum(-1, keepdim=True)
-                                for name in self.reward_groups], -1)
-            self.return_norm.update(reward.unsqueeze(1), transition["next", "done"].unsqueeze(1))
+                                for name in self.reward_groups], -1).unsqueeze(1)
+            done = transition["next", "done"].unsqueeze(1)
+            if self.return_norm is not None:
+                self.return_norm.update(reward, done)
+            if self.value_norm is not None:
+                self.value_norm.update(reward.sum(-1, keepdim=True), done)
 
     def _update(
         self,
@@ -412,8 +481,10 @@ class SAC(nn.Module):
         mismatch = ((action - distribution.mean) / distribution.stddev).norm(dim=-1) / math.sqrt(self.action_dim)
         to_raw = self._reward_divisor() * (1 - cfg.gamma)
 
+        support = self._support()
+
         def value(sample: torch.Tensor) -> torch.Tensor:
-            q = aggregate_critics(self.critic.values(self.critic(critic_obs, sample)), cfg.policy_q_aggregation)
+            q = aggregate_critics(self.critic.values(self.critic(critic_obs, sample), support), cfg.policy_q_aggregation)
             return (q[..., :-1] * to_raw).sum(-1)
 
         advantage = value(action) - value(distribution.sample())
@@ -428,17 +499,12 @@ class SAC(nn.Module):
     def _reward_divisor(self) -> torch.Tensor:
         """Per-group divisor D mapping raw rewards to critic units: r_critic = r_raw / D.
 
-        Scale warning: these units decide whether the critic works at all. With
-        normalize_reward, D is the running std of discounted real returns, so task
-        heads predict about E[discounted return] / std, roughly O(1-5), which fills
-        the categorical support v_range=(-0.5, 5). Without it, D = 1 / (1 - gamma),
-        the effective-horizon scaling, so values are per-step raw reward averages.
-        Never apply both: dividing by the std and also multiplying by (1 - gamma)
-        shrinks values about 100x, collapses C51 onto the two atoms around zero,
-        and makes the entropy bonus (added in critic units, unscaled) dominate Q,
-        so alpha must fall by orders of magnitude. When changing reward scaling,
-        recheck v_range, alpha_init, and critic/value_mean. Logged values convert
-        back with Q * D * (1 - gamma): raw reward per step, in every mode.
+        By default D = 1 / (1 - gamma), the effective-horizon scaling: values are
+        discounted averages of raw reward per step and lie within the reward
+        group's per-step bounds, where categorical supports anchor. With
+        normalize_reward (scalar critics only), D is the running std of
+        discounted real returns. The actor converts every task head back with
+        Q * D * (1 - gamma), as do the logged values.
         """
         if not self.cfg.normalize_reward:
             return torch.full((len(self.reward_groups),), 1 / (1 - self.cfg.gamma), device=self.device)
@@ -454,7 +520,8 @@ class SAC(nn.Module):
         discount: torch.Tensor,
         action_noise: torch.Tensor,
         smoothing_noise: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        support: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         cfg = self.cfg
         with torch.no_grad():
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16):
@@ -467,15 +534,18 @@ class SAC(nn.Module):
             noise = smoothing_noise.clamp(-3, 3) * cfg.target_action_noise
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16):
                 target_predictions = self.critic_target(critic_next, action_next + noise)
-            target = self.critic_target.target(target_predictions.float(), reward + discount * bonus, discount)
+            target, scalar_target = self.critic_target.target(
+                target_predictions.float(), reward + discount * bonus, discount, support,
+            )
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16):
             predictions = self.critic(obs, action)
         predictions = predictions.float()
-        return self.critic.loss(predictions, target), predictions.detach()
+        return self.critic.loss(predictions, target), predictions.detach(), scalar_target
 
     def _update_critic_batch(self, batch: TensorDict) -> TensorDict:
         cfg = self.cfg
         divisor = self._reward_divisor()
+        support = self._support()
         # Raw rewards to critic units; see _reward_divisor before changing this.
         reward = torch.cat([
             batch["next", "reward", key].sum(-1, keepdim=True) for key in self.reward_groups
@@ -491,9 +561,9 @@ class SAC(nn.Module):
         obs = self.critic_norm.normalize(stack_groups(batch["observation"][:, 0], cfg.critic_obs_keys))
         policy_next = self.policy_norm.normalize(stack_groups(last["next", "observation"], cfg.policy_obs_keys))
         critic_next = self.critic_norm.normalize(stack_groups(last["next", "observation"], cfg.critic_obs_keys))
-        loss_q, predictions = self._critic_loss_fn(
+        loss_q, predictions, scalar_target = self._critic_loss_fn(
             obs, batch["action"][:, 0], policy_next, critic_next, reward, discount,
-            batch["target_action_noise"][:, 0], batch["target_smoothing_noise"][:, 0],
+            batch["target_action_noise"][:, 0], batch["target_smoothing_noise"][:, 0], support,
         )
         self.critic_optimizer.zero_grad(set_to_none=True)
         loss_q.backward()
@@ -503,7 +573,7 @@ class SAC(nn.Module):
         with torch.no_grad():
             for source, target_param in zip(self.critic.parameters(), self.critic_target.parameters(), strict=True):
                 target_param.lerp_(source, cfg.tau_critic)
-            values = self.critic.values(predictions)
+            values = self.critic.values(predictions, support)
             # Task heads in raw reward units times 1 - gamma, summed over groups: [batch, critics].
             value = (values[..., :-1] * divisor * (1 - cfg.gamma)).sum(-1)
             # The entropy head in the critic's own units; the bonus is not a reward.
@@ -511,14 +581,22 @@ class SAC(nn.Module):
             # Average over critics as well as terminated rows, matching value_mean.
             terminated = batch["next", "terminated"][:, 0].to(dtype=value.dtype).expand_as(value)
             value_terminated = (value * terminated).sum() / terminated.sum().clamp_min(1)
-        return TensorDict({
+        metrics = {
             "critic/loss": loss_q.detach(),
             "critic/value_mean": value.mean(),
             "critic/value_terminated": value_terminated,
             "critic/entropy_value_mean": entropy_value.mean(),
             "critic/grad_norm": critic_grad,
             "reward/scale": divisor.mean(),
-        }, batch_size=[])
+        }
+        if self.value_support is not None:
+            # Fraction of scalar targets outside the support that built them, then the updated ends.
+            metrics["critic/support_clip"] = self.value_support.update(scalar_target)
+            edges = self.value_support.edges()
+            for index, name in enumerate((*self.reward_groups, "entropy")):
+                metrics[f"critic/support_low/{name}"] = edges[index, 0]
+                metrics[f"critic/support_high/{name}"] = edges[index, 1]
+        return TensorDict(metrics, batch_size=[])
 
     def _update_actor(
         self,
@@ -536,12 +614,15 @@ class SAC(nn.Module):
         result = self._actor_update(batch)
         metrics = {key: result[key] for key in ("actor/loss", "actor/alpha", "actor/entropy",
                                                 "actor/entropy_gap", "actor/grad_norm")}
+        if self.value_norm is not None:
+            # S, the raw discounted-return std dividing the actor's task values.
+            metrics["actor/value_scale"] = self.value_norm.scale()[0]
         if diagnostics and self.prior is not None and online_count < cfg.batch_size:
             with torch.no_grad():
                 critic_obs = self.critic_norm.normalize(stack_groups(batch["observation"], cfg.critic_obs_keys))
                 action = result["action"]
                 group_q = aggregate_critics(
-                    self.critic.values(self.critic(critic_obs[online_count:], action[online_count:])),
+                    self.critic.values(self.critic(critic_obs[online_count:], action[online_count:]), self._support()),
                     cfg.policy_q_aggregation,
                 )
                 # Raw reward units times 1 - gamma, like the critic value logs.
@@ -562,6 +643,8 @@ class SAC(nn.Module):
         policy_obs: torch.Tensor,
         critic_obs: torch.Tensor,
         policy_noise: torch.Tensor,
+        support: torch.Tensor | None,
+        value_scale: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         cfg = self.cfg
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16):
@@ -573,7 +656,9 @@ class SAC(nn.Module):
         critic = self.critic if cfg.policy_q_source == "online" else self.critic_target
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16):
             q_predictions = critic(critic_obs, action)
-        values = aggregate_critics(critic.values(q_predictions.float()), cfg.policy_q_aggregation).sum(-1, keepdim=True)
+        # The soft value in one unit: each task head at its true weight plus the entropy head.
+        values = (aggregate_critics(critic.values(q_predictions.float(), support), cfg.policy_q_aggregation)
+                  * value_scale).sum(-1, keepdim=True)
         loss = (self.log_alpha.exp().detach() * log_prob * self.entropy_scale - values
                 + 0.01 * (distribution.mean / cfg.soft_bound).pow(6).sum(-1, keepdim=True)).mean()
         return loss, log_prob.detach(), entropy.detach(), action.detach()
@@ -584,7 +669,9 @@ class SAC(nn.Module):
         critic_obs = self.critic_norm.normalize(stack_groups(batch["observation"], cfg.critic_obs_keys))
         critic = self.critic if cfg.policy_q_source == "online" else self.critic_target
         with hold_out_net(critic):
-            loss, log_prob, entropy, action = self._actor_loss_fn(policy_obs, critic_obs, batch["policy_noise"])
+            loss, log_prob, entropy, action = self._actor_loss_fn(
+                policy_obs, critic_obs, batch["policy_noise"], self._support(), self._value_scale(),
+            )
             self.actor_optimizer.zero_grad(set_to_none=True)
             loss.backward()
             average_gradients(self.actor.parameters())

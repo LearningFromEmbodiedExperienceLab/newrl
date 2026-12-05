@@ -1,11 +1,15 @@
 """Branch rollouts preserve explicit-step behavior without repeated checkpoints."""
+
+from newrl.collision import NewtonCollisionConfig
+
+from dataclasses import replace
 import unittest
 from unittest.mock import patch
 
 import torch
 from tensordict import TensorDict
 
-from newrl.configs import AnymalLocomotion
+from newrl.tasks.locomotion import AnymalLocoFlat
 from newrl.env import StatelessEnvironment
 from newrl.mdp.episode_ends import Timeout
 from newrl.solver_adapters import MujocoSimConfig, SteelSimConfig
@@ -19,9 +23,11 @@ class BranchRolloutTests(unittest.TestCase):
                                           (SteelSimConfig(), True, 3),
                                           (SteelSimConfig(friction="patches"), True, 3)):
             with self.subTest(solver=solver, capture=capture):
-                env = StatelessEnvironment(AnymalLocomotion(
-                    num_envs=3, solver=solver, graph_capture=capture,
-                    substeps=substeps, deterministic=True))
+                env = StatelessEnvironment(replace(AnymalLocoFlat(), num_envs=3,
+                                               collision=NewtonCollisionConfig(), solver=solver,
+                                               graph_capture=capture,
+                                               substeps=substeps,
+                                               deterministic=True))
                 env.mdp.terminations.clear()
                 env.mdp.truncations.clear()
                 env.mdp.truncations["timeout"] = Timeout(3)
@@ -81,8 +87,8 @@ class BranchRolloutTests(unittest.TestCase):
 
     def test_checkpoint_rows_tile_into_a_larger_environment(self):
         """Selected checkpoint rows replay in an environment with more worlds and the same config."""
-        source = StatelessEnvironment(AnymalLocomotion(num_envs=2, substeps=3, deterministic=True))
-        target = StatelessEnvironment(AnymalLocomotion(num_envs=4, substeps=3, deterministic=True))
+        source = StatelessEnvironment(replace(AnymalLocoFlat(), num_envs=2, substeps=3, deterministic=True))
+        target = StatelessEnvironment(replace(AnymalLocoFlat(), num_envs=4, substeps=3, deterministic=True))
         generator = torch.Generator(source.device).manual_seed(0)
         sim, mdp, decision = source.reset()
         for _ in range(5):  # leave the reset pose so contacts and solver history are nontrivial
@@ -103,8 +109,8 @@ class BranchRolloutTests(unittest.TestCase):
         for executor_solver, planner_solver in ((MujocoSimConfig(), MujocoSimConfig(iterations=5, ls_iterations=10)),
                                                 (SteelSimConfig(iterations=24), SteelSimConfig(iterations=6))):
             with self.subTest(planner=planner_solver):
-                executor = StatelessEnvironment(AnymalLocomotion(num_envs=2, solver=executor_solver, deterministic=True))
-                planner = StatelessEnvironment(AnymalLocomotion(num_envs=2, solver=planner_solver, deterministic=True))
+                executor = StatelessEnvironment(replace(AnymalLocoFlat(), num_envs=2, collision=NewtonCollisionConfig(), solver=executor_solver, deterministic=True))
+                planner = StatelessEnvironment(replace(AnymalLocoFlat(), num_envs=2, collision=NewtonCollisionConfig(), solver=planner_solver, deterministic=True))
                 generator = torch.Generator(executor.device).manual_seed(0)
                 sim, mdp, decision = executor.reset()
                 for _ in range(5):
@@ -121,7 +127,7 @@ class BranchRolloutTests(unittest.TestCase):
         """The rewards-only rollout scores exactly what the full rollout records."""
         for solver in (MujocoSimConfig(), SteelSimConfig()):
             with self.subTest(solver=type(solver).__name__):
-                env = StatelessEnvironment(AnymalLocomotion(num_envs=3, solver=solver, deterministic=True))
+                env = StatelessEnvironment(replace(AnymalLocoFlat(), num_envs=3, collision=NewtonCollisionConfig(), solver=solver, deterministic=True))
                 env.mdp.terminations.clear()
                 env.mdp.truncations.clear()
                 env.mdp.truncations["timeout"] = Timeout(3)
@@ -141,7 +147,7 @@ class BranchRolloutTests(unittest.TestCase):
                 torch.testing.assert_close(compiled["valid"], scored["valid"])
 
     def test_invalid_horizon_and_action_shape(self):
-        env = StatelessEnvironment(AnymalLocomotion(num_envs=2, graph_capture=False))
+        env = StatelessEnvironment(replace(AnymalLocoFlat(), num_envs=2, graph_capture=False))
         sim, mdp, decision = env.reset()
         with self.assertRaisesRegex(ValueError, "positive integer"):
             env.rollout_policy(sim, mdp, lambda row: row, initial_output=decision, steps=0)

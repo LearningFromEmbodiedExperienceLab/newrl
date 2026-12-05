@@ -1,5 +1,7 @@
 """Check wheel clearance against the known surface of a heightfield slope."""
 
+from dataclasses import replace
+
 import math
 import unittest
 
@@ -11,7 +13,8 @@ from newrl.collision import MujocoCollisionConfig, NewtonCollisionConfig
 from tensordict import TensorDict
 import warp as wp
 
-from newrl.configs import AS2WLocomotion, M20SLocomotion
+from newrl.tasks.locomotion import AS2WLocoFlat
+from newrl.tasks.locomotion import M20SLocoFlat
 from newrl.env import StatefulEnvironment
 from newrl.terrains import GeneratedTerrainConfig, HfPyramidSlope
 from newrl.utils.math import quat_mul, quat_rotate, quat_rotate_inverse
@@ -76,9 +79,9 @@ class WheelTerrainTests(unittest.TestCase):
     def test_wheel_penetration_on_heightfield_slopes(self):
         slope = 0.25
         for factory, sphere_wheels in (
-            (M20SLocomotion, False),
-            (AS2WLocomotion, False),
-            (AS2WLocomotion, True),
+            (M20SLocoFlat, False),
+            (AS2WLocoFlat, False),
+            (AS2WLocoFlat, True),
         ):
             for inverted in (False, True):
                 for collision in ("newton", "mujoco"):
@@ -99,15 +102,14 @@ class WheelTerrainTests(unittest.TestCase):
                             },
                             rows=1,
                         )
-                        options = {"sphere_wheels": True} if sphere_wheels else {}
-                        cfg = factory(
+                        task = factory(sphere_wheels=True) if sphere_wheels else factory()
+                        cfg = replace(task,
                             num_envs=2,
                             terrain=terrain,
                             collision=COLLISION[collision],
                             deterministic=True,
                             graph_capture=False,
                             output_physical_fields=(("feet_ground", "loaded"),),
-                            **options,
                         )
                         cfg.mdp.joint_position_noise = 0.0
                         cfg.mdp.root_xy_noise = 0.0

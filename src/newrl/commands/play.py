@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 
 import torch
 
+from newrl.algos.rollout import EpisodeStats
 from newrl.commands.playback import PlaybackConfig, build_playback
 from newrl.projects import load_projects
 from newrl.utils.config import main as config_main
@@ -73,6 +74,9 @@ def play(cfg: PlayConfig) -> None:
             path.parent.mkdir(parents=True, exist_ok=True)
             log = path.open("x", buffering=1)
         carry = env.reset()
+        episode_stats = EpisodeStats()
+        episode_stats.begin()
+        metrics: dict[str, float | int] = {"train/episodes": 0}
         steps = resets = 0
         marker_step = None
         last = None
@@ -89,12 +93,16 @@ def play(cfg: PlayConfig) -> None:
             now = perf_counter()
             if not force and now - shown < 0.5:
                 return
+            if episode_stats.frames:
+                metrics.update(episode_stats.finish(env.mdp.rewards).metrics)
+                episode_stats.begin()
             paused = viewer.is_paused() if viewer is not None and hasattr(viewer, "is_paused") else None
             board.update(playback_rows(
                 name=env.config.name, worlds=env.num_envs, step=steps,
                 time_s=steps * env.control_dt, paused=paused, resets=resets,
                 last=last, url=url,
                 activity="compiling" if compiling else None,
+                episode_metrics=metrics,
             ))
             shown = now
 
@@ -129,7 +137,9 @@ def play(cfg: PlayConfig) -> None:
                     decision = policy.act(decision, deterministic=cfg.deterministic)
                 else:
                     decision["action"] = actions
-                transition = env.step_(decision)["next"]
+                step = env.step_(decision)
+                episode_stats.record(step)
+                transition = step["next"]
                 carry = transition.select(*carry.keys())
                 steps += 1
                 if compiling:
@@ -168,12 +178,20 @@ def play(cfg: PlayConfig) -> None:
                     last = "viewer"
                 reset = env.reset(ids)
                 carry[ids] = reset.select(*carry.keys())[ids]
+                episode_stats.reset(ids)
                 resets += ids.numel()
                 show(force=True)
             publish(jump=requested is not None)
             show()
+        show(force=True)
         summary = f"worlds={env.num_envs} control_steps={steps} world_resets={resets}"
         if board is None:
+            if episode_stats.frames:
+                metrics.update(episode_stats.finish(env.mdp.rewards).metrics)
+            summary += " " + " ".join(
+                f"{name.removeprefix('train/')}={value:.4f}"
+                for name, value in metrics.items()
+            )
             print(summary)
         else:
             board.event(summary)

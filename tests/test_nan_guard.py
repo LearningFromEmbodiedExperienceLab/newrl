@@ -1,4 +1,6 @@
 """Fail-fast NaN guard at policy, environment and update boundaries."""
+
+from dataclasses import replace
 import math
 import unittest
 
@@ -89,10 +91,10 @@ class NaNGuardTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_environment_rejects_actions_and_outputs(self):
-        from newrl.configs import AS2WLocomotion
+        from newrl.tasks.locomotion import AS2WLocoFlat
         from newrl.env import StatefulEnvironment
 
-        env = StatefulEnvironment(AS2WLocomotion(num_envs=2, graph_capture=False))
+        env = StatefulEnvironment(replace(AS2WLocoFlat(), num_envs=2, graph_capture=False))
         env.reset()
         action = torch.zeros(2, env.action_dim, device=env.device)
         env.step_(TensorDict({"action": action}, [2]))["next"]
@@ -100,7 +102,7 @@ class NaNGuardTests(unittest.TestCase):
         with self.assertRaisesRegex(NonFiniteError, r"environment step[\s\S]*action: 1 rows \[1\]"):
             env.step_(TensorDict({"action": action}, [2]))["next"]
 
-        env = StatefulEnvironment(AS2WLocomotion(num_envs=2, graph_capture=False))
+        env = StatefulEnvironment(replace(AS2WLocoFlat(), num_envs=2, graph_capture=False))
         env.reset()
         mdp_step = env.mdp.step
 
@@ -113,7 +115,7 @@ class NaNGuardTests(unittest.TestCase):
         with self.assertRaisesRegex(NonFiniteError, r"next/observation/proprio: 1 rows \[0\][\s\S]*max \|action\|"):
             env.step_(TensorDict({"action": torch.zeros(2, env.action_dim, device=env.device)}, [2]))["next"]
 
-        unguarded = StatefulEnvironment(AS2WLocomotion(num_envs=2, graph_capture=False), nan_guard=False)
+        unguarded = StatefulEnvironment(replace(AS2WLocoFlat(), num_envs=2, graph_capture=False), nan_guard=False)
         unguarded.reset()
         action = torch.full((2, unguarded.action_dim), math.nan, device=unguarded.device)
         unguarded.step_(TensorDict({"action": action}, [2]))["next"]

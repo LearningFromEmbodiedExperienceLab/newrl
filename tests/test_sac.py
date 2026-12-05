@@ -1,5 +1,6 @@
 """SAC critic and environment regression tests."""
 
+import math
 import unittest
 import tempfile
 from dataclasses import replace
@@ -10,25 +11,28 @@ from tensordict import TensorDict
 
 from newrl.algos.sac import Critic, SAC, SACConfig
 from newrl.algos.common.batch import stack_groups
-from newrl.algos.common.normalization import step_reward_bound
+from newrl.algos.common.normalization import RewardNormalization, step_reward_bound
+from newrl.algos.common.support import ValueSupport
 from newrl.mdp.base import RewardGroup
 from newrl.mdp.rewards import Survival
 from newrl.algos.common.policy_evaluation import n_step_return
 from newrl.algos.common.modules import hold_out_net
 from newrl.algos.common.optimizer import MuonAdamW
-from newrl.configs import AS2WLocomotion
+from newrl.tasks.locomotion import AS2WLocoFlat
 from newrl.env import StatefulEnvironment
 from newrl.algos.common.replay import ReplayBuffer, sample_replay_mix
 
 
 class SACCriticTests(unittest.TestCase):
     def test_reward_normalization_uses_mdp_bound_and_scales_targets(self):
-        self.assertTrue(SACConfig().normalize_reward)
+        self.assertFalse(SACConfig().normalize_reward)
+        with self.assertRaisesRegex(ValueError, "scalar critic"):
+            SACConfig(critic="c51", normalize_reward=True)
         self.assertEqual(step_reward_bound(RewardGroup({"survival": Survival(1.5)})), 1.5)
         cfg = SACConfig(critic="scalar", actor_hidden=(8,), critic_hidden=(8,),
                         policy_obs_keys=("obs",), critic_obs_keys=("obs",),
-                        batch_size=4, n_steps=1, num_critics=1, gamma=0.5)
-        learner = SAC(cfg, 1, 1, 1, ("reward",), 1, reward_bounds=(2.0,))
+                        batch_size=4, n_steps=1, num_critics=1, gamma=0.5, normalize_reward=True)
+        learner = SAC(cfg, 1, 1, 1, ("reward",), 1, reward_ranges=((-math.inf, 2.0),))
         learner.return_norm.update(torch.full((2, 16, 1), 4.0), torch.zeros(2, 16, 1, dtype=torch.bool))
         scale = learner.return_norm.scale()[0]
         self.assertGreater(float(scale), 1.0)
@@ -94,7 +98,9 @@ class SACCriticTests(unittest.TestCase):
                 prediction = agent.critic(obs, action)
                 # Two reward groups plus the entropy head.
                 self.assertEqual(prediction.shape[-2], 3)
-                target = agent.critic.target(prediction.detach(), torch.randn(7, 3), torch.ones(7, 1) * 0.9)
+                target, _ = agent.critic.target(
+                    prediction.detach(), torch.randn(7, 3), torch.ones(7, 1) * 0.9, agent._support(),
+                )
                 loss = agent.critic.loss(prediction, target)
                 agent.critic_optimizer.zero_grad()
                 loss.backward()
@@ -198,7 +204,7 @@ class SACCriticTests(unittest.TestCase):
         obs0 = learner.critic_norm.normalize(stack_groups(batch["observation"][:, 0], cfg.critic_obs_keys))
         with torch.no_grad():
             # Raw reward units times 1 - gamma; both critics are averaged, as in value_mean.
-            values = learner.critic.values(learner.critic(obs0, batch["action"][:, 0]))
+            values = learner.critic.values(learner.critic(obs0, batch["action"][:, 0]), None)
             # Task heads only; the entropy head is logged separately.
             value = (values[..., :-1] * learner._reward_divisor() * (1 - cfg.gamma)).sum(-1)
             entropy_value = values[..., -1]
@@ -244,7 +250,7 @@ class SACCriticTests(unittest.TestCase):
                 torch.manual_seed(0)
                 cfg = SACConfig(critic="c51", num_atoms=11, actor_hidden=(8,), critic_hidden=(8,),
                                 policy_obs_keys=("obs",), critic_obs_keys=("obs",), batch_size=4,
-                                n_steps=1, policy_q_source=source)
+                                n_steps=1, policy_q_source=source, normalize_policy_value=False)
                 learner = SAC(cfg, 2, 2, 3, ("a", "b"), 1)
                 with torch.no_grad():
                     for parameter in learner.critic_target.parameters():
@@ -256,7 +262,8 @@ class SACCriticTests(unittest.TestCase):
                     distribution = learner.actor.distribution(learner.policy_norm.normalize(batch["observation", "obs"]))
                     action = distribution.mean + distribution.stddev * batch["policy_noise"]
                     log_prob = distribution.log_prob(action).sum(-1, keepdim=True)
-                    values = critic.values(critic(batch["observation", "obs"], action)).mean(-2).sum(-1, keepdim=True)
+                    values = critic.values(critic(batch["observation", "obs"], action),
+                                           learner._support()).mean(-2).sum(-1, keepdim=True)
                     expected = (learner.log_alpha.exp() * log_prob * learner.entropy_scale - values
                                 + 0.01 * (distribution.mean / cfg.soft_bound).pow(6).sum(-1, keepdim=True)).mean()
                 target_before = [p.clone() for p in learner.critic_target.parameters()]
@@ -292,7 +299,7 @@ class SACCriticTests(unittest.TestCase):
             scale = learner._reward_divisor() * (1 - cfg.gamma)
 
             def value(sample):
-                return (learner.critic.values(learner.critic(later, sample)).mean(-2)[..., :-1] * scale).sum(-1)
+                return (learner.critic.values(learner.critic(later, sample), None).mean(-2)[..., :-1] * scale).sum(-1)
 
             advantage = value(action[:, 1:]) - value(fresh)
         bias = (advantage * torch.tensor([0.99, 0.99 ** 2]) * valid[:, 1:].float()).sum(-1)
@@ -322,7 +329,7 @@ class SACCriticTests(unittest.TestCase):
             distribution = learner.actor_target.distribution(next_obs)
             action = distribution.mean + distribution.stddev * batch["target_action_noise"][:, 0]
             log_prob = distribution.log_prob(action).sum(-1, keepdim=True)
-            successor = learner.critic_target.values(learner.critic_target(next_obs, action))[:, 0]
+            successor = learner.critic_target.values(learner.critic_target(next_obs, action), None)[:, 0]
             discount = 0.5 * (~terminated[:, 0]).float()
             bonus = -learner.log_alpha.exp() * log_prob * learner.entropy_scale
             # Task heads see only their rewards (scaled by 1 - gamma); the entropy head only the bonus.
@@ -348,17 +355,21 @@ class SACCriticTests(unittest.TestCase):
         for kind in ("scalar", "classification", "c51"):
             for aggregation in ("min", "mean"):
                 with self.subTest(kind=kind, aggregation=aggregation):
-                    cfg = SACConfig(critic=kind, num_atoms=41, v_range=(-2, 2), critic_hidden=(16,),
+                    cfg = SACConfig(critic=kind, num_atoms=41, critic_hidden=(16,),
                                     actor_hidden=(16,), target_q_aggregation=aggregation)
                     critic = Critic(cfg, 3, 2, 2)
+                    # Per-head supports with different ranges and spacings.
+                    support = None if kind == "scalar" else torch.stack(
+                        (torch.linspace(-2, 2, 41), torch.linspace(-3, 1, 41)))
                     predictions = critic(torch.randn(7, 3), torch.randn(7, 2))
-                    values = critic.values(predictions)
+                    values = critic.values(predictions, support)
                     reduced = values.min(-2).values if aggregation == "min" else values.mean(-2)
                     reward = torch.tensor([[0.2, -0.4]]).expand(7, -1)
-                    target = critic.target(predictions, reward, torch.full((7, 1), 0.5))
+                    target, scalar = critic.target(predictions, reward, torch.full((7, 1), 0.5), support)
                     expected = reward + 0.5 * reduced
+                    torch.testing.assert_close(scalar, expected)
                     if kind != "scalar":
-                        target = (target * critic.support).sum(-1)
+                        target = (target * support).sum(-1)
                     torch.testing.assert_close(target, expected, atol=0.02 if kind == "classification" else 1e-5, rtol=0)
         with self.assertRaisesRegex(ValueError, "aggregation"):
             SACConfig(policy_q_aggregation="max")
@@ -368,14 +379,14 @@ class SACCriticTests(unittest.TestCase):
             with self.subTest(aggregation=aggregation):
                 cfg = SACConfig(critic="scalar", actor_hidden=(8,), critic_hidden=(8,),
                                 policy_obs_keys=("obs",), critic_obs_keys=("obs",), batch_size=4,
-                                n_steps=1, policy_q_aggregation=aggregation)
+                                n_steps=1, policy_q_aggregation=aggregation, normalize_policy_value=False)
                 learner = SAC(cfg, 1, 1, 1, ("a", "b"), 1)
                 batch = TensorDict({"observation": {"obs": torch.randn(4, 1)},
                                     "policy_noise": torch.zeros(4, 1)}, [4])
                 with torch.no_grad():
                     obs = learner.policy_norm.normalize(batch["observation", "obs"])
                     action = learner.actor.distribution(obs).mean
-                    values = learner.critic.values(learner.critic(learner.critic_norm.normalize(batch["observation", "obs"]), action))
+                    values = learner.critic.values(learner.critic(learner.critic_norm.normalize(batch["observation", "obs"]), action), None)
                     reduced = values.min(-2).values if aggregation == "min" else values.mean(-2)
                     distribution = learner.actor.distribution(obs)
                     log_prob = distribution.log_prob(action).sum(-1, keepdim=True)
@@ -388,23 +399,165 @@ class SACCriticTests(unittest.TestCase):
     def test_group_targets_and_losses(self):
         for kind in ("scalar", "c51", "classification"):
             with self.subTest(kind=kind):
-                cfg = SACConfig(critic=kind, num_atoms=11, v_range=(-1, 1),
-                                critic_hidden=(16,), actor_hidden=(16,))
+                cfg = SACConfig(critic=kind, num_atoms=11, critic_hidden=(16,), actor_hidden=(16,))
                 critic = Critic(cfg, 3, 2, 2)
+                support = None if kind == "scalar" else torch.linspace(-1, 1, 11).repeat(2, 1)
                 obs, action = torch.randn(7, 3), torch.randn(7, 2)
                 predictions = critic(obs, action)
                 reward = torch.tensor([[0.2, -0.4]]).expand(7, -1)
-                target = critic.target(predictions, reward, torch.zeros(7, 1))
+                target, _ = critic.target(predictions, reward, torch.zeros(7, 1), support)
                 if kind == "scalar":
                     torch.testing.assert_close(target, reward)
                 else:
                     torch.testing.assert_close(target.sum(-1), torch.ones(7, 2))
-                    expected = (target * critic.support).sum(-1)
+                    expected = (target * support).sum(-1)
                     torch.testing.assert_close(expected, reward, atol=0.02, rtol=0)
                 loss = critic.loss(predictions, target.detach())
                 loss.backward()
                 self.assertTrue(torch.isfinite(loss))
                 self.assertTrue(all(p.grad is not None for p in critic.parameters()))
+
+
+    def test_actor_weights_groups_by_reward_divisor(self):
+        # Two groups with different return scales: the actor sums raw-unit values,
+        # Q_g * D_g * (1 - gamma), not the critic-unit values Q_g.
+        cfg = SACConfig(critic="scalar", actor_hidden=(8,), critic_hidden=(8,), num_critics=1,
+                        policy_obs_keys=("obs",), critic_obs_keys=("obs",), batch_size=4,
+                        n_steps=1, normalize_reward=True, normalize_policy_value=False, gamma=0.5)
+        learner = SAC(cfg, 1, 1, 2, ("a", "b"), 1, reward_ranges=((0.0, 1.0), (-math.inf, 0.0)))
+        reward = torch.cat((torch.full((2, 16, 1), 4.0), torch.full((2, 16, 1), -0.1)), -1)
+        learner.return_norm.update(reward * torch.rand_like(reward), torch.zeros(2, 16, 1, dtype=torch.bool))
+        divisor = learner._reward_divisor()
+        self.assertGreater(float(divisor[0] / divisor[1]), 10.0)
+        batch = TensorDict({"observation": {"obs": torch.randn(4, 1)},
+                            "policy_noise": torch.randn(4, 2)}, [4])
+        with torch.no_grad():
+            obs = learner.policy_norm.normalize(batch["observation", "obs"])
+            distribution = learner.actor.distribution(obs)
+            action = distribution.mean + distribution.stddev * batch["policy_noise"]
+            log_prob = distribution.log_prob(action).sum(-1, keepdim=True)
+            values = learner.critic.values(learner.critic(obs, action), None).mean(-2)
+            soft = (values[..., :2] * divisor * 0.5).sum(-1, keepdim=True) + values[..., 2:]
+            expected = (learner.log_alpha.exp() * log_prob * learner.entropy_scale - soft
+                        + 0.01 * (distribution.mean / cfg.soft_bound).pow(6).sum(-1, keepdim=True)).mean()
+        torch.testing.assert_close(learner._update_actor_batch(batch)["actor/loss"], expected)
+
+    def test_reward_normalization_keeps_raw_units_until_two_samples(self):
+        norm = RewardNormalization(0.9, 2.0)
+        torch.testing.assert_close(norm.scale(), torch.ones(1))
+        norm.update(torch.full((1, 1, 1), 3.0), torch.zeros(1, 1, 1, dtype=torch.bool))
+        torch.testing.assert_close(norm.scale(), torch.ones(1))
+        norm.update(torch.full((1, 1, 1), 3.0), torch.zeros(1, 1, 1, dtype=torch.bool))
+        # Two samples: the carried returns are 3 and 3 + 0.9 * 3, so the scale is their std.
+        returns = torch.tensor([3.0, 5.7])
+        torch.testing.assert_close(norm.scale(), returns.var(correction=0).sqrt().unsqueeze(0))
+
+    def test_policy_value_normalization_makes_alpha_dimensionless(self):
+        cfg = SACConfig(critic="scalar", actor_hidden=(8,), critic_hidden=(8,), num_critics=1,
+                        policy_obs_keys=("obs",), critic_obs_keys=("obs",), batch_size=4,
+                        n_steps=1, normalize_reward=True, gamma=0.5)
+        ranges = ((0.0, 1.0), (-math.inf, 0.0))
+        reward = torch.rand(2, 16, 2) * torch.tensor([4.0, -0.1])
+        done = torch.zeros(2, 16, 1, dtype=torch.bool)
+        batch = TensorDict({"observation": {"obs": torch.randn(4, 1)},
+                            "policy_noise": torch.randn(4, 2)}, [4])
+        losses = []
+        for factor in (1.0, 1000.0):
+            torch.manual_seed(0)
+            learner = SAC(cfg, 1, 1, 2, ("a", "b"), 1, reward_ranges=ranges)
+            for step in range(16):
+                learner.return_norm.update(factor * reward[:, step:step + 1], done[:, step:step + 1])
+                learner.value_norm.update(factor * reward[:, step:step + 1].sum(-1, keepdim=True),
+                                          done[:, step:step + 1])
+            # Task heads convert with D_g / S, where S is the total discounted-return std.
+            total = RewardNormalization(0.5, 1.0)
+            total.update(factor * reward.sum(-1, keepdim=True), done)
+            expected = learner._reward_divisor() / total.scale()
+            torch.testing.assert_close(learner._value_scale(), torch.cat((expected, torch.ones(1))))
+            metrics = learner._update_actor(sampled=(batch.clone(), 4))
+            torch.testing.assert_close(metrics["actor/value_scale"], total.scale()[0])
+            losses.append(metrics["actor/loss"])
+        # Scaling every reward by 1000 leaves the actor objective, and alpha's meaning, unchanged.
+        torch.testing.assert_close(losses[0], losses[1])
+
+    def test_value_support_anchors_and_adapts(self):
+        support = ValueSupport([(0.0, 2.0), (-math.inf, 1.0), (-math.inf, math.inf)], 11, margin=0.1,
+                               quantile=0.1, expand_rate=0.5, shrink_rate=0.01, initial_span=1.0)
+        torch.testing.assert_close(support.core, torch.tensor([[0., 2.], [0., 1.], [-1., 1.]]))
+        torch.testing.assert_close(support.edges()[0], torch.tensor([-0.2, 2.2]))
+        atoms = support()
+        self.assertEqual(atoms.shape, (3, 11))
+        torch.testing.assert_close(atoms[:, 1:] - atoms[:, :-1], (atoms[:, 1:2] - atoms[:, :1]).expand(-1, 10))
+        # Targets far below every head; one outlier above is outside the quantile.
+        targets = torch.linspace(-5, -4, 21).unsqueeze(-1).repeat(1, 3)
+        targets[-1] = 100.0
+        clipped = support.update(targets)
+        torch.testing.assert_close(clipped, torch.tensor(1.0))
+        # The 0.1 and 0.9 quantiles of 21 sorted targets are entries 2 and 18.
+        low, high = -4.9, -4.1
+        torch.testing.assert_close(support.core[0], torch.tensor([0., 2.]))
+        torch.testing.assert_close(support.core[1], torch.tensor([0.5 * low, 1.0]))
+        # The entropy head's low end widens fast; its high end narrows slowly.
+        torch.testing.assert_close(support.core[2], torch.tensor([0.5 * (low - 1), 1 + 0.01 * (high - 1)]))
+        # Targets inside the core narrow an adaptive end by the slow rate only.
+        before = support.core.clone()
+        support.update(torch.zeros(21, 3))
+        torch.testing.assert_close(support.core[1, 0], before[1, 0] + 0.01 * (0.0 - before[1, 0]))
+        torch.testing.assert_close(support.core[0], before[0])
+        # A constant target cannot collapse the support below its minimum width.
+        for _ in range(2000):
+            support.update(torch.zeros(21, 3))
+        self.assertGreaterEqual(float((support.core[:, 1] - support.core[:, 0]).min()), 1e-4 - 1e-7)
+        restored = ValueSupport([(0.0, 2.0), (-math.inf, 1.0), (-math.inf, math.inf)], 11, margin=0.1,
+                                quantile=0.1, expand_rate=0.5, shrink_rate=0.01, initial_span=1.0)
+        restored.load_state_dict(support.state_dict())
+        torch.testing.assert_close(restored(), support())
+        with self.assertRaisesRegex(ValueError, "narrower"):
+            ValueSupport([(0.0, 0.0)], 11, margin=0.1, quantile=0.1, expand_rate=0.5,
+                         shrink_rate=0.01, initial_span=1.0)
+
+    def test_categorical_supports_anchor_reward_ranges(self):
+        cfg = SACConfig(critic="c51", num_atoms=11, actor_hidden=(8,), critic_hidden=(8,),
+                        policy_obs_keys=("obs",), critic_obs_keys=("obs",), batch_size=4,
+                        n_steps=1, support_margin=0.1, gamma=0.5)
+        ranges = ((0.0, 2.5), (1.0, 1.0), (-math.inf, 0.4))
+        learner = SAC(cfg, 1, 1, 2, ("tracking", "survival", "penalty"), 1, reward_ranges=ranges)
+        # Values span zero (termination) and the per-step bounds; only infinite ends adapt.
+        torch.testing.assert_close(learner.value_support.core[:3],
+                                   torch.tensor([[0.0, 2.5], [0.0, 1.0], [-0.6, 0.4]]))
+        obs = torch.zeros(4, 1, 1)
+        batch = TensorDict({
+            "observation": {"obs": obs},
+            "action": torch.zeros(4, 1, 2),
+            "valid": torch.ones(4, 1, 1, dtype=torch.bool),
+            "next": {"observation": {"obs": obs},
+                     "reward": {"tracking": torch.full((4, 1, 1), 2.5), "survival": torch.ones(4, 1, 1),
+                                "penalty": torch.full((4, 1, 1), -50.0)},
+                     "terminated": torch.zeros(4, 1, 1, dtype=torch.bool),
+                     "done": torch.zeros(4, 1, 1, dtype=torch.bool)},
+            "target_action_noise": torch.zeros(4, 1, 2),
+            "target_smoothing_noise": torch.zeros(4, 1, 2),
+        }, batch_size=[4, 1])
+        metrics = learner._update_critic_batch(batch)
+        self.assertGreater(float(metrics["critic/support_clip"]), 0.0)
+        self.assertLess(float(metrics["critic/support_low/penalty"]), -0.6 - 0.1)
+        torch.testing.assert_close(metrics["critic/support_high/tracking"], torch.tensor(2.75))
+        torch.testing.assert_close(metrics["critic/support_low/survival"], torch.tensor(-0.1))
+        self.assertIn("critic/support_high/entropy", metrics.keys())
+        with self.assertRaisesRegex(ValueError, "finite reward upper"):
+            SAC(cfg, 1, 1, 2, ("a",), 1, reward_ranges=((0.0, math.inf),))
+
+    def test_reward_group_requires_finite_upper_bounds(self):
+        class Unbounded:
+            range = (0.0, math.inf)
+
+            def __call__(self, physical_state, mdp_state):
+                raise AssertionError
+
+        with self.assertRaisesRegex(ValueError, "finite upper bound"):
+            RewardGroup({"bonus": Unbounded()})._initialize(None)
+        group = RewardGroup({"survival": Survival(1.5), "other": Survival(-0.5)})._initialize(None)
+        self.assertEqual(group.range, (1.0, 1.0))
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
@@ -444,7 +597,7 @@ class SACEnvironmentTests(unittest.TestCase):
                         num_atoms=11, actor_hidden=(16, 16), critic_hidden=(16, 16),
                         capture_update=True,
                     )
-                    env = StatefulEnvironment(AS2WLocomotion(num_envs=2, graph_capture=False))
+                    env = StatefulEnvironment(replace(AS2WLocoFlat(), num_envs=2, graph_capture=False))
                     captured = cfg.build(env)
                     eager = replace(cfg, capture_update=False).build(env)
                     captured.warmup(env, env.reset())
@@ -484,7 +637,7 @@ class SACEnvironmentTests(unittest.TestCase):
                         actor_architecture="residual", critic_architecture="residual",
                         entropy_strategy="log_proportional", policy_q_source="target",
                         capture_update=True)
-        env = StatefulEnvironment(AS2WLocomotion(num_envs=2, graph_capture=False))
+        env = StatefulEnvironment(replace(AS2WLocoFlat(), num_envs=2, graph_capture=False))
         captured = cfg.build(env)
         eager = replace(cfg, capture_update=False).build(env)
         batch, _ = captured.warmup(env, env.reset())
@@ -510,7 +663,7 @@ class SACEnvironmentTests(unittest.TestCase):
                 cfg = SACConfig(critic=kind, warmup_steps=4, buffer_steps=12,
                                 batch_size=8, n_steps=3, update_every=1, utd_ratio=1,
                                 num_atoms=11, actor_hidden=(32,), critic_hidden=(32,))
-                env = StatefulEnvironment(AS2WLocomotion(num_envs=2, substeps=3, graph_capture=True))
+                env = StatefulEnvironment(replace(AS2WLocoFlat(), num_envs=2, substeps=3, graph_capture=True))
                 learner = cfg.build(env)
                 carry = env.reset()
                 carry, stats = learner.warmup(env, carry)

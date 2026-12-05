@@ -1,5 +1,7 @@
 """CUDA checks for velocity resets and the PPO motion-tracking path."""
 
+from dataclasses import replace
+
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import override
@@ -12,7 +14,8 @@ from tensordict import TensorDict
 
 from newrl.algos.ppo import PPOConfig
 from newrl.algos.rollout import collect_rollout
-from newrl.configs import EnvironmentConfig, G1MotionTracking
+from newrl.configs import EnvironmentConfig
+from newrl.tasks.motion_tracking import G1LAFAN1Tracking
 from newrl.datasets import LAFAN1Dataset
 from newrl.datasets.lafan1 import JOINT_NAMES
 from newrl.env import StatefulEnvironment, StatelessEnvironment
@@ -48,7 +51,7 @@ class TrackingEnvironmentTests(unittest.TestCase):
             imagination_batch=8, horizon=2, actor_hidden=(32,32), critic_hidden=(32,32),
             wm_hidden=(64,64), critic_epochs=1, critic_minibatches=1,
         )
-        env = StatefulEnvironment(cfg.prepare_task(G1MotionTracking(num_envs=8,graph_capture=False)))
+        env = StatefulEnvironment(cfg.prepare_task(replace(G1LAFAN1Tracking(), num_envs=8, graph_capture=False)))
         learner = cfg.build(env)
         carry,_ = learner.collect(env,env.reset())
         self.assertEqual(learner.wm.observations.shape, (42,))
@@ -88,7 +91,7 @@ class TrackingEnvironmentTests(unittest.TestCase):
             imagination_batch=4, horizon=2, actor_hidden=(16,), critic_hidden=(16,),
             wm_hidden=(32,), critic_epochs=1, critic_minibatches=1,
         )
-        task = cfg.prepare_task(G1MotionTracking(num_envs=4, graph_capture=False))
+        task = cfg.prepare_task(replace(G1LAFAN1Tracking(), num_envs=4, graph_capture=False))
         task.mdp.truncations['timeout'] = Timeout(2)
         env = StatefulEnvironment(task)
         learner = cfg.build(env)
@@ -125,7 +128,7 @@ class TrackingEnvironmentTests(unittest.TestCase):
         from newrl.algos.supermimic import SuperMimicConfig
 
         config = SuperMimicConfig()
-        task = config.prepare_task(G1MotionTracking(num_envs=3, graph_capture=False))
+        task = config.prepare_task(replace(G1LAFAN1Tracking(), num_envs=3, graph_capture=False))
         env = StatefulEnvironment(task)
         learner = config.build(env)
         rep = learner.representation
@@ -208,10 +211,11 @@ class TrackingEnvironmentTests(unittest.TestCase):
             np.savetxt(source, raw, delimiter=",")
             model = robot_config.asset.parent.parent / "model.xml"
             dataset = LAFAN1Dataset(source, model_path=model, cache_dir=directory)
-            config = G1MotionTracking(
-                num_envs=2, graph_capture=True, substeps=3, sim_dt=0.02 / 3,
-                deterministic=True,
-            )
+            config = replace(G1LAFAN1Tracking(), num_envs=2,
+                         graph_capture=True,
+                         substeps=3,
+                         sim_dt=0.02 / 3,
+                         deterministic=True)
             config.mdp.dataset = str(dataset.path)
             config.mdp.truncations["timeout"] = Timeout(2)
             live = StatefulEnvironment(config)

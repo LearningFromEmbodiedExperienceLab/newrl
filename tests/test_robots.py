@@ -7,7 +7,9 @@ from unittest.mock import patch
 
 import newton
 
-from newrl.configs import AS2Locomotion, G1Locomotion, SpotLocomotion
+from newrl.tasks.locomotion import AS2LocoFlat
+from newrl.tasks.locomotion import G1LocoFlat
+from newrl.tasks.locomotion import SpotLocoFlat
 from newrl.mdp.actions import ActionLayout
 from newrl.assets.robots import (
     ActuatorGroup, RobotConfig, assetx_as2, assetx_as2w, assetx_as2w_sphere,
@@ -168,7 +170,7 @@ class ActuatorSpecTests(unittest.TestCase):
             }
             self.assertEqual(foot_shapes, {f"{side}_foot{index}_collision" for index in (1, 2, 6, 7)})
         stiffness, damping, armature, effort, speed, _, _ = config._gains(labels)
-        layout = ActionLayout(G1Locomotion().mdp.actions, {"robot": (builder, joints)}, 0.005)
+        layout = ActionLayout(G1LocoFlat().mdp.actions, {"robot": (builder, joints)}, 0.005)
         scales = [channel.scale for channel in layout.channels[layout.slices["position"]]]
         for index, joint in enumerate(joints):
             dof = builder.joint_qd_start[joint]
@@ -192,8 +194,8 @@ class ActuatorSpecTests(unittest.TestCase):
 
     def test_spot_and_as2_cover_their_joints(self):
         for factory, task, hip_stiffness, calf_armature, scale in (
-            (assetx_spot, SpotLocomotion, 60.0, 0.01, 0.5),
-            (assetx_as2, AS2Locomotion, 60.0, 0.038, 0.4),
+            (assetx_spot, SpotLocoFlat, 60.0, 0.01, 0.5),
+            (assetx_as2, AS2LocoFlat, 60.0, 0.038, 0.4),
         ):
             with self.subTest(factory=factory.__name__):
                 config = factory()

@@ -166,7 +166,8 @@ next/
   constructing fresh configs on selection. Built-in task factories accept
   `history=K`, e.g. `task=G1LocoFlat(history=4)`. K=1 preserves single-frame
   terms; larger K wraps existing joint-position/velocity observations only.
-- Define environment presets in [configs.py](src/newrl/configs.py), robot
+- Define task presets in [tasks](src/newrl/tasks), environment configuration in
+  [configs.py](src/newrl/configs.py), robot
   asset and actuator settings in [robot families](src/newrl/assets/robots/), and
   terrain geometry in [terrains](src/newrl/terrains). The scene builds
   a template world and replicates it with Newton.
@@ -215,7 +216,9 @@ next/
   individual rewards, episode-end flags, and task state such as RNG counters.
   Episode-end flags are boolean. Indices and other unbatched or intermediate
   tensors follow their own API requirements.
-  Reward groups concatenate their terms into one vector per group. An
+  Reward terms declare a weighted per-step `range`. Its upper bound must be
+  finite once bound to the scene; categorical critics anchor their supports
+  on it. Reward groups concatenate their terms into one vector per group. An
   observation group is either all vector terms, flattened and concatenated
   into one vector, or all spatial terms (`spatial = True`, shape `[C, H, W]`,
   shared H, W and dtype) concatenated along channels; mixing them raises.
@@ -223,7 +226,9 @@ next/
   dtypes (FP16 heights and depth, uint8 RGB). Name spatial groups `extero` by
   convention. Step outputs expose reward groups at `("reward", group_name)`.
   PPO sums the reward columns across groups before computing advantages.
-- The RL environment defaults to Newton's `CollisionPipeline`.
+- Built-in flat legged and generated rough-terrain tasks default to MuJoCo collision.
+  Hiking and rounded-wheel plane tasks use NewRL collision. Custom environment
+  configs default to Newton's `CollisionPipeline`.
   `task.collision=mujoco` uses MuJoCo Warp's built-in detector and requires the
   MuJoCo solver. `task.collision=newrl` routes supported primitive–terrain mesh
   pairs and rounded-wheel–infinite-plane pairs to the custom collider and delegates the remaining pairs to Newton.

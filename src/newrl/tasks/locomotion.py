@@ -1,0 +1,186 @@
+"""Velocity-tracking presets for legged and wheeled robots."""
+
+from collections.abc import Callable
+
+from newrl.assets.robots import (
+    RobotConfig, assetx_as2, assetx_as2w, assetx_as2w_sphere,
+    assetx_g1, assetx_m20s, assetx_spot, newton_anymal_c,
+)
+from newrl.collision import MujocoCollisionConfig, NewrlCollisionConfig
+from newrl.configs import EnvironmentConfig
+from newrl.mdp.actions import ActionConfig, JointPosition, JointVelocity
+from newrl.mdp.base import ObservationGroup, RewardGroup
+from newrl.mdp.episode_ends import HeightTermination, TiltTermination, Timeout
+from newrl.mdp.observations import BodyAngularVelocity, BodyHeight, BodyLinearVelocity, ContactObservation, HeightMapObservation, ProjectedGravity, velocity_command
+from newrl.mdp.rewards import ActionRate, BodyAngularVelocity2, BodyLinearVelocity2, FeetAirTime, FootSlip, JointEnergy1, JointLimit, JointVel2, Survival, TrackVelocity, UndesiredContact
+from newrl.mdp.velocity import VelocityMDP
+from newrl.perturbations import RandomForcePulse
+from newrl.sensors import ContactSensorConfig, HeightMapConfig
+from newrl.solver_adapters import MujocoSimConfig
+from newrl.terrains import PlaneTerrainConfig
+from newrl.terrains.presets import rough_hard
+from newrl.utils.config import cs
+from .common import base_privileged, g1_actions, proprioception
+
+
+def _velocity_task(
+    name: str, robot: Callable[[], RobotConfig], *, actions: dict[str, ActionConfig],
+    base: str, feet: str, calves: str | None, history: int,
+    contact_observation: bool, foot_slip_weight: float | None,
+) -> EnvironmentConfig:
+    privileged = base_privileged(base)
+    privileged["feet_lin_vel_w"] = BodyLinearVelocity("robot", feet)
+    if contact_observation:
+        privileged["feet_loaded"] = ContactObservation("feet_ground")
+    regularization = {
+        "root_angvel_xy": BodyAngularVelocity2("robot", base, axis=(1.0, 1.0, 0.0), frame="body", weight=0.02),
+        "root_linvel_z": BodyLinearVelocity2("robot", base, axis=(0.0, 0.0, 1.0), frame="body", weight=2.0),
+        "action_rate": ActionRate(weight=0.01),
+        "joint_energy1": JointEnergy1(weight=0.0002),
+        "joint_vel2": JointVel2(weight=0.0002),
+    }
+    sensors = {"feet_ground": ContactSensorConfig("robot", feet, track_air_time=True)}
+    if calves is not None:
+        regularization["undesired_contact"] = UndesiredContact("calves_ground", weight=1.0)
+        sensors["calves_ground"] = ContactSensorConfig("robot", calves)
+    if foot_slip_weight is not None:
+        regularization["feet_air_time"] = FeetAirTime(sensor="feet_ground", weight=0.2)
+        regularization["foot_slip"] = FootSlip(sensor="feet_ground", weight=foot_slip_weight)
+    regularization["survival"] = Survival(weight=1.0)
+    mdp = VelocityMDP(
+        root_body=base,
+        actions=actions,
+        observations={
+            "proprio": proprioception(base, history, position_noise=0.05, velocity_noise=0.2),
+            "privileged": ObservationGroup(privileged),
+            "command": ObservationGroup({"velocity_command": velocity_command}),
+        },
+        rewards={
+            "tracking": RewardGroup({
+                "track_xy_velocity": TrackVelocity(BodyLinearVelocity("robot", base, frame="yaw"), slice(0, 2), weight=1.5, sigma=0.5),
+                "track_yaw_rate": TrackVelocity(BodyAngularVelocity("robot", base, frame="yaw"), slice(2, 3), weight=1.0, sigma=0.5),
+            }),
+            "regularization": RewardGroup(regularization),
+        },
+        terminations={"tilt": TiltTermination(ProjectedGravity("robot", base))},
+        truncations={"timeout": Timeout(1000)},
+    )
+    return EnvironmentConfig(
+        name=name, num_envs=4096, robots={"robot": robot},
+        solver=MujocoSimConfig(), collision=MujocoCollisionConfig(), terrain=PlaneTerrainConfig(),
+        mdp=mdp, sensors=sensors, perturbations={"push": RandomForcePulse(body=base)},
+    )
+
+
+def _rough(task: EnvironmentConfig, name: str) -> EnvironmentConfig:
+    task.name = name
+    task.terrain = rough_hard()
+    task.collision = MujocoCollisionConfig()
+    task.mdp.observations["extero"] = ObservationGroup({"height_map": HeightMapObservation("terrain_scan")})
+    task.sensors["terrain_scan"] = HeightMapConfig(
+        body=task.mdp.root_body, rows=21, cols=15, spacing=0.1,
+        forward_offset=0.4, ray_start_height=1.2, ray_length=4.0,
+    )
+    return task
+
+
+def AnymalLocoFlat(*, history: int = 1, contact_observation: bool = False, foot_slip_weight: float = 0.1) -> EnvironmentConfig:
+    return _velocity_task(
+        "AnymalLocoFlat", newton_anymal_c, actions={"position": JointPosition(scale=0.5)},
+        base="base", feet=r"(LF|LH|RF|RH)_FOOT", calves=r"(LF|LH|RF|RH)_SHANK",
+        history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight,
+    )
+
+
+def AnymalLocoRough(*, history: int = 1, contact_observation: bool = False, foot_slip_weight: float = 0.1) -> EnvironmentConfig:
+    return _rough(AnymalLocoFlat(history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight), "AnymalLocoRough")
+
+
+def SpotLocoFlat(*, history: int = 1, contact_observation: bool = False, foot_slip_weight: float = 0.1) -> EnvironmentConfig:
+    return _velocity_task(
+        "SpotLocoFlat", assetx_spot, actions={"position": JointPosition(scale=0.5)},
+        base="base_link", feet=".*_foot", calves=r"(fl|fr|hl|hr)_lleg",
+        history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight,
+    )
+
+
+def SpotLocoRough(*, history: int = 1, contact_observation: bool = False, foot_slip_weight: float = 0.1) -> EnvironmentConfig:
+    return _rough(SpotLocoFlat(history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight), "SpotLocoRough")
+
+
+def AS2LocoFlat(*, history: int = 1, contact_observation: bool = False, foot_slip_weight: float = 0.1) -> EnvironmentConfig:
+    return _velocity_task(
+        "AS2LocoFlat", assetx_as2, actions={"position": JointPosition(scale=0.4)},
+        base="base_link", feet=".*_foot", calves=r"(FL|FR|RL|RR)_calf",
+        history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight,
+    )
+
+
+def AS2LocoRough(*, history: int = 1, contact_observation: bool = False, foot_slip_weight: float = 0.1) -> EnvironmentConfig:
+    return _rough(AS2LocoFlat(history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight), "AS2LocoRough")
+
+
+def G1LocoFlat(*, history: int = 1, contact_observation: bool = False, foot_slip_weight: float = 0.1) -> EnvironmentConfig:
+    task = _velocity_task(
+        "G1LocoFlat", assetx_g1, actions=g1_actions(), base="pelvis",
+        feet=r"(left|right)_ankle_roll_link", calves=None,
+        history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight,
+    )
+    task.mdp.terminations["height"] = HeightTermination(BodyHeight("robot", "pelvis"), min_height=0.45)
+    regularization = task.mdp.rewards["regularization"].terms
+    task.mdp.rewards["regularization"] = RewardGroup((*regularization, ("joint_limit", JointLimit(weight=2.0))))
+    return task
+
+
+def G1LocoRough(*, history: int = 1, contact_observation: bool = False, foot_slip_weight: float = 0.1) -> EnvironmentConfig:
+    return _rough(G1LocoFlat(history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight), "G1LocoRough")
+
+
+def AS2WLocoFlat(*, history: int = 1, contact_observation: bool = False, sphere_wheels: bool = False) -> EnvironmentConfig:
+    actions: dict[str, ActionConfig] = {}
+    for leg in ("FL", "FR", "RL", "RR"):
+        actions[f"{leg}_position"] = JointPosition(joint_names=f"{leg}_(hip|thigh|calf)", scale=0.4)
+        actions[f"{leg}_velocity"] = JointVelocity(joint_names=f"{leg}_foot", scale=10.0)
+    task = _velocity_task(
+        "AS2WSphereLocoFlat" if sphere_wheels else "AS2WLocoFlat",
+        assetx_as2w_sphere if sphere_wheels else assetx_as2w, actions=actions,
+        base="base_link", feet=r"(FL|FR|RL|RR)_foot", calves=r"(FL|FR|RL|RR)_calf",
+        history=history, contact_observation=contact_observation, foot_slip_weight=None,
+    )
+    if not sphere_wheels:
+        task.collision = NewrlCollisionConfig()
+    return task
+
+
+def AS2WLocoRough(*, history: int = 1, contact_observation: bool = False) -> EnvironmentConfig:
+    return _rough(AS2WLocoFlat(history=history, contact_observation=contact_observation), "AS2WLocoRough")
+
+
+def AS2WSphereLocoFlat(*, history: int = 1, contact_observation: bool = False) -> EnvironmentConfig:
+    return AS2WLocoFlat(history=history, contact_observation=contact_observation, sphere_wheels=True)
+
+
+def M20SLocoFlat(*, history: int = 1, contact_observation: bool = False) -> EnvironmentConfig:
+    actions: dict[str, ActionConfig] = {}
+    for leg in ("fl", "fr", "hl", "hr"):
+        actions[f"{leg}_position"] = JointPosition(joint_names=f"{leg}_(hipx|hipy|knee)_joint", scale=0.4)
+        actions[f"{leg}_velocity"] = JointVelocity(joint_names=f"{leg}_wheel_joint", scale=10.0)
+    task = _velocity_task(
+        "M20SLocoFlat", assetx_m20s, actions=actions, base="base_link",
+        feet=r"(fl|fr|hl|hr)_wheel", calves=r"(fl|fr|hl|hr)_knee",
+        history=history, contact_observation=contact_observation, foot_slip_weight=None,
+    )
+    task.collision = NewrlCollisionConfig()
+    return task
+
+
+def M20SLocoRough(*, history: int = 1, contact_observation: bool = False) -> EnvironmentConfig:
+    return _rough(M20SLocoFlat(history=history, contact_observation=contact_observation), "M20SLocoRough")
+
+
+for factory in (
+    AnymalLocoFlat, AnymalLocoRough, SpotLocoFlat, SpotLocoRough,
+    AS2LocoFlat, AS2LocoRough, G1LocoFlat, G1LocoRough,
+    AS2WLocoFlat, AS2WLocoRough, AS2WSphereLocoFlat, M20SLocoFlat, M20SLocoRough,
+):
+    cs.store(factory.__name__, factory, group="task", factory=True)

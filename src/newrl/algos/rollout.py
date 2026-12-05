@@ -78,6 +78,11 @@ class EpisodeStats:
         self.frames = 0
         self.totals: dict[str, torch.Tensor] = {}
 
+    def reset(self, env_ids: torch.Tensor) -> None:
+        """Discard unfinished episode returns for explicitly reset worlds."""
+        if self.returns is not None:
+            self.returns[env_ids] = 0
+
     def record(self, transition: TensorDict) -> None:
         successor = transition["next"]
         groups, done = successor["reward"], successor["done"]

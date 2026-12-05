@@ -1,3 +1,5 @@
+from dataclasses import replace
+from newrl.collision import NewtonCollisionConfig
 import unittest
 
 import newton
@@ -272,7 +274,7 @@ class CollisionPresetTests(unittest.TestCase):
     def test_terrain_material_and_newrl_cache_settings_reach_the_scene(self):
         from newrl.collision import NewrlCollisionConfig
         from newrl.commands.train import TrainConfig
-        from newrl.configs import AnymalLocomotion
+        from newrl.tasks.locomotion import AnymalLocoFlat
         from newrl.env import StatefulEnvironment
         from newrl.terrains import FlatMeshTerrainConfig
         from newrl.utils.config import resolve
@@ -282,11 +284,10 @@ class CollisionPresetTests(unittest.TestCase):
             "task.collision.cache_skin=0.02",
         ])
         self.assertEqual((cfg.task.collision.max_cached_faces, cfg.task.collision.cache_skin), (8, 0.02))
-        env = StatefulEnvironment(AnymalLocomotion(
-            num_envs=1, graph_capture=False,
-            terrain=FlatMeshTerrainConfig(resolution=16, contact_stiffness=5.0e3, contact_damping=7.0),
-            collision=NewrlCollisionConfig(max_cached_faces=8, cache_skin=0.02),
-        ))
+        env = StatefulEnvironment(replace(AnymalLocoFlat(), num_envs=1,
+                                      graph_capture=False,
+                                      terrain=FlatMeshTerrainConfig(resolution=16, contact_stiffness=5.0e3, contact_damping=7.0),
+                                      collision=NewrlCollisionConfig(max_cached_faces=8, cache_skin=0.02)))
         ke = env.model.shape_material_ke.numpy()
         kd = env.model.shape_material_kd.numpy()
         terrain = env.scene.terrain_shapes
@@ -302,26 +303,25 @@ class CollisionPresetTests(unittest.TestCase):
         env.step_(TensorDict({"action": action}, [1]))["next"]
 
     def test_solver_contact_gap(self):
-        from dataclasses import replace
-        from newrl.configs import AnymalLocomotion
+        from newrl.tasks.locomotion import AnymalLocoFlat
         from newrl.env import StatefulEnvironment
         from newrl.solver_adapters import MujocoSimConfig, SteelSimConfig
 
         # MuJoCo only builds rows below the margin, so a narrow detection gap is applied to every shape.
-        env = StatefulEnvironment(AnymalLocomotion(num_envs=1, graph_capture=False))
+        env = StatefulEnvironment(replace(AnymalLocoFlat(), num_envs=1, graph_capture=False))
         self.assertTrue(np.allclose(env.model.shape_gap.numpy(), MujocoSimConfig().contact_gap))
         # Steel consumes speculative contacts, so it keeps the asset gaps by default.
-        steel = StatefulEnvironment(AnymalLocomotion(num_envs=1, graph_capture=False, solver=SteelSimConfig()))
+        steel = StatefulEnvironment(replace(AnymalLocoFlat(), num_envs=1, graph_capture=False, collision=NewtonCollisionConfig(), solver=SteelSimConfig()))
         self.assertGreater(float(steel.model.shape_gap.numpy().min()), MujocoSimConfig().contact_gap)
         with self.assertRaisesRegex(ValueError, "contact_gap"):
-            StatefulEnvironment(AnymalLocomotion(
-                num_envs=1, graph_capture=False, solver=replace(MujocoSimConfig(), contact_gap=-1.0),
-            ))
+            StatefulEnvironment(replace(AnymalLocoFlat(), num_envs=1,
+                                    graph_capture=False,
+                                    solver=replace(MujocoSimConfig(), contact_gap=-1.0)))
 
     def test_steel_contact_row_options_reach_the_solver(self):
         from tensordict import TensorDict
         from newrl.commands.train import TrainConfig
-        from newrl.configs import AnymalLocomotion
+        from newrl.tasks.locomotion import AnymalLocoFlat
         from newrl.env import StatefulEnvironment
         from newrl.solver_adapters import SteelSimConfig
         from newrl.utils.config import resolve
@@ -331,7 +331,7 @@ class CollisionPresetTests(unittest.TestCase):
             "task.solver.contact_gap_gate=0.01", "task.solver.contact_friction_gap_max=0.0",
             "task.solver.contact_speculative_scale=0.5",
         ])
-        env = StatefulEnvironment(AnymalLocomotion(num_envs=1, graph_capture=False, solver=cfg.task.solver))
+        env = StatefulEnvironment(replace(AnymalLocoFlat(), num_envs=1, graph_capture=False, collision=NewtonCollisionConfig(), solver=cfg.task.solver))
         steel = env._solver.solver
         self.assertEqual(
             (steel.contact_speculative_scale, steel.contact_gap_gate, steel.contact_friction_gap_max),

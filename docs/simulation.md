@@ -3,8 +3,8 @@
 ## Solvers, state, and contact sensors
 
 The environment defaults to Newton's MuJoCo Warp solver. Set
-`AnymalLocomotion(solver=SteelSimConfig())` to use Newton's Steel solver, or
-run `newrl play task=AnymalLocoFlat task.solver=steel`. Steel uses augmented
+`replace(AnymalLocoFlat(), solver=SteelSimConfig(), collision=NewtonCollisionConfig())` to use Newton's Steel solver, or
+run `newrl play task=AnymalLocoFlat task.solver=steel task.collision=newton`. Steel uses augmented
 position drives and an updated mass matrix each physics step. Its iteration
 count and per-articulation constraint capacity are configurable with
 `iterations` and `articulation_constraint_max` in `SteelSimConfig`. A step that
@@ -170,7 +170,7 @@ checkpoint fields unchanged, such as iteration counts or substeps of the same
 backend, may differ: a planner can branch an executor's checkpoint with a
 cheaper, approximate model of the executor's dynamics.
 
-In Python, use `AnymalLocomotion(contact_observation=True, foot_slip_weight=0.1)`
+In Python, use `AnymalLocoFlat(contact_observation=True, foot_slip_weight=0.1)`
 to add privileged foot load flags and a horizontal foot slip penalty.
 For diagnostics, request `("feet_ground", "force_w")` or
 `("feet_ground", "loaded")` in `output_physical_fields`. These fields report
@@ -193,7 +193,7 @@ cleared for selected worlds on reset.
 
 `FeetAirTime` rewards each foot whose current air time lies strictly between
 its configured thresholds, following mjlab's velocity task without command
-gating. `AnymalLocomotion(feet_air_time_weight=...)` enables the term and
+gating. The locomotion preset enables the term and
 air-time tracking.
 
 ## Randomization and wheeled robots
@@ -402,8 +402,8 @@ were observed at.
 ## Procedural locomotion terrain
 
 ```sh
-newrl train task=AnymalLocoFlat task.terrain=rough_easy algo=ppo
-newrl play task=AnymalLocoFlat task.terrain=rough_hard
+newrl train task=AnymalLocoRough task.terrain=rough_easy algo=ppo
+newrl play task=AnymalLocoRough
 ```
 
 `rough_easy` mixes two native heightfield roughness scales. `rough_hard`
@@ -416,7 +416,8 @@ Generated terrains default to outer walls. Use `task.terrain.border=apron`
 for a flat border and `task.terrain.border.width=5.0` to set its width.
 `task.terrain.border=wall` selects walls explicitly.
 
-Set `task.collision=newton` for the default detector, `task.collision=mujoco`
+Flat legged and generated rough-terrain tasks default to MuJoCo collision. Hiking and rounded-wheel plane tasks use the NewRL collider.
+Set `task.collision=newton` for Newton's detector, `task.collision=mujoco`
 for MuJoCo Warp's built-in detector, or `task.collision=newrl` to use the
 custom detector on supported mesh pairs and rounded wheels against infinite planes. The custom mode delegates heightfields,
 boxes, and other pairs to Newton. All three refresh contacts on each physics
@@ -606,11 +607,12 @@ exposes a prismatic `slide`. Both fixtures default to a fixed base.
 Positions are in meters and orientations are XYZW quaternions.
 
 ```python
-from newrl.configs import G1Locomotion
+from dataclasses import replace
+from newrl.tasks.locomotion import G1LocoFlat
 from newrl.assets.objects import BoxConfig, DoorConfig, ObjectVariants
 from newrl.sensors import ContactSensorConfig
 
-task = G1Locomotion(
+task = replace(G1LocoFlat(),
     num_envs=32,
     objects={
         "parcel": ObjectVariants((
@@ -620,9 +622,9 @@ task = G1Locomotion(
         "door": DoorConfig(position=(2, 0, 0)),
     },
     object_seed=17,
-    sensors={"parcel_touch": ContactSensorConfig("robot", ".*wrist.*", counterpart="parcel")},
     output_physical_fields=(("door", "joint_pos"), ("parcel_touch", "loaded")),
 )
+task.sensors["parcel_touch"] = ContactSensorConfig("robot", ".*wrist.*", counterpart="parcel")
 ```
 
 For a rigid or articulated USD, use `USDObjectConfig(asset=path)`.
