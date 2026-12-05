@@ -10,7 +10,7 @@ from newrl.collision import MujocoCollisionConfig, NewrlCollisionConfig
 from newrl.configs import EnvironmentConfig
 from newrl.mdp.actions import ActionConfig, JointPosition, JointVelocity
 from newrl.mdp.base import ObservationGroup, RewardGroup
-from newrl.mdp.episode_ends import HeightTermination, TiltTermination, Timeout
+from newrl.mdp.episode_ends import HeightTermination, IllegalContact, TiltTermination, Timeout
 from newrl.mdp.observations import BodyAngularVelocity, BodyHeight, BodyLinearVelocity, ContactObservation, HeightMapObservation, ProjectedGravity, velocity_command
 from newrl.mdp.rewards import (
     ActionRate,
@@ -141,6 +141,10 @@ def G1LocoFlat(*, history: int = 1, contact_observation: bool = False, foot_slip
         history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight,
     )
     task.mdp.terminations["height"] = HeightTermination(BodyHeight("robot", "pelvis"), min_height=0.45)
+    task.sensors["legs_ground"] = ContactSensorConfig(
+        "robot", r"(left|right)_(hip_.*|knee|ankle_pitch)_link",
+    )
+    task.mdp.terminations["illegal_contact"] = IllegalContact("legs_ground")
     regularization = task.mdp.rewards["regularization"].terms
     task.mdp.rewards["regularization"] = RewardGroup((
         *regularization,

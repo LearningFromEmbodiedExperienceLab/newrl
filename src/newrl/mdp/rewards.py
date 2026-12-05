@@ -556,7 +556,12 @@ class JointDeviation2(_JointTerm):
 
 @dataclass(frozen=True)
 class ContactImpact:
-    """Penalize contact-force magnitude on selected bodies of a contact sensor."""
+    """Penalize landing impulse, not stance load.
+
+    Reads ``impact_force_w`` (touchdown-substep force), not ``force_w``.
+    The named sensor must track contact history (air time, first contact, or
+    touchdown pose).
+    """
 
     sensor: str
     weight: float
@@ -570,7 +575,7 @@ class ContactImpact:
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
-        return frozenset({(self.sensor, "force_w")})
+        return frozenset({(self.sensor, "impact_force_w")})
 
     def _initialize(self, scene: "Scene") -> Self:
         scene.resolve_physical_fields(self.physical_fields)
@@ -589,5 +594,5 @@ class ContactImpact:
     def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
         if self._indices is None:
             raise RuntimeError("Bind ContactImpact to a scene before evaluating it")
-        force = physical_state[self.sensor, "force_w"].index_select(-2, self._indices)
+        force = physical_state[self.sensor, "impact_force_w"].index_select(-2, self._indices)
         return -self.weight * force.norm(dim=-1).sum(dim=-1, keepdim=True)

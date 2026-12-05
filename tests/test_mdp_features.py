@@ -58,7 +58,7 @@ class MDPTests(unittest.TestCase):
             sensors={"feet": sensor},
         )
         physical = TensorDict({
-            "feet": {"force_w": torch.tensor([
+            "feet": {"impact_force_w": torch.tensor([
                 [[3.0, 4.0, 0.0], [0.0, 0.0, 12.0], [100.0, 0.0, 0.0]],
                 [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [8.0, 0.0, 0.0]],
             ])},
@@ -68,7 +68,7 @@ class MDPTests(unittest.TestCase):
         torch.testing.assert_close(all_bodies(physical, state), torch.tensor([[-58.5], [-4.0]]))
         feet = ContactImpact("feet", weight=1.0, body_names=".*_foot")._initialize(scene)
         torch.testing.assert_close(feet(physical, state), torch.tensor([[-17.0], [0.0]]))
-        self.assertEqual(feet.physical_fields, frozenset({("feet", "force_w")}))
+        self.assertEqual(feet.physical_fields, frozenset({("feet", "impact_force_w")}))
         with self.assertRaisesRegex(ValueError, "does not match"):
             ContactImpact("feet", entity="parcel", weight=1.0)._initialize(scene)
 

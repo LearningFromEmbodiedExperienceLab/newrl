@@ -183,8 +183,11 @@ Immediately after reset, selected worlds report zero force until they step.
 
 `ContactSensorConfig` can enable `track_first_contact`, `track_air_time`, and
 `track_contact_pose`. The sensor then samples every physics substep. A
-first-contact event records any unloaded-to-loaded transition during the
-control step, including contact on the first substep after reset. Air time
+first-contact event (`first_contact`) records any unloaded-to-loaded
+transition during the control step, including contact on the first substep
+after reset. `impact_force_w` is the unweighted sum of substep forces on
+those transitions, so stance load is omitted. `ContactImpact` penalizes that
+magnitude. Air time
 accumulates while unloaded; the last completed duration is retained at
 touchdown. The last touchdown pose is a force-weighted world-space contact
 midpoint plus the sensing body's orientation, accompanied by

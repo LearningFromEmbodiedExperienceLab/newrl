@@ -480,7 +480,12 @@ velocity_command = VelocityCommandObservation()
 
 @dataclass(frozen=True)
 class ContactObservation:
-    """Read a configured contact sensor field as floating-point features."""
+    """Read a configured contact sensor field as floating-point features.
+
+    ``force_w`` is the control-step mean force, including stance.
+    ``first_contact`` is the touchdown flag; ``impact_force_w`` is the force
+    on those touchdown substeps only.
+    """
 
     sensor: str
     _shape: torch.Size | None = runtime_field()
@@ -488,6 +493,7 @@ class ContactObservation:
         "loaded",
         "force_w",
         "first_contact",
+        "impact_force_w",
         "current_air_time",
         "last_air_time",
         "last_contact_pose_w",
@@ -509,7 +515,7 @@ class ContactObservation:
     def _initialize(self, scene: "Scene") -> Self:
         scene.resolve_physical_fields(self.physical_fields)
         count = scene.sensors[self.sensor].body_ids.shape[1]
-        widths = {"force_w": 3, "last_contact_pose_w": 7}
+        widths = {"force_w": 3, "impact_force_w": 3, "last_contact_pose_w": 7}
         shape = (count, widths[self.field]) if self.field in widths else (count,)
         return replace(self, _shape=torch.Size(shape))
 
@@ -522,7 +528,7 @@ class ContactObservation:
         indices = list(sensor.local_indices)
         if self.field == "last_contact_pose_w":
             signs = _POSE_SIGNS
-        elif self.field == "force_w":
+        elif self.field in ("force_w", "impact_force_w"):
             signs = _POLAR_SIGNS
         else:
             signs = (1,)

@@ -162,6 +162,19 @@ class ActuatorSpecTests(unittest.TestCase):
         joints = scalar_joints(builder)
         labels = [builder.joint_label[joint] for joint in joints]
         self.assertEqual(len(joints), 29)
+        self.assertEqual(config.self_collision_groups, ((r"(left|right)_knee_link",),))
+        shanks = resolve_scene_names(config.self_collision_groups[0], builder.body_label)
+        self.assertEqual(len(shanks), 2)
+        filtered = set(builder.shape_collision_filter_pairs)
+        shank_shapes = [
+            [shape for shape in builder.body_shapes[body]
+             if builder.shape_flags[shape] & newton.ShapeFlags.COLLIDE_SHAPES]
+            for body in shanks
+        ]
+        self.assertTrue(all(shank_shapes))
+        for a in shank_shapes[0]:
+            for b in shank_shapes[1]:
+                self.assertNotIn(tuple(sorted((a, b))), filtered)
         for side in ("left", "right"):
             foot_shapes = {
                 label.rsplit("/", 1)[-1]

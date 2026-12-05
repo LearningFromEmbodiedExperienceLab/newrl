@@ -249,8 +249,10 @@ next/
 - Terrain contact sensors bind named robot bodies and terrain shape IDs at
   initialization and read solved forces on every physics substep. Sensor
   fields aggregate over the control step: `force_w` is the net force in
-  newtons averaged over substeps (impulse per control period), and `loaded`
-  is set when the force exceeded the configured threshold on any substep.
+  newtons averaged over substeps (impulse per control period), `loaded`
+  is set when the force exceeded the configured threshold on any substep,
+  `first_contact` is true on an unloaded-to-loaded transition, and
+  `impact_force_w` is the unweighted force on those transition substeps only.
   Reset clears selected sensor rows. Stateless checkpoints preserve reduced
   forces for unselected worlds without storing raw contact rows.
   Optional first-contact, air-time, and touchdown-pose tracking samples

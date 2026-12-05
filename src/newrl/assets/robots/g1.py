@@ -141,4 +141,5 @@ def assetx_g1() -> RobotConfig:
         actuators=g1_actuators(),
         joint_mirror=g1_joint_mirror(),
         body_mirror=g1_body_mirror(),
+        self_collision_groups=((r"(left|right)_knee_link",),),
     )

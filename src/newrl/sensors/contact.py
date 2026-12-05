@@ -24,7 +24,7 @@ class ContactSensorConfig(SensorConfig):
     entity: str
     body_names: str | tuple[str, ...]
     load_threshold: float = 1.0  # N
-    track_first_contact: bool = False
+    track_first_contact: bool = False  # first_contact + impact_force_w
     track_air_time: bool = False
     track_contact_pose: bool = False
 
@@ -72,6 +72,7 @@ def _update_contact_history(
     body_ids: wp.array[wp.int32],
     previous: wp.array[wp.bool],
     first: wp.array[wp.bool],
+    impact_force: wp.array[wp.vec3],
     current_air: wp.array[wp.float32],
     last_air: wp.array[wp.float32],
     last_pose: wp.array[wp.transform],
@@ -82,6 +83,7 @@ def _update_contact_history(
     touchdown = loaded and not previous[i]
     if touchdown:
         first[i] = True
+        impact_force[i] += force[i]
         if track_air:
             last_air[i] = current_air[i]
         if track_pose:
@@ -107,11 +109,22 @@ def _update_contact_history(
 class ContactSensor(Sensor):
     """Per-body contact readings over one control step.
 
-    ``force_w`` is the solved force averaged over the step's physics substeps
-    (the contact impulse divided by the control period). ``loaded`` is true when
-    the force exceeded ``load_threshold`` on any substep, so brief touches
-    between control steps are not missed. Contact history (first contact, air
-    time, touchdown pose) advances on every substep's own force.
+    Always published:
+
+    * ``force_w``: world-frame force averaged over every physics substep
+      (impulse per control period). Includes stance load.
+    * ``loaded``: true if any substep exceeded ``load_threshold``.
+
+    When contact history is enabled (first-contact, air-time, or touchdown-pose
+    tracking), also published:
+
+    * ``first_contact``: true if any substep was an unloaded-to-loaded
+      transition. A boolean event flag, not a force.
+    * ``impact_force_w``: unweighted sum of substep forces on those
+      transitions only. Stance substeps are omitted, so this is the landing
+      impulse rather than ``force_w`` gated by ``first_contact``.
+
+    History advances on every substep's own force. Reset clears selected rows.
     """
 
     @property
@@ -119,7 +132,7 @@ class ContactSensor(Sensor):
     def fields(self) -> tuple[str, ...]:
         result = ["force_w", "loaded"]
         if self.track_history:
-            result.append("first_contact")
+            result.extend(("first_contact", "impact_force_w"))
         if self.config.track_air_time:
             result.extend(("current_air_time", "last_air_time"))
         if self.config.track_contact_pose:
@@ -183,6 +196,7 @@ class ContactSensor(Sensor):
             for name, dtype in (
                 ("previous_loaded", wp.bool),
                 ("first_contact", wp.bool),
+                ("impact_force_w", wp.vec3),
                 ("current_air_time", wp.float32),
                 ("last_air_time", wp.float32),
                 ("last_contact_pose_w", wp.transform),
@@ -217,6 +231,7 @@ class ContactSensor(Sensor):
         self.loaded.zero_()
         if self.track_history:
             self.history["first_contact"].zero_()
+            self.history["impact_force_w"].zero_()
 
     def update(
         self,
@@ -271,7 +286,7 @@ class ContactSensor(Sensor):
             if name in self.history and name != "previous_loaded":
                 view = history_views[name]
                 values[name] = (
-                    view if name == "last_contact_pose_w" else view.squeeze(-1)
+                    view if name in ("last_contact_pose_w", "impact_force_w") else view.squeeze(-1)
                 ).clone()
         return TensorDict(
             values, batch_size=self.body_ids.shape[:1], device=force.device

@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 # Per-body width of each predictable contact sensor field.
 SENSOR_FIELD_WIDTHS = {
-    "force_w": 3, "loaded": 1, "first_contact": 1, "current_air_time": 1, "last_air_time": 1,
+    "force_w": 3, "loaded": 1, "first_contact": 1, "impact_force_w": 3, "current_air_time": 1, "last_air_time": 1,
 }
 
 
@@ -37,7 +37,7 @@ class GeneralizedCoordinatesConfig:
     # Passive single-body free objects whose pose and twist the dynamics also predict.
     objects: tuple[str, ...] = ()
     # Contact sensor readings the dynamics also predict, as (sensor, field) pairs:
-    # force_w, the flags loaded/first_contact, and the times current/last_air_time.
+    # force_w, impact_force_w, the flags loaded/first_contact, and the times current/last_air_time.
     sensor_fields: tuple[tuple[str, str], ...] = ()
     # Also predict the robot's actuator torque (its joint_torque field).
     joint_torque: bool = False
@@ -160,7 +160,7 @@ class _Coordinates(nn.Module):
         for (name, field), value in zip(self.config.sensor_fields, self._sensor_values(state), strict=True):
             if name not in physical.keys():
                 physical[name] = TensorDict({}, batch_size=state.batch_size)
-            if field == 'force_w':
+            if field in ('force_w', 'impact_force_w'):
                 physical[name, field] = value
             elif field.endswith('air_time'):
                 physical[name, field] = value.clamp_min(0)
@@ -174,7 +174,7 @@ class _Coordinates(nn.Module):
         """Split the stacked sensor state into one tensor per configured field."""
         values, scalar_start, force_start = [], 0, 0
         for (_, field), count in zip(self.config.sensor_fields, self.sensor_bodies, strict=True):
-            if field == 'force_w':
+            if field in ('force_w', 'impact_force_w'):
                 values.append(state['sensor_force'][..., force_start:force_start + count, :])
                 force_start += count
             else:
@@ -197,8 +197,8 @@ class _Coordinates(nn.Module):
             state['object_pose'] = pose.clone()
             state['object_twist'] = self._origin_twist(pose, twist, self.object_com)
         fields = self.config.sensor_fields
-        forces = [physical_state[key] for key in fields if key[1] == 'force_w']
-        scalars = [physical_state[key].float() for key in fields if key[1] != 'force_w']
+        forces = [physical_state[key] for key in fields if key[1] in ('force_w', 'impact_force_w')]
+        scalars = [physical_state[key].float() for key in fields if key[1] not in ('force_w', 'impact_force_w')]
         if forces:
             state['sensor_force'] = torch.cat(forces, -2).clone()
         if scalars:
