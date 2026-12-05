@@ -12,7 +12,21 @@ from newrl.mdp.actions import ActionConfig, JointPosition, JointVelocity
 from newrl.mdp.base import ObservationGroup, RewardGroup
 from newrl.mdp.episode_ends import HeightTermination, TiltTermination, Timeout
 from newrl.mdp.observations import BodyAngularVelocity, BodyHeight, BodyLinearVelocity, ContactObservation, HeightMapObservation, ProjectedGravity, velocity_command
-from newrl.mdp.rewards import ActionRate, BodyAngularVelocity2, BodyLinearVelocity2, FeetAirTime, FootSlip, JointEnergy1, JointLimit, JointVel2, Survival, TrackVelocity, UndesiredContact
+from newrl.mdp.rewards import (
+    ActionRate,
+    BodyAngularVelocity2,
+    BodyLinearVelocity2,
+    FeetAirTime,
+    FootSlip,
+    JointDeviation2,
+    JointEnergy1,
+    JointLimit,
+    JointVel2,
+    Survival,
+    TrackVelocity,
+    UndesiredContact,
+    ContactImpact,
+)
 from newrl.mdp.velocity import VelocityMDP
 from newrl.perturbations import RandomForcePulse
 from newrl.sensors import ContactSensorConfig, HeightMapConfig
@@ -128,7 +142,13 @@ def G1LocoFlat(*, history: int = 1, contact_observation: bool = False, foot_slip
     )
     task.mdp.terminations["height"] = HeightTermination(BodyHeight("robot", "pelvis"), min_height=0.45)
     regularization = task.mdp.rewards["regularization"].terms
-    task.mdp.rewards["regularization"] = RewardGroup((*regularization, ("joint_limit", JointLimit(weight=2.0))))
+    task.mdp.rewards["regularization"] = RewardGroup((
+        *regularization,
+        ("joint_limit", JointLimit(weight=2.0)),
+        ("hip_deviation", JointDeviation2(entity="robot", joint_names=".*_hip_roll_joint", weight=0.1)),
+        ("arm_deviation", JointDeviation2(entity="robot", joint_names=".*_shoulder_.*_joint", weight=0.1)),
+        ("contact_impact", ContactImpact(sensor="feet_ground", weight=0.05)),
+    ))
     return task
 
 

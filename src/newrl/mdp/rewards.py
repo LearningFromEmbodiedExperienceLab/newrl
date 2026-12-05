@@ -525,3 +525,69 @@ class JointLimit:
             raise RuntimeError("Bind JointLimit before evaluating it")
         q = physical_state[self.entity, "joint_pos"].index_select(-1, self._indices)
         return -self.weight * ((self._lower - q).relu() + (q - self._upper).relu()).sum(-1, keepdim=True)
+
+
+@dataclass(frozen=True)
+class JointDeviation2(_JointTerm):
+    """Squared penalty for joint position deviations from the default positions."""
+
+    _default: torch.Tensor | None = runtime_field()
+
+    @property
+    @override
+    def physical_fields(self) -> frozenset[tuple[str, str]]:
+        return frozenset({(self.entity, "joint_pos")})
+
+    @override
+    def _initialize(self, scene: "Scene") -> Self:
+        bound = super()._initialize(scene)
+        default = scene.entities[self.entity].default_position[0].index_select(
+            0, bound._indices
+        ).clone()
+        return replace(bound, _default=default)
+
+    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
+        if self._default is None:
+            raise RuntimeError("Bind JointDeviation2 to a scene before evaluating it")
+        q = self._select(physical_state[self.entity, "joint_pos"])
+        penalty = (q - self._default).square()
+        return -self.weight * penalty.sum(dim=-1, keepdim=True)
+
+
+@dataclass(frozen=True)
+class ContactImpact:
+    """Penalize contact-force magnitude on selected bodies of a contact sensor."""
+
+    sensor: str
+    weight: float
+    entity: str = "robot"
+    body_names: str | Sequence[str] = field(default=".*", kw_only=True)
+    _indices: torch.Tensor | None = runtime_field()
+
+    @property
+    def range(self) -> tuple[float, float]:
+        return _weighted_range(-self.weight)
+
+    @property
+    def physical_fields(self) -> frozenset[tuple[str, str]]:
+        return frozenset({(self.sensor, "force_w")})
+
+    def _initialize(self, scene: "Scene") -> Self:
+        scene.resolve_physical_fields(self.physical_fields)
+        sensor = scene.sensors[self.sensor]
+        if sensor.config.entity != self.entity:
+            raise ValueError(
+                f"ContactImpact entity {self.entity!r} does not match sensor "
+                f"{self.sensor!r} entity {sensor.config.entity!r}"
+            )
+        slots, _ = sensor.find_bodies(self.body_names)
+        return replace(
+            self,
+            _indices=torch.tensor(slots, device=sensor.body_ids.device, dtype=torch.long),
+        )
+
+    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
+        if self._indices is None:
+            raise RuntimeError("Bind ContactImpact to a scene before evaluating it")
+        force = physical_state[self.sensor, "force_w"].index_select(-2, self._indices)
+        return -self.weight * force.norm(dim=-1).sum(dim=-1, keepdim=True)

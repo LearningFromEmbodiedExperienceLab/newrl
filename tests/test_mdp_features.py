@@ -14,9 +14,11 @@ from newrl.mdp.rewards import (
     ActionRate,
     BodyAngularVelocity2,
     BodyLinearVelocity2,
+    ContactImpact,
     FeetAirTime,
     FootSlip,
     JointAcc2,
+    JointDeviation2,
     JointEnergy1,
     JointVel2,
     TrackVelocity,
@@ -39,6 +41,36 @@ class MDPTests(unittest.TestCase):
         torch.testing.assert_close(ending(physical, state), torch.tensor([[False], [True]]))
         self.assertEqual(penalty.physical_fields, frozenset({("calves", "loaded")}))
         self.assertEqual(ending.physical_fields, penalty.physical_fields)
+
+    def test_contact_impact_sums_selected_force_magnitudes(self):
+        sensor = SimpleNamespace(
+            config=SimpleNamespace(entity="robot"),
+            body_names=("left_foot", "right_foot", "base"),
+            body_ids=torch.zeros(2, 3),
+            find_bodies=lambda names, preserve_order=False: (
+                [i for i, name in enumerate(("left_foot", "right_foot", "base"))
+                 if name != "base"] if names == ".*_foot" else [0, 1, 2],
+                None,
+            ),
+        )
+        scene = SimpleNamespace(
+            resolve_physical_fields=lambda _: None,
+            sensors={"feet": sensor},
+        )
+        physical = TensorDict({
+            "feet": {"force_w": torch.tensor([
+                [[3.0, 4.0, 0.0], [0.0, 0.0, 12.0], [100.0, 0.0, 0.0]],
+                [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [8.0, 0.0, 0.0]],
+            ])},
+        }, [2])
+        state = TensorDict({}, [2])
+        all_bodies = ContactImpact("feet", weight=0.5)._initialize(scene)
+        torch.testing.assert_close(all_bodies(physical, state), torch.tensor([[-58.5], [-4.0]]))
+        feet = ContactImpact("feet", weight=1.0, body_names=".*_foot")._initialize(scene)
+        torch.testing.assert_close(feet(physical, state), torch.tensor([[-17.0], [0.0]]))
+        self.assertEqual(feet.physical_fields, frozenset({("feet", "force_w")}))
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            ContactImpact("feet", entity="parcel", weight=1.0)._initialize(scene)
 
     def test_velocity_independent_resampling_and_replay(self):
         from newrl.mdp.velocity import VelocityMDP
@@ -327,11 +359,12 @@ class RewardRangeTests(unittest.TestCase):
         )
 
     def test_penalty_ranges_follow_weight_sign(self):
-        for penalty in (ActionRate, JointAcc2, JointEnergy1, JointVel2):
+        for penalty in (ActionRate, JointAcc2, JointEnergy1, JointVel2, JointDeviation2):
             self.assertEqual(penalty(weight=2.0).range, (-float("inf"), 0.0))
             self.assertEqual(penalty(weight=-2.0).range, (0.0, float("inf")))
             self.assertEqual(penalty(weight=0.0).range, (0.0, 0.0))
         self.assertEqual(FootSlip("feet", weight=2.0).range, (-float("inf"), 0.0))
+        self.assertEqual(ContactImpact("feet", weight=2.0).range, (-float("inf"), 0.0))
 
     def test_tracking_and_bound_air_time_ranges(self):
         velocity = BodyLinearVelocity("robot", "base")
@@ -389,6 +422,26 @@ class JointPenaltyTests(unittest.TestCase):
             physical, mdp_state
         )
         torch.testing.assert_close(hip_only, torch.tensor([[-0.5]]))
+
+        entity = RobotEntity(
+            joint_q_indices=torch.zeros(1, 2, dtype=torch.long),
+            joint_target_indices=None, body_indices=None, root_q_indices=None,
+            default_position=torch.tensor([[0.5, -1.0]]),
+            body_names=(),
+            joint_names=("robot/LF_HAA", "robot/LF_KFE"),
+            joint_qd_indices=torch.zeros(1, 2, dtype=torch.long),
+        )
+        deviation = JointDeviation2(weight=0.5)._initialize(
+            SimpleNamespace(entities={"robot": entity}, control_dt=0.02)
+        )
+        torch.testing.assert_close(
+            deviation(
+                TensorDict({"robot": {"joint_pos": torch.tensor([[1.5, -1.0]])}}, [1]),
+                mdp_state,
+            ),
+            torch.tensor([[-0.5]]),
+        )
+        self.assertEqual(deviation.physical_fields, frozenset({("robot", "joint_pos")}))
 
         acceleration_penalty = _bind_joints(JointAcc2(weight=1.0))(physical, mdp_state)
         # Squared change is 0 and 4. Evaluation must leave history unchanged.
