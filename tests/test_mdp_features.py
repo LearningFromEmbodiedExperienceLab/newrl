@@ -14,7 +14,7 @@ from newrl.mdp.rewards import (
     ActionRate,
     BodyAngularVelocity2,
     BodyLinearVelocity2,
-    ContactImpact,
+    SoftLanding,
     FeetAirTime,
     FootSlip,
     JointAcc2,
@@ -42,7 +42,7 @@ class MDPTests(unittest.TestCase):
         self.assertEqual(penalty.physical_fields, frozenset({("calves", "loaded")}))
         self.assertEqual(ending.physical_fields, penalty.physical_fields)
 
-    def test_contact_impact_sums_selected_force_magnitudes(self):
+    def test_soft_landing_penalizes_excess_over_threshold(self):
         sensor = SimpleNamespace(
             config=SimpleNamespace(entity="robot"),
             body_names=("left_foot", "right_foot", "base"),
@@ -64,13 +64,15 @@ class MDPTests(unittest.TestCase):
             ])},
         }, [2])
         state = TensorDict({}, [2])
-        all_bodies = ContactImpact("feet", weight=0.5)._initialize(scene)
+        all_bodies = SoftLanding("feet", weight=0.5, threshold=0.0)._initialize(scene)
         torch.testing.assert_close(all_bodies(physical, state), torch.tensor([[-58.5], [-4.0]]))
-        feet = ContactImpact("feet", weight=1.0, body_names=".*_foot")._initialize(scene)
+        feet = SoftLanding("feet", weight=1.0, threshold=0.0, body_names=".*_foot")._initialize(scene)
         torch.testing.assert_close(feet(physical, state), torch.tensor([[-17.0], [0.0]]))
+        excess = SoftLanding("feet", weight=1.0, threshold=10.0)._initialize(scene)
+        torch.testing.assert_close(excess(physical, state), torch.tensor([[-92.0], [0.0]]))
         self.assertEqual(feet.physical_fields, frozenset({("feet", "impact_force_w")}))
         with self.assertRaisesRegex(ValueError, "does not match"):
-            ContactImpact("feet", entity="parcel", weight=1.0)._initialize(scene)
+            SoftLanding("feet", entity="parcel", weight=1.0, threshold=0.0)._initialize(scene)
 
     def test_velocity_independent_resampling_and_replay(self):
         from newrl.mdp.velocity import VelocityMDP
@@ -364,7 +366,7 @@ class RewardRangeTests(unittest.TestCase):
             self.assertEqual(penalty(weight=-2.0).range, (0.0, float("inf")))
             self.assertEqual(penalty(weight=0.0).range, (0.0, 0.0))
         self.assertEqual(FootSlip("feet", weight=2.0).range, (-float("inf"), 0.0))
-        self.assertEqual(ContactImpact("feet", weight=2.0).range, (-float("inf"), 0.0))
+        self.assertEqual(SoftLanding("feet", weight=2.0, threshold=50.0).range, (-float("inf"), 0.0))
 
     def test_tracking_and_bound_air_time_ranges(self):
         velocity = BodyLinearVelocity("robot", "base")

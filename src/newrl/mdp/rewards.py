@@ -555,19 +555,25 @@ class JointDeviation2(_JointTerm):
 
 
 @dataclass(frozen=True)
-class ContactImpact:
-    """Penalize landing impulse, not stance load.
+class SoftLanding:
+    """Penalize touchdown force above a deadband, not stance load.
 
-    Reads ``impact_force_w`` (touchdown-substep force), not ``force_w``.
+    Reads ``impact_force_w``. Each body's excess over ``threshold`` (newtons)
+    is summed. Landings at or below the deadband cost nothing.
     The named sensor must track contact history (air time, first contact, or
     touchdown pose).
     """
 
     sensor: str
     weight: float
+    threshold: float
     entity: str = "robot"
     body_names: str | Sequence[str] = field(default=".*", kw_only=True)
     _indices: torch.Tensor | None = runtime_field()
+
+    def __post_init__(self) -> None:
+        if not isfinite(self.threshold) or self.threshold < 0:
+            raise ValueError("SoftLanding threshold must be finite and nonnegative")
 
     @property
     def range(self) -> tuple[float, float]:
@@ -582,7 +588,7 @@ class ContactImpact:
         sensor = scene.sensors[self.sensor]
         if sensor.config.entity != self.entity:
             raise ValueError(
-                f"ContactImpact entity {self.entity!r} does not match sensor "
+                f"SoftLanding entity {self.entity!r} does not match sensor "
                 f"{self.sensor!r} entity {sensor.config.entity!r}"
             )
         slots, _ = sensor.find_bodies(self.body_names)
@@ -593,6 +599,7 @@ class ContactImpact:
 
     def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
         if self._indices is None:
-            raise RuntimeError("Bind ContactImpact to a scene before evaluating it")
+            raise RuntimeError("Bind SoftLanding to a scene before evaluating it")
         force = physical_state[self.sensor, "impact_force_w"].index_select(-2, self._indices)
-        return -self.weight * force.norm(dim=-1).sum(dim=-1, keepdim=True)
+        excess = (force.norm(dim=-1) - self.threshold).relu()
+        return -self.weight * excess.sum(dim=-1, keepdim=True)
