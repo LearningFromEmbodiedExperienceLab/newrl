@@ -3,7 +3,8 @@
 import copy
 import math
 from time import perf_counter
-from newrl.algos.rollout import collect_rollout
+from newrl.algos.rollout import EpisodeStats, collect_rollout
+from newrl.algos.interfaces import CollectionStats
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -291,6 +292,7 @@ class SuperMimic(nn.Module):
         self.opt_critic = build_optimizer(self.critics, lr=config.critic_lr, kind=config.critic_optim, capturable=capture_policy)
         # Replay world count is bound on first collection, not to imagination batch size.
         self.replay = None
+        self.episode_stats = EpisodeStats()
         self.wm_steps = self.policy_steps = 0
         if config.compile_world_model and self.device.type == 'cuda':
             self.wm.predict = torch.compile(self.wm.predict, fullgraph=True, dynamic=False,
@@ -352,22 +354,21 @@ class SuperMimic(nn.Module):
         return tensordict
 
     @torch.no_grad()
-    def warmup(self, env: "StatefulEnvironment", carry: TensorDict) -> tuple[TensorDict, TensorDict]:
+    def warmup(self, env: "StatefulEnvironment", carry: TensorDict) -> tuple[TensorDict, CollectionStats]:
         self.return_norm.returns.zero_()
-        return self.collect(env, self.config.warmup_steps, carry)
+        return self._collect(env, self.config.warmup_steps, carry)
 
     @torch.no_grad()
-    def collect(self, env: "StatefulEnvironment", steps: int, carry: TensorDict) -> tuple[TensorDict, TensorDict]:
+    def collect(self, env: "StatefulEnvironment", carry: TensorDict) -> tuple[TensorDict, CollectionStats]:
+        return self._collect(env, self.config.update_every, carry)
+
+    def _collect(self, env: "StatefulEnvironment", steps: int, carry: TensorDict) -> tuple[TensorDict, CollectionStats]:
         if self.replay is None:
             self.replay = ReplayBuffer(self.config.buffer_steps, env.num_envs, self.device)
-        batch, carry = collect_rollout(env, self, steps, carry)
-        if self.config.normalize_reward:
-            raw = aggregate_reward(batch)
-            self.return_norm.update(raw, batch["next", "done"])
-        return batch, carry
+        return collect_rollout(env, self, steps, carry, self.episode_stats)
 
     @torch.no_grad()
-    def record(self, transition: TensorDict) -> TensorDict:
+    def record(self, transition: TensorDict) -> None:
         state = self.representation.encode(transition["physical_state"])
         action = transition["action"]
         self.wm.update_normalization(state, action, transition["physical_state"], transition["mdp_state"])
@@ -383,9 +384,10 @@ class SuperMimic(nn.Module):
                 **{key: successor[key] for key in ("done", "terminated", "truncated")},
             }, transition.batch_size),
         }, transition.batch_size))
-        return transition.select(("mdp_state", "episode_step"), *(("next", key) for key in ("reward", "terminated", "done", "termination_terms", "truncation_terms")))
+        if self.config.normalize_reward:
+            self.return_norm.update(reward.unsqueeze(1), successor["done"].unsqueeze(1))
 
-    def train_op(self, batch: TensorDict) -> dict[str, float]:
+    def train_op(self) -> dict[str, float]:
         start = perf_counter()
         metrics = self.update_world_model()
         model_end = perf_counter()

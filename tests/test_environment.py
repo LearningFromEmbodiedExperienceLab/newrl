@@ -151,7 +151,7 @@ class EnvironmentTests(unittest.TestCase):
                     self.assertEqual(mask, [3, 7, 11, 15])
                     action = torch.zeros(2, env.action_dim, device=env.device)
                     action[:, mask] = 0.5
-                    env.step(TensorDict({"action": action}, action.shape[:-1]))
+                    env.step_(TensorDict({"action": action}, action.shape[:-1]))["next"]
                     target = wp.to_torch(env.control.joint_target_qd)[entity.joint_qd_indices]
                     torch.testing.assert_close(target[:, mask], torch.full_like(target[:, mask], 5.0))
                     self.assertGreater(
@@ -201,7 +201,7 @@ class EnvironmentTests(unittest.TestCase):
                 self.assertEqual(env.scene.actions.slices, {"position": slice(0, 1), "velocity": slice(1, 2)})
                 self.assertEqual(env.scene.action_symmetry_transform().signs.tolist(), [-1, -1])
                 action = torch.tensor([[0.2, 0.25], [0.4, 0.5]], device=env.device)
-                transition = env.step(TensorDict({"action": action}, [2]))
+                transition = env.step_(TensorDict({"action": action}, [2]))["next"]
                 entity = env.scene.robots["robot"]
                 q = wp.to_torch(env.control.joint_target_q)[entity.joint_target_indices]
                 qd = wp.to_torch(env.control.joint_target_qd)[entity.joint_qd_indices]
@@ -250,7 +250,7 @@ class EnvironmentTests(unittest.TestCase):
             for _ in range(cfg.substeps):
                 v = v + cfg.sim_dt * (400.0 * (target - q) - 32.0 * v)
                 q = q + cfg.sim_dt * v
-            expected = env.step(inputs)
+            expected = env.step_(inputs)["next"]
             sim, mdp, actual = stateless.step(sim, mdp, inputs)
             torch.testing.assert_close(actual, expected)
             state, _ = env.snapshot()
@@ -275,7 +275,7 @@ class EnvironmentTests(unittest.TestCase):
             torch.testing.assert_close(partial[key], stateless_partial[key])
 
         env.restore(initial, initial_mdp)
-        expected = env.step(inputs)
+        expected = env.step_(inputs)["next"]
         replay, _, actual = stateless.step(initial, initial_mdp, inputs)
         torch.testing.assert_close(actual, expected)
         state, _ = env.snapshot()
@@ -309,7 +309,7 @@ class EnvironmentTests(unittest.TestCase):
             action = torch.full((2, env.action_dim), magnitude, device=env.device)
             inputs = TensorDict({"action": action}, [2])
             next_sim, next_mdp, transition = stateless.step(sim, mdp, inputs)
-            torch.testing.assert_close(env.step(inputs), transition)
+            torch.testing.assert_close(env.step_(inputs)["next"], transition)
             for columns, alpha, position, rate, _, target_indices in cases:
                 q, v = sim[position], sim[rate]
                 for _ in range(cfg.substeps):
@@ -382,7 +382,7 @@ class EnvironmentTests(unittest.TestCase):
                 q = q + 0.25 * (desired_q - q)
                 v = v + 0.25 * (desired_v - v)
                 right = right + 0.25 * (desired_right - right)
-            env.step(TensorDict({"action": action}, [2]))
+            env.step_(TensorDict({"action": action}, [2]))["next"]
         sim, _ = env.snapshot()
         torch.testing.assert_close(sim[q_key], q)
         torch.testing.assert_close(sim[v_key], v)
@@ -426,7 +426,7 @@ class EnvironmentTests(unittest.TestCase):
                 env.mdp_state["command_steps_left"][:] = 2
                 action = torch.linspace(-0.2, 0.15, env.action_dim, device=env.device)
                 mirror_action = env.scene.action_symmetry_transform().to(env.device)
-                transition = env.step(TensorDict({"action": torch.stack((action, mirror_action(action)))}, [2]))
+                transition = env.step_(TensorDict({"action": torch.stack((action, mirror_action(action)))}, [2]))["next"]
 
                 for name, values in transition["observation"].items():
                     with self.subTest(observation=name):
@@ -490,7 +490,7 @@ class EnvironmentTests(unittest.TestCase):
                 seen = torch.zeros((2, 4), dtype=torch.bool, device=env.device)
                 for _ in range(30):
                     sim, mdp, transition = env.step(sim, mdp, inputs)
-                    actual = stateful.step(inputs)
+                    actual = stateful.step_(inputs)["next"]
                     torch.testing.assert_close(actual, transition, atol=2e-3, rtol=2e-3)
                     seen |= transition["physical_state", "feet_ground", "first_contact"]
                 self.assertTrue(seen.any(dim=-1).all())
@@ -790,7 +790,7 @@ class EnvironmentTests(unittest.TestCase):
         )
         for step in range(40):
             action = 0.1 * (phase + 0.17 * step).sin()
-            actual = stateful.step(TensorDict({"action": action}, action.shape[:-1]))
+            actual = stateful.step_(TensorDict({"action": action}, action.shape[:-1]))["next"]
             sim, mdp, expected = stateless.step(
                 sim, mdp, TensorDict({"action": action}, batch_size=[3])
             )
@@ -904,7 +904,7 @@ class EnvironmentTests(unittest.TestCase):
         )
         self.assertEqual(initial["mdp_state", "episode_step"].shape, (2, 1))
         action = torch.zeros((2, env.action_dim), device=env.device)
-        transition = env.step(TensorDict({"action": action}, action.shape[:-1]))
+        transition = env.step_(TensorDict({"action": action}, action.shape[:-1]))["next"]
         self.assertTrue(transition["done"].all())
         self.assertEqual(env.mdp_state["episode_step"].tolist(), [[1], [1]])
         self.assertEqual(transition["mdp_state", "episode_step"].tolist(), [[1], [1]])
@@ -953,7 +953,7 @@ class EnvironmentTests(unittest.TestCase):
         self.assertEqual(set(first["robot"].keys()), {"joint_pos"})
         saved = first.clone()
         action = torch.full((2, env.action_dim), 0.1, device=env.device)
-        result = env.step(TensorDict({"action": action}, action.shape[:-1]))
+        result = env.step_(TensorDict({"action": action}, action.shape[:-1]))["next"]
         self.assertEqual(set(result["physical_state", "robot"].keys()), {"joint_pos"})
         torch.testing.assert_close(first, saved, atol=0, rtol=0)
         cfg.output_physical_fields = (("robot", "body_pose_w"),)
@@ -996,4 +996,4 @@ class EnvironmentTests(unittest.TestCase):
         self.assertNotIn(("robot", "projected_gravity"), env.scene.physical_read_plan.dependencies)
         self.assertIn("undeclared: reward/custom/term", repr(env.scene.physical_read_plan))
         self.assertNotIn("physical_state", env.reset())
-        env.step(TensorDict({"action": torch.zeros((1, env.action_dim), device=env.device)}, [1]))
+        env.step_(TensorDict({"action": torch.zeros((1, env.action_dim), device=env.device)}, [1]))["next"]

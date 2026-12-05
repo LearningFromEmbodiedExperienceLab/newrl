@@ -51,7 +51,8 @@ class GenPOTests(unittest.TestCase):
                 {
                     "policy_observation": obs,
                     "critic_observation": obs,
-                    ("next", "critic_observation"): obs,
+                    "value": torch.zeros(2, 2, 1),
+                    ("next", "value"): torch.zeros(2, 2, 1),
                     "action": action,
                     "flow_hist": history,
                     "action_log_prob": log_prob - log_ratio,
@@ -61,7 +62,7 @@ class GenPOTests(unittest.TestCase):
                 },
                 batch_size=[2, 2],
             )
-            metrics = policy.train_op(batch)
+            metrics = policy._train_batch(batch)
             self.assertAlmostEqual(metrics["actor/aug_kl"], -log_ratio, places=5)
             for group, expected in zip(
                 groups, (actor_lr, cfg.lr, actor_lr, cfg.lr), strict=True

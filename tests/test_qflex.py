@@ -323,7 +323,7 @@ class QflexEnvironmentTests(unittest.TestCase):
         for mode in ("gaussian", "ascent"):
             other = replace(cfg, exploration=mode).build(env)
             batch, _ = other.warmup(env, carry)
-            metrics = other.train_op(batch)
+            metrics = other.train_op()
             self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in metrics.values()))
 
     def test_rollout_prior_update_and_checkpoint(self):
@@ -335,8 +335,9 @@ class QflexEnvironmentTests(unittest.TestCase):
                           flow_hidden=(32,), flow_steps=3, ascent_steps=3)
         env = StatefulEnvironment(AS2WLocomotion(num_envs=2, substeps=3, graph_capture=True))
         agent = cfg.build(env)
-        batch, carry = agent.warmup(env, env.reset())
-        metrics = agent.train_op(batch)
+        carry, stats = agent.warmup(env, env.reset())
+        batch = agent.replay.storage[:agent.replay.filled].transpose(0, 1)
+        metrics = agent.train_op()
         self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in metrics.values()))
         self.assertTrue({"actor/entropy", "critic/value_mean", "reward/scale", "flow/loss",
                          "explore/flow_gain", "explore/ascent_gain", "explore/noise_cost",
@@ -346,16 +347,16 @@ class QflexEnvironmentTests(unittest.TestCase):
             path = Path(directory) / "prior.pt"
             torch.save({"version": 1, "transitions": batch.to_dict()}, path)
             mixed = replace(cfg, prior_data=str(path)).build(env)
-            other, carry = mixed.warmup(env, carry)
-            metrics = mixed.train_op(other)
+            carry, _ = mixed.warmup(env, carry)
+            metrics = mixed.train_op()
             self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in metrics.values()))
             self.assertIn("prior/online_advantage", metrics)
         restored = cfg.build(env)
         restored.load_training_state_dict(agent.training_state_dict())
         torch.testing.assert_close(agent.eval().act(carry.clone(), deterministic=True)["action"],
                                    restored.eval().act(carry.clone(), deterministic=True)["action"])
-        batch, _ = agent.collect(env, 2, carry)
-        self.assertEqual(batch.batch_size, torch.Size([2, 2]))
+        _, stats = agent.collect(env, carry)
+        self.assertEqual(stats.frames, 2 * cfg.update_every)
 
 
 if __name__ == "__main__":

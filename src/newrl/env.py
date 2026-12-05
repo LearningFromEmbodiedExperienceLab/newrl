@@ -459,12 +459,18 @@ class StatefulEnvironment(_EnvironmentCore):
             return transition
 
     @torch.no_grad()
-    def step(self, sim_inputs: TensorDict) -> TensorDict:
+    def step_(self, step_inputs: TensorDict) -> TensorDict:
+        """Advance physics and attach the true successor to the input transition."""
         if self.mdp_state is None:
             raise RuntimeError("Call reset() before the first step")
         with self._stream():
-            self.mdp_state, transition = self._step(sim_inputs, self.mdp_state)
-            return transition
+            self.mdp_state, result = self._step(step_inputs, self.mdp_state)
+            if "next" in step_inputs:
+                successor = step_inputs["next"].copy()
+                successor.update(result)
+                result = successor
+            step_inputs["next"] = result
+            return step_inputs
 
     @torch.no_grad()
     def snapshot(self) -> tuple[TensorDict, TensorDict]:

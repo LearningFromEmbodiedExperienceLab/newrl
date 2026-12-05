@@ -51,7 +51,7 @@ def time_steps(env, initial, inputs, count, profiler=None):
     env.profiler = profiler
     start = perf_counter()
     for step in range(count):
-        env.step(inputs[step % len(inputs)])
+        env.step_(inputs[step % len(inputs)].copy())
     torch.cuda.synchronize(env.device)
     elapsed = (perf_counter() - start) / count
     env.profiler = None
@@ -81,7 +81,7 @@ def contact_diagnostics(env, initial, inputs, steps):
     totals: dict[str, list[float]] = {}
     rows, iterations, overflow, use_bvh, active = [], [], 0, [], []
     for step in range(steps):
-        env.step(inputs[step % len(inputs)])
+        env.step_(inputs[step % len(inputs)].copy())
         if data is not None:
             nefc = wp.to_torch(data.nefc).float()
             rows.append(nefc)

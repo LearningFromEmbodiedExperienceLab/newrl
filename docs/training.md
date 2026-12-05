@@ -76,7 +76,10 @@ fusion). Listed groups the task does not define are skipped, so blind tasks are
 unchanged.
 
 Rollouts store spatial groups once, raw and in their compact dtypes, under
-`extero/<group>` (and `next/extero/<group>` for the critic). Policy-side spatial
+`extero/<group>`. PPO computes decision and successor values with frozen
+critic statistics during collection, retaining scalar predictions for GAE.
+The update refreshes critic statistics from decision observations and reports
+policy gain and explained variance from the final epoch minibatches. Policy-side spatial
 statistics stay frozen while acting and during the update, and refresh from the
 batch only afterwards, so the first PPO ratio is exactly one. Critic-side
 statistics refresh at the start of the update, like the critic's vector

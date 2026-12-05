@@ -299,7 +299,7 @@ class CollisionPresetTests(unittest.TestCase):
         env.reset()
         action = torch.zeros(1, env.action_dim, device=env.device)
         from tensordict import TensorDict
-        env.step(TensorDict({"action": action}, [1]))
+        env.step_(TensorDict({"action": action}, [1]))["next"]
 
     def test_solver_contact_gap(self):
         from dataclasses import replace
@@ -339,7 +339,7 @@ class CollisionPresetTests(unittest.TestCase):
         )
         self.assertTrue(np.allclose(env.model.shape_gap.numpy(), 0.015))
         env.reset()
-        env.step(TensorDict({"action": torch.zeros(1, env.action_dim, device=env.device)}, [1]))
+        env.step_(TensorDict({"action": torch.zeros(1, env.action_dim, device=env.device)}, [1]))["next"]
         for bad in (
             {"contact_speculative_scale": -1.0}, {"contact_gap_gate": float("inf")},
             {"contact_friction_gap_max": float("nan")},

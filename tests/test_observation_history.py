@@ -109,7 +109,7 @@ class ObservationHistoryTests(unittest.TestCase):
                                    torch.cat([memory[key].flatten(1) for key in live.mdp._observation_history], -1))
         for _ in range(4):
             inputs = TensorDict({"action": torch.randn(2, live.action_dim, device=live.device) * .1}, [2])
-            expected = live.step(inputs)
+            expected = live.step_(inputs)["next"]
             sim, memory, actual = branch.step(sim, memory, inputs)
             torch.testing.assert_close(actual, expected, atol=2e-4, rtol=2e-4)
         _, replay_memory, replay = branch.step(*original, inputs)

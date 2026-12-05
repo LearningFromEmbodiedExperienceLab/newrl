@@ -194,7 +194,7 @@ class HikingTrackTests(unittest.TestCase):
         env.reset()
         inputs = TensorDict({"action": torch.zeros((1, env.action_dim), device=env.device)}, [1])
         for _ in range(40):
-            transition = env.step(inputs)
+            transition = env.step_(inputs)["next"]
         height = transition["physical_state", "sphere", "body_pose_w"][0, 0, 2].item()
         self.assertAlmostEqual(height, ground + radius, delta=0.02)
 

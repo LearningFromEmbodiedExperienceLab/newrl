@@ -17,14 +17,13 @@ from newrl.algos.interfaces import TrainingConfig, Learner
 from newrl.commands import with_used_observations
 from newrl.configs import EnvironmentConfig
 from newrl.env import StatefulEnvironment
-from newrl.mdp.base import RewardGroup
 from newrl.projects import load_projects
 from newrl.utils.config import dump, main
 from newrl.utils.logging import RunLogger, WandbConfig
 from newrl.utils.nan_guard import check_metrics_finite, check_module_finite
 from newrl.utils.status import StatusBoard, format_count, format_rate, gpu_memory_row, quiet_simulator_logs
 from newrl.utils.memory import CudaMemoryProfiler, replay_bytes, write_memory_chart
-from newrl.utils.distributed import broadcast_module, max_times, rank, reduce_sum, training_process, world_size
+from newrl.utils.distributed import broadcast_module, max_times, rank, training_process, world_size
 
 TRAIN_OUTPUT_DIR = Path("outputs_train")
 
@@ -122,65 +121,6 @@ def _save_checkpoint(
     finally:
         temporary.unlink(missing_ok=True)
     return destination
-
-
-class EpisodeStats:
-    """Carry episode returns across rollouts and report causes for completed episodes."""
-
-    def __init__(self, reward_groups: dict[str, RewardGroup]) -> None:
-        self.reward_groups = reward_groups
-        self.returns: torch.Tensor | None = None
-        self.completed_episodes = 0
-
-    def update(self, batch: TensorDict) -> dict[str, float | int]:
-        groups, done = batch["next", "reward"], batch["next", "done"]
-        names = tuple(groups.keys())
-        group_totals = [groups[name].sum(dim=-1, keepdim=True) for name in names]
-        reward = (
-            torch.cat(group_totals, dim=-1)
-            if group_totals
-            else done.new_zeros((*batch.batch_size, 0), dtype=torch.float32)
-        )
-        if self.returns is None:
-            self.returns = reward.new_zeros((batch.batch_size[0], len(names)))
-        completed_returns = torch.zeros_like(reward)
-        for step in range(batch.batch_size[1]):
-            self.returns.add_(reward[:, step])
-            completed_returns[:, step] = self.returns
-            self.returns.masked_fill_(done[:, step], 0)
-
-        completed = int(reduce_sum(done.sum()))
-        self.completed_episodes += completed
-        metrics = {
-            "train/episodes": self.completed_episodes,
-            "train/reward_mean": float(reduce_sum(reward.sum()) / (batch.numel() * world_size())),
-        }
-        if completed:
-            # The batch carries the step count from before the action.
-            lengths = batch["mdp_state", "episode_step"][done] + 1
-            returns = completed_returns[done.squeeze(-1)]
-            metrics.update(
-                {
-                    "train/episode_len": float(reduce_sum(lengths.float().sum()) / completed),
-                    "train/return": float(reduce_sum(returns.sum()) / completed),
-                    "train/termination_rate": float(
-                        reduce_sum(batch["next", "terminated"][done].float().sum()) / completed
-                    ),
-                }
-            )
-            for name, mean in zip(names, (reduce_sum(returns.sum(dim=0)) / completed).tolist(), strict=True):
-                metrics[f"train/return/{name}"] = mean
-            for kind in ("termination", "truncation"):
-                terms = batch.get(("next", f"{kind}_terms"))
-                if terms is not None:
-                    for name, flags in terms.items():
-                        count = int(reduce_sum((flags & done).sum()))
-                        metrics[f"train/{kind}/{name}"] = count / completed
-        for name in names:
-            means = (reduce_sum(groups[name].sum(dim=(0, 1))) / (batch.numel() * world_size())).tolist()
-            for term, mean in zip(self.reward_groups[name].keys, means, strict=True):
-                metrics[f"train/reward_terms/{name}/{term}"] = mean
-        return metrics
 
 
 @main(TrainConfig)
@@ -285,7 +225,6 @@ def _train(cfg: TrainConfig) -> None:
     if cfg.compile_policy:
         policy.act = torch.compile(policy.act, fullgraph=True)
     carry = env.reset()
-    episode_stats = EpisodeStats(env.mdp.rewards)
     logger = _make_logger(cfg, run_id=run_id) if primary else None
     if logger is not None and logger.name is not None:
         title = f"{logger.name}-ETA:"
@@ -305,9 +244,8 @@ def _train(cfg: TrainConfig) -> None:
         # Optional warmup phase
         warmup = getattr(policy, "warmup", None)
         if warmup is not None:
-            batch, carry = warmup(env, carry)
-            frames += batch.numel() * world_size()
-            episode_stats.update(batch)
+            carry, stats = warmup(env, carry)
+            frames += stats.frames
 
         loop_start = perf_counter()
         for iteration in range(cfg.iterations):
@@ -319,18 +257,18 @@ def _train(cfg: TrainConfig) -> None:
             if sample_memory:
                 profiler.begin_phase()
             iteration_start = perf_counter()
-            batch, carry = policy.collect(env, cfg.algo.update_every, carry)
+            carry, stats = policy.collect(env, carry)
             if env.device.type == "cuda":
                 torch.cuda.synchronize(env.device)
             rollout_time = perf_counter() - iteration_start
             if sample_memory:
                 memory_metrics.update(profiler.end_phase("rollout"))
-                memory_metrics.update(profiler.rollout(batch, carry))
-            metrics = episode_stats.update(batch)
+                memory_metrics.update(profiler.rollout(policy, carry))
+            metrics = dict(stats.metrics)
             if sample_memory:
                 profiler.begin_phase()
             training_start = perf_counter()
-            update_metrics = policy.train_op(batch)
+            update_metrics = policy.train_op()
             if cfg.nan_guard:
                 check_metrics_finite(update_metrics, f"learner update metrics (iteration {iteration})")
                 check_module_finite(policy, f"learner state after update (iteration {iteration})")
@@ -347,7 +285,7 @@ def _train(cfg: TrainConfig) -> None:
             rollout_time, training_time, iteration_time = max_times(
                 (rollout_time, training_end - training_start, training_end - iteration_start), env.device
             )
-            rollout_frames = batch.numel() * world_size()
+            rollout_frames = stats.frames
             if (replay := replay_bytes(policy)) is not None:
                 metrics["performance/replay_mib"] = replay / 2**20
             metrics.update(

@@ -61,7 +61,7 @@ class ObjectTests(unittest.TestCase):
         inputs = TensorDict({"action": torch.zeros(env.num_envs, env.action_dim, device=env.device)},
                             batch_size=[env.num_envs])
         for _ in range(50):
-            step = env.step(inputs)
+            step = env.step_(inputs)["next"]
             self.assertEqual(list(step["reward"].keys()), ["survival"])
             reward = step["reward", "survival"]
             torch.testing.assert_close(reward, torch.ones(env.num_envs, 1, device=env.device))

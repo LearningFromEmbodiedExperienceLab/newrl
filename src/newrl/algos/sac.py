@@ -19,7 +19,8 @@ from newrl.algos.common.optimizer import build_optimizer
 from newrl.algos.common.policy_evaluation import (
     CRITIC_AGGREGATIONS, CriticAggregation, aggregate_critics, n_step_return,
 )
-from newrl.algos.rollout import collect_rollout
+from newrl.algos.interfaces import CollectionStats
+from newrl.algos.rollout import EpisodeStats, collect_rollout
 from newrl.algos.common.replay import ReplayBuffer, sample_replay_batches, sample_replay_mix
 from newrl.utils.config import cs
 from newrl.utils.distributed import average_gradients
@@ -267,6 +268,7 @@ class SAC(nn.Module):
         )
         self.entropy_scale = 1 / math.sqrt(action_dim)
         self.replay = None
+        self.episode_stats = EpisodeStats()
         self.prior = None
         self._use_bf16 = cfg.amp == "bf16" and self.device.type == "cuda"
         compile_opts = {"triton.cudagraphs": False}
@@ -313,7 +315,10 @@ class SAC(nn.Module):
         return tensordict
 
     @torch.no_grad()
-    def collect(self, env: "StatefulEnvironment", steps: int, carry: TensorDict) -> tuple[TensorDict, TensorDict]:
+    def collect(self, env: "StatefulEnvironment", carry: TensorDict) -> tuple[TensorDict, CollectionStats]:
+        return self._collect(env, self.cfg.update_every, carry)
+
+    def _collect(self, env: "StatefulEnvironment", steps: int, carry: TensorDict) -> tuple[TensorDict, CollectionStats]:
         if self.replay is None:
             self.replay = ReplayBuffer(self.cfg.buffer_steps, self.num_envs, self.device)
             if self.cfg.prior_data is not None:
@@ -337,26 +342,32 @@ class SAC(nn.Module):
                     ], -1),
                 )
                 self.prior.to(self.device)
-        batch, carry = collect_rollout(env, self, steps, carry)
-        self.policy_norm.update(stack_groups(batch["observation"], self.cfg.policy_obs_keys), distributed=True)
-        self.critic_norm.update(stack_groups(batch["observation"], self.cfg.critic_obs_keys), distributed=True)
-        if self.cfg.normalize_reward:
-            reward = torch.cat([
-                batch["next", "reward", name].sum(-1, keepdim=True) for name in self.reward_groups
-            ], -1)
-            self.return_norm.update(reward, batch["next", "done"], distributed=True)
-        return batch, carry
+        self._observation_moments = [norm.sum.new_zeros((2, *norm.sum.shape))
+                                     for norm in (self.policy_norm, self.critic_norm)]
+        carry, stats = collect_rollout(env, self, steps, carry, self.episode_stats)
+        for norm, moments in zip((self.policy_norm, self.critic_norm), self._observation_moments, strict=True):
+            norm.sum.mul_(norm.decay).add_(moments[0])
+            norm.sum_sq.mul_(norm.decay).add_(moments[1])
+            norm.count.mul_(norm.decay).add_(steps * env.num_envs)
+        return carry, stats
 
-    def warmup(self, env: "StatefulEnvironment", carry: TensorDict) -> tuple[TensorDict, TensorDict]:
-        return self.collect(env, max(self.cfg.warmup_steps, self.cfg.n_steps), carry)
+    def warmup(self, env: "StatefulEnvironment", carry: TensorDict) -> tuple[TensorDict, CollectionStats]:
+        return self._collect(env, max(self.cfg.warmup_steps, self.cfg.n_steps), carry)
 
     @torch.no_grad()
-    def record(self, transition: TensorDict) -> TensorDict:
+    def record(self, transition: TensorDict) -> None:
         self.replay.add(transition.select(
             "observation", "action", ("mdp_state", "episode_step"),
             ("next", "observation"), ("next", "reward"), ("next", "terminated"), ("next", "done"),
         ))
-        return transition.exclude("physical_state", ("next", "physical_state"))
+        for keys, moments in zip((self.cfg.policy_obs_keys, self.cfg.critic_obs_keys), self._observation_moments, strict=True):
+            values = stack_groups(transition["observation"], keys).float()
+            moments[0].add_(values.sum(0))
+            moments[1].add_(values.square().sum(0))
+        if self.cfg.normalize_reward:
+            reward = torch.cat([transition["next", "reward", name].sum(-1, keepdim=True)
+                                for name in self.reward_groups], -1)
+            self.return_norm.update(reward.unsqueeze(1), transition["next", "done"].unsqueeze(1))
 
     def _update(
         self,
@@ -598,7 +609,7 @@ class SAC(nn.Module):
                            "actor/grad_norm": actor_grad,
                            "action": action}, batch_size=[])
 
-    def train_op(self, batch: TensorDict) -> dict[str, float]:
+    def train_op(self) -> dict[str, float]:
         cfg = self.cfg
         updates = cfg.update_every * cfg.utd_ratio
         critic_batches, critic_online = sample_replay_batches(

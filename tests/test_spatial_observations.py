@@ -159,7 +159,9 @@ def _ppo_batch(learner, steps=4, worlds=6, shape=(2, 5, 7)):
     def observation():
         return TensorDict({"state": torch.randn(worlds, 2), "extero": torch.randn(worlds, *shape).half()}, [worlds])
 
-    rows, current = [], observation()
+    from newrl.algos.common.replay import ReplayBuffer
+    learner.rollout = ReplayBuffer(steps, worlds, learner.device)
+    current = observation()
     for _ in range(steps):
         row = learner.act(TensorDict({"observation": current}, [worlds]))
         successor = observation()
@@ -169,9 +171,9 @@ def _ppo_batch(learner, steps=4, worlds=6, shape=(2, 5, 7)):
             "terminated": torch.zeros(worlds, 1, dtype=torch.bool),
             "done": torch.zeros(worlds, 1, dtype=torch.bool),
         }, [worlds])
-        rows.append(learner.record(row))
+        learner.record(row)
         current = successor
-    return torch.stack(rows, dim=1)
+    return learner.rollout.storage.transpose(0, 1)
 
 
 class PPOExteroTests(unittest.TestCase):
@@ -190,12 +192,13 @@ class PPOExteroTests(unittest.TestCase):
         # Acting reads frozen spatial statistics.
         torch.testing.assert_close(learner.policy_extero.norms["extero"].count, count)
         self.assertEqual(batch["extero", "extero"].dtype, torch.float16)
-        self.assertIn(("next", "extero", "extero"), batch.keys(True, True))
+        self.assertNotIn(("next", "extero", "extero"), batch.keys(True, True))
+        self.assertIn(("next", "value"), batch.keys(True, True))
         # The update recomputes exactly the act-time log probabilities: the first ratio is one.
         with torch.no_grad():
             features = learner.policy_extero.fuse(batch["policy_observation"], batch["extero"])
             torch.testing.assert_close(learner.actor.log_prob(features, batch["action"]), batch["action_log_prob"])
-        metrics = learner.train_op(batch)
+        metrics = learner._train_batch(batch)
         self.assertTrue(all(torch.isfinite(torch.tensor(value)) for value in metrics.values()))
         self.assertGreater(learner.policy_extero.norms["extero"].count.item(), count.item())
         self.assertGreater(learner.critic_extero.norms["extero"].count.item(), 0)
@@ -208,7 +211,7 @@ class PPOExteroTests(unittest.TestCase):
         learner = PPOSymAug(self.config(PPOSymAugConfig), policy_dim=2, critic_dim=2, action_dim=2,
                             policy_extero=shapes, critic_extero=shapes, observation_mirror=mirror,
                             action_mirror=action_mirror, extero_mirrors={"extero": width})
-        metrics = learner.train_op(_ppo_batch(learner))
+        metrics = learner._train_batch(_ppo_batch(learner))
         self.assertTrue(torch.isfinite(torch.tensor(metrics["actor/symmetry_loss"])))
         with self.assertRaisesRegex(ValueError, "width reflection"):
             PPOSymAug(self.config(PPOSymAugConfig), policy_dim=2, critic_dim=2, action_dim=2,

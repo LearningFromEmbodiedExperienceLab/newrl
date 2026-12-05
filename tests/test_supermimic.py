@@ -251,13 +251,13 @@ class RepresentationTests(unittest.TestCase):
         env = SimpleNamespace(device=torch.device('cpu'), mdp=SimpleNamespace(rewards={}),
                               reset=lambda: carry, describe=lambda: 'test environment')
         # EpisodeStats always reports the mean step reward; the status board reads it.
-        stats = Mock(); stats.update.return_value = {'train/reward_mean': 0.0}
+        from newrl.algos.interfaces import CollectionStats
+        stats = CollectionStats(4, {'train/reward_mean': 0.0})
         with ExitStack() as stack:
             construct = stack.enter_context(patch.object(module, 'StatefulEnvironment', return_value=env))
             logger = stack.enter_context(patch.object(module, '_make_logger'))
             save = stack.enter_context(patch.object(module, '_save_checkpoint', return_value=Path('/tmp/test-checkpoint.pt')))
-            stack.enter_context(patch.object(module, 'EpisodeStats', return_value=stats))
-            policy.collect.return_value = (batch, carry)
+            policy.collect.return_value = (carry, stats)
             policy.warmup = None
             stack.enter_context(patch.object(module, 'setproctitle'))
             stack.enter_context(redirect_stdout(StringIO()))

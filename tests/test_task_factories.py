@@ -81,5 +81,5 @@ class TaskFactoryTests(unittest.TestCase):
         self.assertEqual(terms["joint_pos"].shape, torch.Size((4, env.action_dim)))
         self.assertEqual(terms["joint_vel"].shape, torch.Size((4, env.action_dim)))
         self.assertEqual(output["observation", "proprio"].shape[-1], env.mdp.observations["proprio"].shape.numel())
-        successor = env.step(TensorDict({"action": torch.zeros(2, env.action_dim, device=env.device)}, [2]))
+        successor = env.step_(TensorDict({"action": torch.zeros(2, env.action_dim, device=env.device)}, [2]))["next"]
         self.assertTrue(torch.isfinite(successor["observation", "proprio"]).all())

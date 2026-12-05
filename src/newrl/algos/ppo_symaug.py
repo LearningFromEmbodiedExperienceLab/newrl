@@ -14,13 +14,17 @@ from tensordict import TensorDict
 from torch import nn
 from torch.nn import functional as F
 
+from newrl.algos.interfaces import CollectionStats
+from .common.replay import ReplayBuffer
 from .common.batch import (
     ACTION,
     ACTION_LOG_PROB,
     BATCH_KEYS,
     CRITIC_OBSERVATION,
     DONE,
-    NEXT_CRITIC_OBSERVATION,
+    NEXT_VALUE,
+    VALUE,
+    record_values,
     POLICY_OBSERVATION,
     TERMINATED,
     aggregate_reward,
@@ -37,7 +41,7 @@ from .common.optimizer import build_optimizer
 from .common.policy_evaluation import clip_bounds, generalized_advantage
 from newrl.utils.config import cs  # noqa: E402
 from newrl.utils.profiling import StageProfiler
-from newrl.algos.rollout import collect_rollout
+from newrl.algos.rollout import EpisodeStats, collect_rollout
 from newrl.utils.distributed import average_gradients, average_metrics, world_size
 from newrl.utils.symmetry import SymmetryTransform
 
@@ -176,6 +180,8 @@ class PPOSymAug(nn.Module):
     ) -> None:
         super().__init__()
         self.cfg = cfg
+        self.rollout: ReplayBuffer | None = None
+        self.episode_stats = EpisodeStats()
         self.observation_mirror = observation_mirror
         self.action_mirror = action_mirror
         activation = _ACTIVATIONS[cfg.activation]
@@ -266,25 +272,33 @@ class PPOSymAug(nn.Module):
         )
         return tensordict
 
-    def collect(self, env: "StatefulEnvironment", steps: int, carry: TensorDict) -> tuple[TensorDict, TensorDict]:
+    def collect(self, env: "StatefulEnvironment", carry: TensorDict) -> tuple[TensorDict, CollectionStats]:
         self.begin_rollout()
-        return collect_rollout(env, self, steps, carry)
+        if self.rollout is None:
+            self.rollout = ReplayBuffer(self.cfg.update_every, env.num_envs, self.device)
+        self.rollout.ptr = self.rollout.filled = 0
+        return collect_rollout(env, self, self.cfg.update_every, carry.exclude(VALUE), self.episode_stats)
 
     @torch.no_grad()
-    def record(self, transition: TensorDict) -> TensorDict:
-        transition[NEXT_CRITIC_OBSERVATION] = stack_groups(
-            transition["next", "observation"], self.cfg.critic_obs_keys
-        ).detach()
-        for name in self.critic_extero.names:
-            transition["next", EXTERO, name] = transition["next", "observation", name]
-        return transition.exclude("observation", "physical_state", ("next", "observation"), ("next", "physical_state"), ("next", "mdp_state"))
+    def record(self, transition: TensorDict) -> None:
+        def evaluate(observation: TensorDict) -> torch.Tensor:
+            vector = self.critic_norm.normalize(stack_groups(observation, self.cfg.critic_obs_keys))
+            return self.critic(self.critic_extero.fuse(vector, observation))
 
-    def train_op(self, batch: TensorDict) -> dict[str, float]:
+        record_values(transition, evaluate)
+        self.rollout.add(transition.exclude("observation", "physical_state", ("next", "observation"), ("next", "physical_state"), ("next", "mdp_state")))
+
+    def train_op(self) -> dict[str, float]:
+        if self.rollout is None or self.rollout.filled != self.rollout.capacity:
+            raise RuntimeError("Collect a complete rollout before training")
+        return self._train_batch(self.rollout.storage.transpose(0, 1))
+
+    def _train_batch(self, batch: TensorDict) -> dict[str, float]:
         missing = [key for key in BATCH_KEYS if key not in batch.keys(include_nested=True)]
         if missing:
             raise KeyError(f"On-policy batch is missing {missing}")
         scalar_shape = (*batch.batch_size, 1)
-        for key in (TERMINATED, DONE, ACTION_LOG_PROB):
+        for key in (TERMINATED, DONE, ACTION_LOG_PROB, VALUE, NEXT_VALUE):
             if batch[key].shape != scalar_shape:
                 raise ValueError(
                     f"Expected {key!r} shape {scalar_shape}, got {tuple(batch[key].shape)}"
@@ -302,22 +316,13 @@ class PPOSymAug(nn.Module):
             self.return_norm.update(reward, batch[DONE], distributed=True)
             reward = reward / self.return_norm.scale()
         reward = reward * (1.0 - self.cfg.gamma)
-        self.critic_norm.update(
-            torch.cat(
-                [batch[CRITIC_OBSERVATION], batch[NEXT_CRITIC_OBSERVATION]], dim=1
-            ), distributed=True
-        )
+        self.critic_norm.update(batch[CRITIC_OBSERVATION], distributed=True)
         if self.critic_extero.names:
             self.critic_extero.update(batch[EXTERO], distributed=True)
-            self.critic_extero.update(batch["next", EXTERO], distributed=True)
         with self.critic_norm.freeze():
             with torch.no_grad():
-                value = self.critic(self.critic_extero.fuse(
-                    self.critic_norm(batch[CRITIC_OBSERVATION]), batch.get(EXTERO),
-                ))
-                next_value = self.critic(self.critic_extero.fuse(
-                    self.critic_norm(batch[NEXT_CRITIC_OBSERVATION]), batch.get(("next", EXTERO)),
-                ))
+                value = batch[VALUE]
+                next_value = batch[NEXT_VALUE]
                 advantage, returns = generalized_advantage(
                     reward,
                     batch[TERMINATED],
@@ -337,6 +342,7 @@ class PPOSymAug(nn.Module):
                     ACTION: batch[ACTION],
                     ACTION_LOG_PROB: batch[ACTION_LOG_PROB],
                     "adv": normalized,
+                    "raw_advantage": advantage,
                     "ret": returns,
                 },
                 batch_size=batch.batch_size,
@@ -358,19 +364,10 @@ class PPOSymAug(nn.Module):
             "critic/adv_mean": advantage_mean,
             "critic/adv_std": advantage_std,
         }
-        with torch.no_grad(), self.critic_norm.freeze():
-            new_log_prob = self.actor.log_prob(
-                self.policy_extero.fuse(batch[POLICY_OBSERVATION], batch.get(EXTERO)), batch[ACTION]
-            )
-            log_ratio = new_log_prob - batch[ACTION_LOG_PROB]
-            rollout_metrics["actor/policy_gain"] = (log_ratio * advantage).mean()
-            predicted = self.critic(self.critic_extero.fuse(
-                self.critic_norm(batch[CRITIC_OBSERVATION]), batch.get(EXTERO),
-            ))
-            return_variance = returns.var().clamp_min(1e-7)
-            rollout_metrics["critic/explained_var"] = (
-                1.0 - (predicted - returns).square().mean() / return_variance
-            )
+        rollout_metrics["critic/explained_var"] = (
+            1.0 - torch.stack([info["critic/value_loss"] for info in last_epoch]).mean()
+            / returns.var().clamp_min(1e-7)
+        )
         # Refresh spatial policy statistics only now, so acting and every update
         # of this batch used the same ones and the first PPO ratio is exactly one.
         if self.policy_extero.names:
@@ -431,6 +428,7 @@ class PPOSymAug(nn.Module):
         detached_log_ratio = log_ratio.detach()
         return TensorDict({
             "actor/policy_loss": policy_loss.detach(),
+            "actor/policy_gain": (detached_log_ratio * batch["raw_advantage"]).mean(),
             "actor/symmetry_loss": symmetry_loss.detach(),
             "actor/entropy": entropy.detach(),
             "actor/grad_norm": actor_grad,

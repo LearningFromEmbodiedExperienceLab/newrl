@@ -175,7 +175,7 @@ class SACCriticTests(unittest.TestCase):
             mixed, online = sample_replay_mix(learner.replay, learner.prior, 4, 0.5, 2)
             self.assertEqual(online, 2)
             self.assertEqual(mixed.batch_size, torch.Size([4, 2]))
-            self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in learner.train_op(sample).values()))
+            self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in learner.train_op().values()))
 
     def test_critic_value_terminated_uses_first_step_mask(self):
         cfg = SACConfig(critic="scalar", actor_hidden=(8,), critic_hidden=(8,),
@@ -502,7 +502,7 @@ class SACEnvironmentTests(unittest.TestCase):
                 torch.testing.assert_close(actual, expected, atol=3e-5, rtol=3e-5)
         self.assertIsNotNone(captured._critic_update.graph)
         self.assertIsNotNone(captured._actor_update.graph)
-        self.assertTrue(all(torch.isfinite(torch.tensor(value)) for value in captured.train_op(batch).values()))
+        self.assertTrue(all(torch.isfinite(torch.tensor(value)) for value in captured.train_op().values()))
 
     def test_rollout_update_and_checkpoint(self):
         for kind in ("scalar", "c51", "classification"):
@@ -513,9 +513,9 @@ class SACEnvironmentTests(unittest.TestCase):
                 env = StatefulEnvironment(AS2WLocomotion(num_envs=2, substeps=3, graph_capture=True))
                 learner = cfg.build(env)
                 carry = env.reset()
-                batch, carry = learner.warmup(env, carry)
-                self.assertEqual(batch.batch_size, torch.Size([2, 4]))
-                metrics = learner.train_op(batch)
+                carry, stats = learner.warmup(env, carry)
+                self.assertEqual(stats.frames, 8)
+                metrics = learner.train_op()
                 self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in metrics.values()))
                 self.assertTrue({
                     "actor/entropy", "actor/grad_norm", "critic/grad_norm",
@@ -532,8 +532,8 @@ class SACEnvironmentTests(unittest.TestCase):
                 a = learner.eval().act(carry.clone(), deterministic=True)["action"]
                 b = other.eval().act(carry.clone(), deterministic=True)["action"]
                 torch.testing.assert_close(a, b)
-                batch, _ = learner.collect(env, 2, carry)
-                self.assertEqual(batch.batch_size, torch.Size([2, 2]))
+                _, stats = learner.collect(env, carry)
+                self.assertEqual(stats.frames, 2 * cfg.update_every)
 
 
 if __name__ == "__main__":

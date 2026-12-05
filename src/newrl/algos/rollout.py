@@ -1,4 +1,4 @@
-"""Stack environment transitions into a rollout batch.
+"""Stream environment transitions to learner-owned storage and episode statistics.
 
 The environment is not auto-reset. This collector asks the policy to write
 whatever it wants into the step, then records the environment outcome. The
@@ -10,17 +10,19 @@ or recorded.
 
 from typing import TYPE_CHECKING
 
-from newrl.algos.interfaces import TrainingLearner
+import torch
+
+from newrl.algos.interfaces import TrainingLearner, CollectionStats
+from newrl.utils.distributed import reduce_sum, world_size
 from newrl.utils.nan_guard import check_finite
 
-import torch
 from tensordict import TensorDict
 
 if TYPE_CHECKING:
     from newrl.env import StatefulEnvironment
 
-_ENV_OBSERVATION = "observation"
-_ENV_DONE = "done"
+
+_ENDING_FIELDS = ("reward", "terminated", "truncated", "done", "termination_terms", "truncation_terms")
 
 
 def collect_rollout(
@@ -28,48 +30,100 @@ def collect_rollout(
     policy: TrainingLearner,
     steps: int,
     carry: TensorDict,
-) -> tuple[TensorDict, TensorDict]:
+    stats: "EpisodeStats",
+) -> tuple[TensorDict, CollectionStats]:
     """Collect ``steps`` transitions for every world.
 
     ``carry`` is the TensorDict the policy reads for the next action. The
-    policy writes its own buffer fields. The collector attaches the true
-    successor under "next" and lets the learner choose the retained row.
+    policy writes its own buffer fields. The environment attaches the true
+    successor under "next" and the learner chooses the retained row.
+    Learner-owned successor fields carry forward and reset to zero on done.
     """
     if steps < 1:
         raise ValueError("steps must be positive")
 
-    carry = _output_carry(carry)
-    rows = []
+    carry = carry.exclude(*_ENDING_FIELDS)
+    stats.begin()
     for _ in range(steps):
-        step = policy.act(carry.clone())
+        step = policy.act(carry.copy())
         if env.nan_guard:
-            # The environment checks its own outputs before record() sees them.
             check_finite(step, "policy output")
-        transition = env.step(step)
-        step["next"] = transition
-        rows.append(policy.record(step))
-        carry = _output_carry(transition)
-        finished = transition[_ENV_DONE].squeeze(-1).nonzero(as_tuple=True)[0]
+        transition = env.step_(step)
+        policy.record(transition)
+        if env.nan_guard:
+            check_finite(transition, "recorded transition")
+        stats.record(transition)
+        successor = transition["next"]
+        carry = successor.exclude(*_ENDING_FIELDS)
+        finished = successor["done"].squeeze(-1).nonzero(as_tuple=True)[0]
         if finished.numel():
             reset = env.reset(finished)
-            carry[finished] = reset.select(*carry.keys())[finished]
-    return torch.stack(rows, dim=1), carry
+            carry = carry.clone()
+            for key in carry.keys():
+                if key in reset:
+                    carry[key][finished] = reset[key][finished]
+                else:
+                    carry[key][finished] = 0
+    return carry, stats.finish(env.mdp.rewards)
 
 
-def _output_carry(transition: TensorDict) -> TensorDict:
-    _require(transition, _ENV_OBSERVATION)
-    fields = [
-        name
-        for name in (_ENV_OBSERVATION, "mdp_state", "physical_state")
-        if name in transition
-    ]
-    return transition.select(*fields).detach().clone()
+class EpisodeStats:
+    """Accumulate compact episode metrics on the device across collection calls."""
 
+    def __init__(self) -> None:
+        self.returns: torch.Tensor | None = None
+        self.completed_episodes = 0
 
-def _require(transition: TensorDict, key: str) -> torch.Tensor | TensorDict:
-    if key not in transition:
-        raise KeyError(
-            f"Transition is missing {key!r}. The collector reads "
-            "observation, reward, terminated, and done."
-        )
-    return transition[key]
+    def begin(self) -> None:
+        self.frames = 0
+        self.totals: dict[str, torch.Tensor] = {}
+
+    def record(self, transition: TensorDict) -> None:
+        successor = transition["next"]
+        groups, done = successor["reward"], successor["done"]
+        reward = (torch.cat([group.sum(-1, keepdim=True) for group in groups.values()], -1)
+                  if len(groups) else done.new_zeros((*done.shape[:-1], 0), dtype=torch.float32))
+        if self.returns is None:
+            self.returns = torch.zeros_like(reward)
+        self.returns.add_(reward)
+        completed_returns = torch.where(done, self.returns, 0)
+        values = {
+            "completed": done.sum(),
+            "reward": reward.sum(),
+            "length": torch.where(done, transition["mdp_state", "episode_step"] + 1, 0).sum(),
+            "terminated": (successor["terminated"] & done).sum(),
+        }
+        for index, (name, group) in enumerate(groups.items()):
+            values[f"return/{name}"] = completed_returns[:, index].sum()
+            values[f"terms/{name}"] = group.sum(0)
+        for kind in ("termination", "truncation"):
+            for name, flag in successor.get(f"{kind}_terms", {}).items():
+                values[f"{kind}/{name}"] = (flag & done).sum()
+        for name, value in values.items():
+            if name not in self.totals:
+                self.totals[name] = value
+            else:
+                self.totals[name].add_(value)
+        self.returns.masked_fill_(done, 0)
+        self.frames += transition.numel()
+
+    def finish(self, reward_groups) -> CollectionStats:
+        totals = {name: reduce_sum(value).tolist() for name, value in self.totals.items()}
+        frames = self.frames * world_size()
+        completed = int(totals["completed"])
+        self.completed_episodes += completed
+        metrics = {"train/episodes": self.completed_episodes,
+                   "train/reward_mean": totals["reward"] / frames}
+        if completed:
+            metrics.update({"train/episode_len": totals["length"] / completed,
+                            "train/termination_rate": totals["terminated"] / completed,
+                            "train/return": sum(totals[f"return/{name}"] for name in reward_groups) / completed})
+            for name in reward_groups:
+                metrics[f"train/return/{name}"] = totals[f"return/{name}"] / completed
+            for key, value in totals.items():
+                if key.startswith(("termination/", "truncation/")):
+                    metrics[f"train/{key}"] = value / completed
+        for name, group in reward_groups.items():
+            for term, value in zip(group.keys, totals[f"terms/{name}"], strict=True):
+                metrics[f"train/reward_terms/{name}/{term}"] = value / frames
+        return CollectionStats(frames, metrics)

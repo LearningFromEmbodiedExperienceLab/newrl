@@ -129,7 +129,7 @@ def play(cfg: PlayConfig) -> None:
                     decision = policy.act(decision, deterministic=cfg.deterministic)
                 else:
                     decision["action"] = actions
-                transition = env.step(decision)
+                transition = env.step_(decision)["next"]
                 carry = transition.select(*carry.keys())
                 steps += 1
                 if compiling:

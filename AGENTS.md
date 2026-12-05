@@ -64,8 +64,8 @@ the true successor observation, including on termination or truncation; any
 requested physical snapshot describes that same successor. Preserve the physics and MDP state of unselected worlds during
 a partial reset.
 
-- `StatefulEnvironment.step(sim_inputs)` accepts a TensorDict containing the
-  action and returns a transition and advances the
+- `StatefulEnvironment.step_(step_inputs)` accepts a TensorDict containing the
+  action, attaches the true successor under `next` in place, and advances the
   environment's internal physics and MDP state. Use this API for play and
   ordinary rollout collection. Call `reset()` before the first step and
   `reset(env_ids)` to reset selected worlds.
@@ -121,29 +121,32 @@ next/
 ```
 
 - `act(decision)` adds action and learner-specific data at the root.
-  The collector passes the resulting TensorDict to the environment's step,
-  attaches its output at `next`, and calls `record(transition)` before
+  The collector passes the resulting TensorDict to `step_`, which attaches
+  its output at `next`, and calls `record(transition)` before
   any reset. Reset observations replace only the selected worlds in the
-  carry for the following decision.
-- `record(transition)` returns the row to retain for training and episode
-  statistics. Stacked rollout rows have batch size `[num_envs, steps]`.
+  carry for the following decision. Learner-owned successor fields carry
+  forward and are zeroed for reset worlds.
+- `record(transition)` writes directly into learner-owned storage. The
+  collector accumulates episode statistics from each transition. On-policy
+  learners reuse persistent rollout storage across updates.
   Retain `mdp_state.episode_step` from decision time and reward groups and
   ending flags under `next`. Episode length is the decision-time count plus
   one at an ending transition.
 - PPO, PPO SymAug and GenPO retain the normalized actor input as
   `policy_observation`, the behavior action log probability as
-  `action_log_prob`, and critic inputs at `critic_observation` and
-  `("next", "critic_observation")`. Extra algorithm-specific inputs, such
+  `action_log_prob`, the critic input at `critic_observation`, and collection-time critic values
+  at `value` and `("next", "value")`. Recompute cached values after resets
+  and at each rollout boundary. Extra algorithm-specific inputs, such
   as flow history or normalized mirrored observations, remain at the root.
   Use `next.terminated` to mask value bootstrapping and `next.done` to
   stop the advantage trace.
 - SuperMimic encodes physical snapshots into `state` and
   `("next", "state")`, and copies these, decision-time replay MDP state,
   action, summed reward and ending flags into persistent replay storage.
-  Its returned rollout rows retain episode statistics.
-- The shared trainer uses `collect(env, steps, carry)` and
-  `train_op(batch)` for all learners. A learner may implement
-  `warmup(env, carry)` returning a batch and the next carry. Warmup frames
+- The shared trainer uses `collect(env, carry)` and
+  `train_op()` for all learners. Collection returns `(carry, stats)`, with
+  global frame count and episode metrics. A learner may implement
+  `warmup(env, carry)` with the same return convention. Warmup frames
   and episode statistics count toward training totals. SuperMimic performs
   world-model and imagined actor/critic updates inside `train_op`.
 

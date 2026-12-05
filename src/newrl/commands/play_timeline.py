@@ -114,7 +114,7 @@ def play_timeline(cfg: TimelinePlayConfig) -> None:
                 decision["action"] = actions
             else:
                 decision = policy.act(decision, deterministic=cfg.deterministic)
-            transition = env.step(decision)
+            transition = env.step_(decision)["next"]
             tick += 1
             if compiling:
                 compiling = False

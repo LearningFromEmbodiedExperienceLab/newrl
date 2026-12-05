@@ -149,7 +149,7 @@ class WheelTerrainTests(unittest.TestCase):
                         loads = []
                         wheel_positions = []
                         for _ in range(20):
-                            step = env.step(TensorDict({"action": action}, action.shape[:-1]))
+                            step = env.step_(TensorDict({"action": action}, action.shape[:-1]))["next"]
                             gaps.append(clearance())
                             loads.append(step["physical_state", "feet_ground", "loaded"])
                             poses = wp.to_torch(env.state.body_q)[wheel_bodies]

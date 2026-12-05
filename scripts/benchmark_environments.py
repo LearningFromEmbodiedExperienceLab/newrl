@@ -37,7 +37,7 @@ def measure(
         if stateless:
             sim, mdp, _ = env.step(sim, mdp, inputs[frame])
         else:
-            env.step(inputs[frame])
+            env.step_(inputs[frame].copy())
         if reset_every and (step + 1) % reset_every == 0:
             ids = reset_ids[(step // reset_every) % len(reset_ids)]
             if stateless:
