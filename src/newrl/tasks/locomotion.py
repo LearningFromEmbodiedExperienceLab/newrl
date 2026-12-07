@@ -54,7 +54,7 @@ def _velocity_task(
         "joint_energy1": JointEnergy1(weight=0.0002),
         "joint_vel2": JointVel2(weight=0.0002),
     }
-    sensors = {"feet_ground": ContactSensorConfig("robot", feet, track_air_time=True)}
+    sensors = {"feet_ground": ContactSensorConfig("robot", feet, track_air_time=True, track_contact_pose=True)}
     if calves is not None:
         regularization["undesired_contact"] = UndesiredContact("calves_ground", weight=1.0)
         sensors["calves_ground"] = ContactSensorConfig("robot", calves)

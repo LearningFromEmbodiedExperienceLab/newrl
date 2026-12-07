@@ -21,7 +21,8 @@ class ContactHistoryTests(unittest.TestCase):
         history = [
             wp.zeros(1, dtype=dtype, device=device)
             for dtype in (
-                wp.bool, wp.bool, wp.vec3, wp.float32, wp.float32, wp.transform, wp.bool,
+                wp.bool, wp.bool, wp.vec3, wp.float32, wp.float32,
+                wp.transform, wp.bool, wp.transform, wp.bool,
             )
         ]
 
@@ -54,13 +55,23 @@ class ContactHistoryTests(unittest.TestCase):
             wp.to_torch(history[5])[0, :3], torch.tensor([1.0, 2.0, 3.0])
         )
         self.assertTrue(wp.to_torch(history[6]).item())
+        self.assertFalse(wp.to_torch(history[8]).item())
         tick(8.0)
         torch.testing.assert_close(wp.to_torch(history[2])[0], torch.tensor([0.0, 0.0, 5.0]))
+        wp.to_torch(positions)[0, 0] = torch.tensor([4.0, 5.0, 6.0])
+        tick(8.0)
+        torch.testing.assert_close(
+            wp.to_torch(history[5])[0, :3], torch.tensor([4.0, 5.0, 6.0])
+        )
+        self.assertFalse(wp.to_torch(history[8]).item())
         tick(0.0)
         self.assertTrue(wp.to_torch(history[1]).item())
         self.assertAlmostEqual(wp.to_torch(history[3]).item(), 0.1)
         self.assertAlmostEqual(wp.to_torch(history[4]).item(), 0.2)
-        self.assertTrue(wp.to_torch(history[6]).item())
+        torch.testing.assert_close(
+            wp.to_torch(history[7])[0, :3], torch.tensor([4.0, 5.0, 6.0])
+        )
+        self.assertTrue(wp.to_torch(history[8]).item())
 
     def test_readings_aggregate_over_substeps(self):
         """force_w is the substep mean; loaded holds a touch on any substep."""

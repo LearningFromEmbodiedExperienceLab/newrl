@@ -189,12 +189,13 @@ after reset. `impact_force_w` is the unweighted sum of substep forces on
 those transitions, so stance load is omitted. `SoftLanding` penalizes the
 excess of that magnitude over a newton deadband. Air time
 accumulates while unloaded; the last completed duration is retained at
-touchdown. The last touchdown pose is a force-weighted world-space contact
-midpoint plus the sensing body's orientation, accompanied by
-`last_contact_pose_valid`, which is false until a
-touchdown has been observed since reset. These histories are checkpointed and
-cleared for selected worlds on reset. `LastContactPosition` reads the
-translation in world, root-body, or yaw coordinates.
+touchdown. Contact pose follows Isaac Lab's current/last split.
+`current_contact_pose_w` is the force-weighted midpoint of the stance in
+progress (updated every loaded substep). `last_contact_pose_w` is that pose
+committed on lift-off, so it is the previous stance point while the foot is
+down. `*_valid` is false until that sample exists. These histories are
+checkpointed and cleared for selected worlds on reset. `LastContactPosition`
+reads the last (completed) translation in world, root-body, or yaw coordinates.
 
 `FeetAirTime` rewards each foot whose current air time lies strictly between
 its configured thresholds, following mjlab's velocity task without command

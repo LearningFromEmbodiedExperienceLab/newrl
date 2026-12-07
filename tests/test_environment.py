@@ -464,6 +464,8 @@ class EnvironmentTests(unittest.TestCase):
                             "first_contact",
                             "current_air_time",
                             "last_air_time",
+                            "current_contact_pose_w",
+                            "current_contact_pose_valid",
                             "last_contact_pose_w",
                             "last_contact_pose_valid",
                         )
@@ -498,8 +500,9 @@ class EnvironmentTests(unittest.TestCase):
                     seen |= transition["physical_state", "feet_ground", "first_contact"]
                 self.assertTrue(seen.any(dim=-1).all())
                 sensor = transition["physical_state", "feet_ground"]
-                self.assertTrue(sensor["last_contact_pose_valid"].any(dim=-1).all())
-                self.assertTrue(torch.isfinite(sensor["last_contact_pose_w"]).all())
+                self.assertTrue(sensor["current_contact_pose_valid"].any(dim=-1).all())
+                self.assertTrue(torch.isfinite(sensor["current_contact_pose_w"]).all())
+                self.assertEqual(sensor["current_contact_pose_w"].shape[-1], 7)
                 self.assertEqual(sensor["last_contact_pose_w"].shape[-1], 7)
                 air = sensor["current_air_time"]
                 weight = dict(env.mdp.rewards["regularization"].terms)["feet_air_time"].weight

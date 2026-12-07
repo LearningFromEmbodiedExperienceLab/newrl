@@ -75,18 +75,22 @@ def _update_contact_history(
     impact_force: wp.array[wp.vec3],
     current_air: wp.array[wp.float32],
     last_air: wp.array[wp.float32],
+    current_pose: wp.array[wp.transform],
+    current_valid: wp.array[wp.bool],
     last_pose: wp.array[wp.transform],
-    valid: wp.array[wp.bool],
+    last_valid: wp.array[wp.bool],
 ) -> None:
     i = wp.tid()
     loaded = wp.length(force[i]) > threshold
     touchdown = loaded and not previous[i]
+    liftoff = previous[i] and not loaded
     if touchdown:
         first[i] = True
         impact_force[i] += force[i]
         if track_air:
             last_air[i] = current_air[i]
-        if track_pose:
+    if track_pose:
+        if loaded:
             weighted = wp.vec3(0.0)
             total = float(0.0)  # noqa: UP018 - mutable Warp variable
             for j in range(positions.shape[1]):
@@ -94,10 +98,13 @@ def _update_contact_history(
                 weighted += positions[i, j] * w
                 total += w
             if total > 0.0:
-                last_pose[i] = wp.transform(
+                current_pose[i] = wp.transform(
                     weighted / total, wp.transform_get_rotation(body_q[body_ids[i]])
                 )
-                valid[i] = True
+                current_valid[i] = True
+        if liftoff:
+            last_pose[i] = current_pose[i]
+            last_valid[i] = current_valid[i]
     if track_air:
         if loaded:
             current_air[i] = 0.0
@@ -115,7 +122,7 @@ class ContactSensor(Sensor):
       (impulse per control period). Includes stance load.
     * ``loaded``: true if any substep exceeded ``load_threshold``.
 
-    When contact history is enabled (first-contact, air-time, or touchdown-pose
+    When contact history is enabled (first-contact, air-time, or contact-pose
     tracking), also published:
 
     * ``first_contact``: true if any substep was an unloaded-to-loaded
@@ -123,6 +130,12 @@ class ContactSensor(Sensor):
     * ``impact_force_w``: unweighted sum of substep forces on those
       transitions only. Stance substeps are omitted, so this is the landing
       impulse rather than ``force_w`` gated by ``first_contact``.
+
+    Contact pose (when ``track_contact_pose``): Isaac-style current vs last.
+    ``current_contact_pose_w`` is the force-weighted midpoint of this stance
+    (refreshed every loaded substep). ``last_contact_pose_w`` is that pose
+    committed on lift-off, so during a stance it is the *previous* stance
+    point. ``*_valid`` is false until the corresponding sample exists.
 
     History advances on every substep's own force. Reset clears selected rows.
     """
@@ -136,7 +149,10 @@ class ContactSensor(Sensor):
         if self.config.track_air_time:
             result.extend(("current_air_time", "last_air_time"))
         if self.config.track_contact_pose:
-            result.extend(("last_contact_pose_w", "last_contact_pose_valid"))
+            result.extend((
+                "current_contact_pose_w", "current_contact_pose_valid",
+                "last_contact_pose_w", "last_contact_pose_valid",
+            ))
         return tuple(result)
 
     @property
@@ -199,6 +215,8 @@ class ContactSensor(Sensor):
                 ("impact_force_w", wp.vec3),
                 ("current_air_time", wp.float32),
                 ("last_air_time", wp.float32),
+                ("current_contact_pose_w", wp.transform),
+                ("current_contact_pose_valid", wp.bool),
                 ("last_contact_pose_w", wp.transform),
                 ("last_contact_pose_valid", wp.bool),
             ):
@@ -286,7 +304,9 @@ class ContactSensor(Sensor):
             if name in self.history and name != "previous_loaded":
                 view = history_views[name]
                 values[name] = (
-                    view if name in ("last_contact_pose_w", "impact_force_w") else view.squeeze(-1)
+                    view if name in (
+                        "current_contact_pose_w", "last_contact_pose_w", "impact_force_w",
+                    ) else view.squeeze(-1)
                 ).clone()
         return TensorDict(
             values, batch_size=self.body_ids.shape[:1], device=force.device

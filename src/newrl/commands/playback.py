@@ -87,7 +87,10 @@ def build_playback(
             (name, field)
             for name, sensor in task.sensors.items()
             if isinstance(sensor, ContactSensorConfig) and sensor.track_contact_pose
-            for field in ("last_contact_pose_w", "last_contact_pose_valid")
+            for field in (
+                "current_contact_pose_w", "current_contact_pose_valid",
+                "last_contact_pose_w", "last_contact_pose_valid",
+            )
         )
         task = replace(task, output_physical_fields=tuple(dict.fromkeys(
             (*task.output_physical_fields, *contact_fields)

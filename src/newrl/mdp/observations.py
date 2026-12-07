@@ -496,6 +496,8 @@ class ContactObservation:
         "impact_force_w",
         "current_air_time",
         "last_air_time",
+        "current_contact_pose_w",
+        "current_contact_pose_valid",
         "last_contact_pose_w",
         "last_contact_pose_valid",
     ] = "loaded"
@@ -515,7 +517,10 @@ class ContactObservation:
     def _initialize(self, scene: "Scene") -> Self:
         scene.resolve_physical_fields(self.physical_fields)
         count = scene.sensors[self.sensor].body_ids.shape[1]
-        widths = {"force_w": 3, "impact_force_w": 3, "last_contact_pose_w": 7}
+        widths = {
+            "force_w": 3, "impact_force_w": 3,
+            "current_contact_pose_w": 7, "last_contact_pose_w": 7,
+        }
         shape = (count, widths[self.field]) if self.field in widths else (count,)
         return replace(self, _shape=torch.Size(shape))
 
@@ -526,7 +531,7 @@ class ContactObservation:
         sensor = scene.sensors[self.sensor]
         entity = scene.entities[sensor.config.entity]
         indices = list(sensor.local_indices)
-        if self.field == "last_contact_pose_w":
+        if self.field in ("current_contact_pose_w", "last_contact_pose_w"):
             signs = _POSE_SIGNS
         elif self.field in ("force_w", "impact_force_w"):
             signs = _POLAR_SIGNS
@@ -714,9 +719,11 @@ class ReferenceMotion:
 
 @dataclass(frozen=True)
 class LastContactPosition:
-    """Last touchdown positions from a contact sensor, in ``frame``.
+    """Completed last-stance positions from a contact sensor, in ``frame``.
 
-    World coordinates are the stored contact midpoints. ``body`` and ``yaw``
+    This is ``last_contact_pose_w`` (committed on lift-off). While a foot is
+    down it is the previous stance point; the stance in progress is
+    ``current_contact_pose_w``. World coordinates are the stored contact midpoints. ``body`` and ``yaw``
     subtract the entity's free-root origin and rotate into that root's full
     frame or yaw frame. ``body_names`` selects a subset of the sensor's bodies;
     ``None`` keeps all of them. Requires ``track_contact_pose`` on the named sensor.
