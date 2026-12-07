@@ -16,6 +16,7 @@ from newrl.mdp.rewards import (
     ActionRate,
     BodyAngularVelocity2,
     BodyLinearVelocity2,
+    BodyUpright,
     FeetAirTime,
     FootSlip,
     JointDeviation2,
@@ -156,7 +157,8 @@ def G1LocoFlat(*, history: int = 1, contact_observation: bool = False, foot_slip
         ("joint_limit", JointLimit(weight=2.0)),
         ("hip_deviation", JointDeviation2(entity="robot", joint_names=".*_hip_roll_joint", weight=0.1)),
         ("arm_deviation", JointDeviation2(entity="robot", joint_names=".*_shoulder_.*_joint", weight=0.1)),
-        ("soft_landing", SoftLanding("feet_ground", weight=0.05, threshold=50.0)),
+        ("soft_landing", SoftLanding("feet_ground", weight=0.02, threshold=50.0)),
+        ("body_upright", BodyUpright("robot", "torso_link", weight=1.0)),
     ))
     return task
 

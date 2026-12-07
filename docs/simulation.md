@@ -432,12 +432,34 @@ wheels converted to meshes) and `task.collision.max_cached_faces` and
 `task.collision.cache_skin` (newrl, the per-query terrain face cache). In
 Python, pass `collision=NewrlCollisionConfig(...)` and so on.
 
-Terrain contact material belongs to the terrain:
-`task.terrain.contact_stiffness` and `task.terrain.contact_damping` (Newton's
-`ke` and `kd`, defaults 1e3 and 1e2) apply to terrain shapes only, and MuJoCo
-Warp converts them into contact parameters for each robot–terrain pair.
-Builder-callback terrains use the same defaults and may override them on the
-builder.
+### Contact material (solref, solimp, ke/kd)
+
+Foot sink and bounce are **MuJoCo `solref` / `solimp`**, applied in
+`RobotConfig` after USD import (`legged_foot_contact` in
+`newrl.assets.robots.config`). Legged robots currently use `solref=(0.01, 1)`
+on every collision geom and foot `solimp=(0.9, 0.95, 0.003)` (impedance reaches
+~full stiffness in 3 mm). That **overrides** imported MJCF (Spot's menagerie
+foot used `solimp` width = 36 mm sphere radius, so the pad looked like it
+went through the floor).
+
+`RobotConfig.contact_stiffness` / `contact_damping` are Newton `ke` / `kd`.
+SolverMuJoCo uses them **only** when the shape is not in raw-`solref` mode
+(no authored MJCF `solref` and `contact_solref` left `None`). Then
+`solref ≈ (2/kd, kd/(2√ke))`. With `legged_foot_contact`, robot geoms are
+raw, so changing `ke`/`kd` does **not** change standing contact. Steel
+ignores `solref`/`solimp`/priority entirely.
+
+MuJoCo mixes a contact by **geom priority**: the higher geom supplies
+`condim`, friction, `solref`, and `solimp`. Terrain is priority 0; robots
+default to 1 and feet to 2, so foot–ground uses the foot. Terrain
+`task.terrain.contact_stiffness` / `contact_damping` (defaults 1e3 / 1e2)
+still set the **terrain** shapes' `ke`/`kd` and only win a pair if priority
+does not prefer the robot. Builder-callback terrains use the same defaults.
+
+`condim` 6 on feet is sliding+torsion+roll under MuJoCo. `condim` 1 on other
+bodies is frictionless **if** robot priority beats terrain. Steel ORs both
+shapes' modes, so non-foot–ground stays sliding against default terrain.
+LAFAN1 tracking sets `body_condim=3` so the torso and limbs can push off.
 
 ### Contact detection gap
 

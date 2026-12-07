@@ -68,8 +68,10 @@ class TerrainConfig:
     The MDP may sample an anchor and add it to the nominal root translation.
     Coordinates refer to the shared terrain seen by each Newton world.
     ``contact_stiffness`` and ``contact_damping`` are the terrain shapes'
-    contact material (Newton's ke and kd), which MuJoCo Warp converts into
-    contact parameters for each robot–terrain pair.
+    Newton ``ke`` / ``kd``. MuJoCo uses them for a pair only when that geom's
+    priority wins mixing; legged robots set higher priority and raw ``solref``,
+    so standing contacts follow the foot, not these fields. See
+    ``newrl.assets.robots.config`` and ``docs/simulation.md``.
     """
 
     spawn_locations: SpawnLocations = ()

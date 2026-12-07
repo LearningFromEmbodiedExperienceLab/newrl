@@ -14,6 +14,7 @@ from newrl.mdp.rewards import (
     ActionRate,
     BodyAngularVelocity2,
     BodyLinearVelocity2,
+    BodyUpright,
     SoftLanding,
     FeetAirTime,
     FootSlip,
@@ -73,6 +74,26 @@ class MDPTests(unittest.TestCase):
         self.assertEqual(feet.physical_fields, frozenset({("feet", "impact_force_w")}))
         with self.assertRaisesRegex(ValueError, "does not match"):
             SoftLanding("feet", entity="parcel", weight=1.0, threshold=0.0)._initialize(scene)
+
+    def test_body_upright_is_clamped_cosine(self):
+        scene = SimpleNamespace(
+            resolve_physical_fields=lambda _: None,
+            entities={
+                "robot": RobotEntity(
+                    joint_names=(), joint_q_indices=None, joint_qd_indices=None, joint_target_indices=None, root_q_indices=None,
+                    default_position=None,
+                    body_names=("robot/torso_link",),
+                    body_indices=torch.zeros(1, 1, dtype=torch.long),
+                )
+            }
+        )
+        reward = BodyUpright("robot", "torso_link", weight=2.0)._initialize(scene)
+        state = TensorDict({}, [3])
+        gravity = torch.tensor([[[0.0, 0.0, -1.0]], [[0.0, 0.0, 0.0]], [[0.0, 0.0, 1.0]]])
+        physical = TensorDict({"robot": {"projected_gravity": gravity}}, [3])
+        torch.testing.assert_close(reward(physical, state), torch.tensor([[2.0], [0.0], [0.0]]))
+        self.assertEqual(reward.range, (0.0, 2.0))
+        self.assertEqual(reward.physical_fields, frozenset({("robot", "projected_gravity")}))
 
     def test_velocity_independent_resampling_and_replay(self):
         from newrl.mdp.velocity import VelocityMDP

@@ -246,6 +246,11 @@ next/
   for its speculative rows. Follow the
   [solver and collision tuning skill](skills/tune-solver-collision/SKILL.md)
   when changing solver, gap, capacity, or collision settings.
+  Legged robot contact (condim, priority, raw MuJoCo solref/solimp vs Newton
+  ke/kd, Steel differences) is documented on `RobotConfig` /
+  `legged_foot_contact` and in [simulation.md](docs/simulation.md)
+  ("Contact material"). Tune sink with solref/solimp, not
+  `contact_stiffness`/`contact_damping`, when `legged_foot_contact` is used.
 - Terrain contact sensors bind named robot bodies and terrain shape IDs at
   initialization and read solved forces on every physics substep. Sensor
   fields aggregate over the control step: `force_w` is the net force in

@@ -282,6 +282,8 @@ class ActuatorSpecTests(unittest.TestCase):
                     contact_condim={".*_foot": 6, ".*": 1},
                     contact_friction={".*_foot": (1.0, 5e-3, 5e-4)},
                     contact_priority={".*_foot": 2},
+                    contact_solref=(0.01, 1.0),
+                    contact_solimp={".*_foot": (0.9, 0.95, 0.003)},
                 )
                 robot = cfg.build()
                 replicated = newton.ModelBuilder(up_axis=newton.Axis.Z)
@@ -309,6 +311,15 @@ class ActuatorSpecTests(unittest.TestCase):
                 self.assertAlmostEqual(friction[2, 0], 1.0, places=5)
                 self.assertAlmostEqual(friction[2, 1], 5e-3, places=6)
                 self.assertAlmostEqual(friction[2, 2], 5e-4, places=6)
+                solref = solver.mj_model.geom_solref
+                solimp = solver.mj_model.geom_solimp
+                for geom in (1, 2, 3):
+                    self.assertAlmostEqual(solref[geom, 0], 0.01, places=5)
+                    self.assertAlmostEqual(solref[geom, 1], 1.0, places=5)
+                self.assertAlmostEqual(solimp[1, 2], 0.001, places=5)
+                self.assertAlmostEqual(solimp[2, 0], 0.9, places=5)
+                self.assertAlmostEqual(solimp[2, 1], 0.95, places=5)
+                self.assertAlmostEqual(solimp[2, 2], 0.003, places=5)
 
                 with self.assertRaisesRegex(ValueError, "shadowed"):
                     replace(base_cfg, contact_condim={".*": 1, ".*_foot": 6}).build()
@@ -319,6 +330,10 @@ class ActuatorSpecTests(unittest.TestCase):
                 replace(base_cfg, contact_friction=-0.1)
             with self.assertRaisesRegex(ValueError, "contact_priority"):
                 replace(base_cfg, contact_priority=True)
+            with self.assertRaisesRegex(ValueError, "contact_solref"):
+                replace(base_cfg, contact_solref=(0.0, 1.0))
+            with self.assertRaisesRegex(ValueError, "contact_solimp"):
+                replace(base_cfg, contact_solimp=(0.9, 0.95, 0.0))
 
 
 if __name__ == "__main__":
