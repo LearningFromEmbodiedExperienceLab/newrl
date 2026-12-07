@@ -23,6 +23,9 @@ details, #status, #recording { margin-top: 10px; }
 #history-status { min-height: 1.4em; font-variant-numeric: tabular-nums; }
 summary { cursor: pointer; }
 #entities label, #markers label { display: block; margin-top: 4px; }
+.marker-section { margin-top: 8px; }
+.marker-section-title { font-weight: 600; }
+.marker-section > div { margin-left: 12px; }
 .asset-status { color: #b7c4d2; overflow-wrap: anywhere; }
 dl { display: grid; grid-template-columns: 1fr auto; gap: 4px 16px; margin: 6px 0 0; }
 dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }

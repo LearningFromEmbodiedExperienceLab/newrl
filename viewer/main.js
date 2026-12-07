@@ -89,16 +89,76 @@ function cameraFrustum({fovY, aspect, mount}, material) {
   return {body, image};
 }
 
-function addMarkers(scene, specifications) {
-  const panel = document.querySelector("#markers");
-  panel.hidden = !specifications.length;
+const MARKER_SECTIONS = ["Sensors", "Task", "Estimators", "Scene"];
+
+function markerSections(panel) {
+  const root = panel.querySelector("div");
+  const sections = new Map();
   const controls = new Map();
+  function bucket(section) {
+    if (!section) return root;
+    if (!sections.has(section)) {
+      const block = document.createElement("div");
+      block.className = "marker-section";
+      const title = document.createElement("label");
+      title.className = "marker-section-title";
+      const master = document.createElement("input");
+      master.type = "checkbox";
+      master.checked = true;
+      title.append(master, ` ${section}`);
+      const body = document.createElement("div");
+      const inputs = [];
+      master.addEventListener("change", () => {
+        for (const input of inputs) {
+          input.checked = master.checked;
+          input.dispatchEvent(new Event("change"));
+        }
+      });
+      block.append(title, body);
+      sections.set(section, {block, body, master, inputs});
+    }
+    return sections.get(section).body;
+  }
+  function control(section, group, visible) {
+    const container = bucket(section);
+    const key = `${section ?? ""}\0${group}`;
+    if (!controls.has(key)) {
+      const input = visibilityControl(group, visible, container).input;
+      controls.set(key, input);
+      const entry = section ? sections.get(section) : null;
+      if (entry) {
+        entry.inputs.push(input);
+        input.addEventListener("change", () => {
+          const on = entry.inputs.filter(item => item.checked).length;
+          entry.master.checked = on === entry.inputs.length;
+          entry.master.indeterminate = on > 0 && on < entry.inputs.length;
+        });
+      }
+    }
+    return controls.get(key);
+  }
+  function finish() {
+    const names = [
+      ...MARKER_SECTIONS.filter(name => sections.has(name)),
+      ...[...sections.keys()].filter(name => !MARKER_SECTIONS.includes(name)),
+    ];
+    for (const name of names) {
+      const entry = sections.get(name);
+      const on = entry.inputs.filter(input => input.checked).length;
+      entry.master.checked = on === entry.inputs.length;
+      entry.master.indeterminate = on > 0 && on < entry.inputs.length;
+      root.append(entry.block);
+    }
+    panel.hidden = !root.childElementCount;
+  }
+  return {control, finish};
+}
+
+function addMarkers(scene, specifications, sections) {
+  const panel = document.querySelector("#markers");
   return specifications.map(spec => {
     const group = spec.group ?? {frame: "Frames", arrow: "Arrows", point: "Points", points: "Points"}[spec.kind];
-    if (!controls.has(group)) {
-      controls.set(group, visibilityControl(group, spec.visible, panel.querySelector("div")).input);
-    }
-    const input = controls.get(group);
+    const input = sections.control(spec.section, group, spec.visible);
     let geometry;
     let arrow;
     if (spec.kind === "frame") {
@@ -288,8 +348,12 @@ async function main() {
   for (const target of manifest.targets) {
     offsets[target.world] ??= new THREE.Vector3().fromArray(target.offset);
   }
+  const markerPanel = document.querySelector("#markers");
+  const sections = markerSections(markerPanel);
   const ghosts = manifest.ghosts.map(spec => {
-    const {input} = visibilityControl(spec.name, true);
+    const input = spec.section
+      ? sections.control(spec.section, spec.name, true)
+      : visibilityControl(spec.name, true).input;
     return {...buildGhost(scene, spec, geometries, offsets), input};
   });
   manifest.targets.forEach(({world, name}, index) => {
@@ -302,7 +366,8 @@ async function main() {
     scene.add(body);
     return {input, body, image};
   });
-  const markers = addMarkers(scene, manifest.markers);
+  const markers = addMarkers(scene, manifest.markers, sections);
+  sections.finish();
   const cloudOffset = new THREE.Vector3();
   function placeCloud(cloud, spec) {
     cloudOffset.fromArray(manifest.targets[Number(targetSelect.value)]?.offset ?? [0, 0, 0]);

@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 @dataclass(frozen=True)
 class ContactPositions:
     sensor: str
+    section: str = "Sensors"
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:

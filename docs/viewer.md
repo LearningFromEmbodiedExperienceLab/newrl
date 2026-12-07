@@ -94,14 +94,16 @@ to update a marker during playback.
 Velocity tracking tasks draw the commanded planar velocity in blue and the
 measured planar velocity in orange for the selected world. Both arrows use
 the same scale. The command is the one the policy sees for the next decision.
-Toggle either arrow under **Markers**, or set `viewer.task_visualizations=false`
+Toggle either arrow under **Markers → Task**, or set `viewer.task_visualizations=false`
 to skip task and sensor marker reads entirely. Height-map sensors draw green
 dots at valid terrain intersections for the selected world. Toggle each map
-under **Markers**. Contact sensors configured with `track_contact_pose=True`
+under **Markers → Sensors**. Contact sensors configured with `track_contact_pose=True`
 draw cyan dots at the current stance (`current_contact_pose_w`, hidden until
 that foot is loaded) and pink dots at the last completed stance
 (`last_contact_pose_w`, committed on lift-off). Toggle them under
-**Current contacts** and **Last contacts**.
+**Sensors**. The panel groups rows into **Sensors**, **Task**, **Estimators**,
+and **Scene**. A section checkbox toggles every row under it. Learner markers
+belong in **Estimators**; applied forces and terrain origins belong in **Scene**.
 Timeline frames keep the marker values
 that were drawn when the frame was published.
 
@@ -116,7 +118,7 @@ with the pose read when the frame is published, which lags it by one control
 step, as the velocity arrows do.
 
 `G1LAFAN1Tracking` shows a translucent G1 ghost at each world's current
-reference pose. Toggle **Reference motion** under **Scene**. Each ghost
+reference pose. Toggle **Reference motion** under **Markers → Task**. Each ghost
 follows its own clip and frame, including when scrubbing the timeline.
 
 Open **Camera preview** to inspect the selected world's cached RGB or depth

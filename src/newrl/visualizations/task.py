@@ -41,6 +41,11 @@ class TaskVisualization(Protocol):
         ...
 
     @property
+    def section(self) -> str:
+        """Markers-panel subsection. Sensors, Task, Estimators, or Scene."""
+        return "Task"
+
+    @property
     def markers(self) -> tuple[Marker | RobotGhost, ...]: ...
 
     def _initialize(self, scene: Scene) -> Self: ...
@@ -71,7 +76,7 @@ class TaskVisualizationPlayback:
             for name, source in env.perturbations.items()
             for overlay in source.visualizations(name)
         )
-        components = list(env.mdp.visualizations())
+        labeled = [(term, "Task") for term in env.mdp.visualizations()]
         active_sensors = set(env.scene.physical_read_plan) | set(env.scene.cameras)
         with env._stream():
             for name, sensor in env.scene.sensors.items():
@@ -86,17 +91,20 @@ class TaskVisualizationPlayback:
                         raise ValueError(f"Contact visualization requires solver contact tracking for {name}")
                     sensor.initialize(env.scene)
                     active_sensors.add(name)
-                components.extend(sensor_components)
+                labeled.extend((term, "Sensors") for term in sensor_components)
             visualize_policy = getattr(policy, "visualizations", None)
             if visualize_policy is not None:
-                components.extend(visualize_policy())
-            self.components = tuple(term._initialize(env.scene) for term in components)
+                labeled.extend((term, "Estimators") for term in visualize_policy())
+            self.components = tuple(
+                (term._initialize(env.scene), getattr(term, "section", default))
+                for term, default in labeled
+            )
         self.input_keys = tuple(dict.fromkeys(
-            key for term in self.components for key in term.input_fields
+            key for term, _ in self.components for key in term.input_fields
         ))
         self.inputs: TensorDict | None = None
         self.field_plan = env.scene.resolve_physical_fields(
-            set().union(*(term.physical_fields for term in self.components))
+            set().union(*(term.physical_fields for term, _ in self.components))
         )
         for name, fields in self.field_plan.items():
             if name in env.scene.sensors and name not in active_sensors:
@@ -104,16 +112,16 @@ class TaskVisualizationPlayback:
             if "joint_torque" in fields and not env.scene.needs_torque:
                 raise ValueError("Task visualization requires joint torque in the environment read plan")
         self.ghosts = set()
-        for term in self.components:
+        for term, section in self.components:
             for marker in term.markers:
                 if isinstance(marker, RobotGhost):
                     body_ids = env.scene.entities[marker.entity].body_indices[0].tolist()
-                    self.viewer.add_ghost(marker, body_ids)
+                    self.viewer.add_ghost(marker, body_ids, section=section)
                     self.ghosts.add(marker.name)
                 else:
-                    self.viewer.add_marker(marker)
+                    self.viewer.add_marker(marker, section=section)
         for marker, _ in self.perturbation_markers:
-            self.viewer.add_marker(marker)
+            self.viewer.add_marker(marker, section="Scene")
 
     def set_inputs(self, decision: TensorDict) -> None:
         """Keep the marker inputs a learner published in the latest decision."""
@@ -137,7 +145,7 @@ class TaskVisualizationPlayback:
         with env._stream():
             if self.components:
                 physical = env.scene.read(env.state, env.observables, field_plan=self.field_plan)
-                for term in self.components:
+                for term, _ in self.components:
                     if term.input_fields and self.inputs is None:
                         continue
                     for name, sample in term.sample(

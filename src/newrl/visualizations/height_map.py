@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 class HeightScan:
     sensor: str
     size: float
+    section: str = "Sensors"
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:

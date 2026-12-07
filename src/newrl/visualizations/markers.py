@@ -24,6 +24,8 @@ class Marker:
     size: float = 0.25
     color: int = 0xFFBA68
     group: str | None = None
+    section: str | None = None
+    """Markers panel subsection, such as Sensors, Task, Estimators, or Scene."""
     body: int | None = None
     visible: bool = True
 
@@ -31,6 +33,8 @@ class Marker:
         check_pose(self.pose)
         if self.kind not in ("frame", "arrow", "point", "points"):
             raise ValueError("Unknown marker kind")
+        if self.section is not None and not self.section.strip():
+            raise ValueError("Marker section must be a non-empty name")
         if self.kind == "points" and self.body is not None:
             raise ValueError("Batched point markers use world coordinates")
         if not isfinite(self.size) or self.size <= 0 or not 0 <= self.color <= 0xFFFFFF:
@@ -45,3 +49,4 @@ class RobotGhost:
     entity: str
     color: int = 0x55DDEE
     opacity: float = 0.34
+    section: str | None = None

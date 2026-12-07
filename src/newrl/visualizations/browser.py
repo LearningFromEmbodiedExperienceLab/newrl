@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 import shutil
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -141,7 +141,8 @@ class BrowserViewer(newton.viewer.ViewerNull):
         for i, (x, y, z) in enumerate(scene.terrain.tile_origins):
             self.add_marker(Marker(
                 name=f"Tile {i + 1}", kind="frame", pose=(x, y, z, 0, 0, 0, 1),
-                size=0.4, group="Terrain origins", visible=terrain_origin_frames,
+                size=0.4, group="Terrain origins", section="Scene",
+                visible=terrain_origin_frames,
             ))
         self.gpu_stats = b"null"
         self._stop_stats = Event()
@@ -463,16 +464,20 @@ class BrowserViewer(newton.viewer.ViewerNull):
             "opacities": [0.45],
         }
 
-    def add_marker(self, marker: Marker) -> None:
+    def add_marker(self, marker: Marker, *, section: str | None = None) -> None:
         """Register a marker before publishing the first viewport frame."""
+        if section is not None:
+            marker = replace(marker, section=section)
         if self.manifest is not None or marker.name in self._markers or marker.name in self._ghosts:
             raise ValueError("Register each marker once before the first frame")
         if marker.body is not None and not 0 <= marker.body < len(self._body_world):
             raise ValueError("Marker body index is out of range")
         self._markers[marker.name] = marker
 
-    def add_ghost(self, ghost: RobotGhost, body_ids: list[int]) -> None:
+    def add_ghost(self, ghost: RobotGhost, body_ids: list[int], *, section: str | None = None) -> None:
         """Reuse world zero's visual meshes as a template for each world's reference."""
+        if section is not None:
+            ghost = replace(ghost, section=section)
         if self.manifest is not None or ghost.name in self._ghosts or ghost.name in self._markers:
             raise ValueError("Register each marker once before the first frame")
         self._ghosts[ghost.name] = ghost, dict(zip(body_ids, range(len(body_ids)), strict=True))
