@@ -402,6 +402,38 @@ class RewardRangeTests(unittest.TestCase):
         physical = TensorDict({"robot": {"body_twist_w": twist, "body_pose_w": pose}}, [1])
         torch.testing.assert_close(term(physical, None), torch.tensor([[[0.0, -1.0, 0.5]]]))
 
+    def test_anchor_velocity_uses_the_anchor_heading(self):
+        robot = RobotEntity(
+            joint_names=(), joint_q_indices=None, joint_qd_indices=None, joint_target_indices=None, root_q_indices=None,
+            default_position=None,
+            body_names=("robot/base", "robot/foot"),
+            body_indices=torch.zeros(1, 2, dtype=torch.long),
+        )
+        robot.root_body_index = lambda model: 0
+        scene = SimpleNamespace(model=None, entities={"robot": robot})
+        term = BodyLinearVelocity("robot", "foot", frame="anchor")._initialize(scene)
+        # The anchor frame needs no body pose: the heading comes from mdp_state.
+        self.assertEqual(term.physical_fields, frozenset({("robot", "body_twist_w")}))
+        twist = torch.zeros(1, 2, 6)
+        twist[:, 1, :3] = torch.tensor([1.0, 0.0, 0.5])
+        physical = TensorDict({"robot": {"body_twist_w": twist}}, [1])
+        anchor = TensorDict({"anchor_pose": torch.tensor([[3.0, -2.0, 0.4, torch.pi / 2]])}, [1])
+        torch.testing.assert_close(
+            term(physical, anchor), torch.tensor([[[0.0, -1.0, 0.5]]]), atol=1e-6, rtol=1e-6,
+        )
+        with self.assertRaisesRegex(KeyError, "anchor_pose"):
+            term(physical, TensorDict({}, [1]))
+
+    def test_anchor_points_round_trip(self):
+        from newrl.mdp.anchor import points_to_anchor
+        from newrl.utils.math import yaw_rotate
+
+        pose = torch.tensor([[1.0, 2.0, 0.3, 0.7], [-1.0, 0.5, 0.0, -2.5]])
+        state = TensorDict({"anchor_pose": pose}, [2])
+        local = torch.randn(2, 3, 3)
+        world = pose[:, None, :3] + yaw_rotate(pose[:, None, 3].expand(2, 3), local)
+        torch.testing.assert_close(points_to_anchor(world, state), local, atol=1e-5, rtol=1e-5)
+
     def test_penalty_ranges_follow_weight_sign(self):
         for penalty in (ActionRate, JointAcc2, JointEnergy1, JointVel2, JointDeviation2):
             self.assertEqual(penalty(weight=2.0).range, (-float("inf"), 0.0))

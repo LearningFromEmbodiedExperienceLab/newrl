@@ -8,9 +8,10 @@ import torch
 
 from newrl.utils.config import runtime_field
 from newrl.utils.hashing import hashed_normal
-from newrl.utils.math import quat_rotate_inverse, yaw_rotate
+from newrl.utils.math import quat_rotate_inverse, quat_yaw, yaw_rotate
 from newrl.utils.string import resolve_matching_names_values
 from newrl.utils.symmetry import SymmetryTransform
+from .anchor import vectors_to_anchor
 from .terms import ObservationTerm
 
 if TYPE_CHECKING:
@@ -352,57 +353,61 @@ class _BodyVelocity(_BodyObservation):
 
     ``world`` leaves the stored twist unchanged. ``body`` and ``yaw`` rotate
     every selected body by the entity's free-root orientation, so foot
-    velocities share the base frame. The mirror signs then match the sagittal plane.
+    velocities share the base frame. ``anchor`` rotates by the heading of the
+    anchor an anchoring MDP keeps in ``mdp_state`` (see ``newrl.mdp.anchor``).
+    The mirror signs then match the sagittal plane of the chosen frame.
     """
 
-    frame: Literal["world", "body", "yaw"] = "world"
+    frame: Literal["world", "body", "yaw", "anchor"] = "world"
     _root: int | None = runtime_field()
 
     def __post_init__(self) -> None:
-        if self.frame not in ("world", "body", "yaw"):
+        if self.frame not in ("world", "body", "yaw", "anchor"):
             raise ValueError(f"Unknown velocity frame {self.frame!r}")
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
         fields = {(self.entity, "body_twist_w")}
-        if self.frame != "world":
+        if self.frame in ("body", "yaw"):
             fields.add((self.entity, "body_pose_w"))
         return frozenset(fields)
 
     @override
     def _initialize(self, scene: "Scene") -> Self:
         bound = super()._initialize(scene)
-        if self.frame == "world":
+        if self.frame not in ("body", "yaw"):
             return bound
         root = scene.entities[self.entity].root_body_index(scene.model)
         return replace(bound, _root=root)
 
-    def _velocity(self, physical_state: TensorDict, components: slice) -> torch.Tensor:
+    def _velocity(
+        self, physical_state: TensorDict, mdp_state: TensorDict, components: slice,
+    ) -> torch.Tensor:
         vector = self._read(physical_state, "body_twist_w")[..., components]
         if self.frame == "world":
             return vector
+        if self.frame == "anchor":
+            return vectors_to_anchor(vector, mdp_state)
         if self._root is None:
             raise RuntimeError("Initialize body velocity against a scene before evaluation")
         quat = physical_state[self.entity, "body_pose_w"][..., self._root, 3:7].unsqueeze(-2)
         if self.frame == "body":
             return quat_rotate_inverse(quat, vector)
-        x, y, z, w = quat.unbind(dim=-1)
-        yaw = torch.atan2(2 * (w * z + x * y), 1 - 2 * (y.square() + z.square()))
-        return yaw_rotate(-yaw.expand(vector.shape[:-1]), vector)
+        return yaw_rotate(-quat_yaw(quat).expand(vector.shape[:-1]), vector)
 
 
 class BodyLinearVelocity(_BodyVelocity):
     _mirror_signs = _POLAR_SIGNS
 
     def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
-        return self._velocity(physical_state, slice(0, 3))
+        return self._velocity(physical_state, mdp_state, slice(0, 3))
 
 
 class BodyAngularVelocity(_BodyVelocity):
     _mirror_signs = _AXIAL_SIGNS
 
     def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
-        return self._velocity(physical_state, slice(3, 6))
+        return self._velocity(physical_state, mdp_state, slice(3, 6))
 
 
 @dataclass(frozen=True)

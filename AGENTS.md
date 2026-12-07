@@ -226,7 +226,9 @@ next/
   initializes and selectively resets that history, updates it after scoring,
   and includes it in replay state. Preserve gradients through imagined history.
 - Term interfaces live in [terms.py](src/newrl/mdp/terms.py). Resolve scene
-  indices once in `_initialize(scene)`. Observation `shape` excludes the world dimension
+  indices once in `_initialize(scene)`. Terms with `frame="anchor"` read the gravity-aligned
+  anchor an anchoring MDP keeps in `mdp_state["anchor_pose"]` (x, y, z, yaw; see
+  [anchor.py](src/newrl/mdp/anchor.py)). Observation `shape` excludes the world dimension
   and is available after scene binding for scene-dependent terms. All batched
   scalar tensor fields have shape `[*batch, 1]`, including episode steps,
   individual rewards, episode-end flags, and task state such as RNG counters.
