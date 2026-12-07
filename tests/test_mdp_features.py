@@ -16,7 +16,8 @@ from newrl.mdp.rewards import (
     BodyLinearVelocity2,
     BodyUpright,
     SoftLanding,
-    FeetAirTime,
+    FeetAirTimeInRange,
+    FeetAirTimeOnContact,
     FootSlip,
     JointAcc2,
     JointDeviation2,
@@ -450,10 +451,17 @@ class RewardRangeTests(unittest.TestCase):
             resolve_physical_fields=lambda _: None,
             sensors={"feet": SimpleNamespace(body_ids=torch.zeros(2, 4))},
         )
-        air_time = FeetAirTime("feet", weight=0.5)
+        air_time = FeetAirTimeInRange("feet", weight=0.5)
         self.assertEqual(air_time.range, (0.0, float("inf")))
         self.assertEqual(air_time._initialize(scene).range, (0.0, 2.0))
-        self.assertEqual(FeetAirTime("feet", weight=-0.5)._initialize(scene).range, (-2.0, 0.0))
+        self.assertEqual(FeetAirTimeInRange("feet", weight=-0.5)._initialize(scene).range, (-2.0, 0.0))
+        on_contact = FeetAirTimeOnContact("feet", weight=0.5, threshold=0.5, threshold_max=1.0)
+        self.assertEqual(on_contact.range, (-float("inf"), float("inf")))
+        self.assertEqual(on_contact._initialize(scene).range, (-1.0, 1.0))
+        self.assertEqual(
+            FeetAirTimeOnContact("feet", weight=-0.5, threshold=0.5, threshold_max=1.0)._initialize(scene).range,
+            (-1.0, 1.0),
+        )
 
 
 def _bind_joints(term, names=("LF_HAA", "LF_KFE")):

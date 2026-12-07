@@ -7,7 +7,7 @@ import warp as wp
 from tensordict import TensorDict
 
 from newrl.sensors.contact import _accumulate_forces, _update_contact_history
-from newrl.mdp.rewards import FeetAirTime
+from newrl.mdp.rewards import FeetAirTimeInRange, FeetAirTimeOnContact
 
 
 class ContactHistoryTests(unittest.TestCase):
@@ -90,7 +90,7 @@ class ContactHistoryTests(unittest.TestCase):
         torch.testing.assert_close(wp.to_torch(substep_force)[:, 2], torch.tensor([0.0, 0.5]))
 
     def test_air_time_reward_strict_thresholds(self):
-        reward = FeetAirTime("feet", weight=2.0, threshold_min=0.1, threshold_max=0.5)
+        reward = FeetAirTimeInRange("feet", weight=2.0, threshold_min=0.1, threshold_max=0.5)
         physical = TensorDict(
             {
                 "feet": {
@@ -102,3 +102,16 @@ class ContactHistoryTests(unittest.TestCase):
             batch_size=[2],
         )
         torch.testing.assert_close(reward(physical, None), torch.tensor([[2.0], [6.0]]))
+
+    def test_air_time_on_contact_uses_last_air_at_touchdown(self):
+        reward = FeetAirTimeOnContact("feet", weight=2.0, threshold=0.5, threshold_max=1.0)
+        physical = TensorDict(
+            {
+                "feet": {
+                    "first_contact": torch.tensor([[True, False, True], [False, False, True]]),
+                    "last_air_time": torch.tensor([[0.7, 1.0, 0.4], [0.9, 0.2, 2.0]]),
+                }
+            },
+            batch_size=[2],
+        )
+        torch.testing.assert_close(reward(physical, None), torch.tensor([[0.2], [1.0]]))

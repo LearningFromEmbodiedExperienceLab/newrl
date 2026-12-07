@@ -264,10 +264,10 @@ class UndesiredContact:
 
 
 @dataclass(frozen=True)
-class FeetAirTime:
-    """Reward the number of feet with current air time strictly inside a range.
+class FeetAirTimeInRange:
+    """Reward the number of feet whose current air time lies strictly in a range.
 
-    This follows mjlab's velocity-task feet_air_time without command gating.
+    This is mjlab's velocity-task feet_air_time, without command gating.
     """
 
     sensor: str
@@ -299,6 +299,50 @@ class FeetAirTime:
         air = physical_state[self.sensor, "current_air_time"]
         in_range = (air > self.threshold_min) & (air < self.threshold_max)
         return self.weight * in_range.sum(dim=-1, keepdim=True).float()
+
+
+@dataclass(frozen=True)
+class FeetAirTimeOnContact:
+    """Reward completed air time above a threshold at first contact.
+
+    This is Isaac Lab's velocity-task feet_air_time, without command gating.
+    Each foot that touched down this control step contributes
+    ``min(last_air_time, threshold_max) - threshold``. The upper clamp stops
+    a hovering foot from accumulating unbounded credit.
+    """
+
+    sensor: str
+    weight: float
+    threshold: float = 0.5
+    threshold_max: float = 1.0
+    _num_feet: int | None = runtime_field()
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.threshold < self.threshold_max < inf:
+            raise ValueError("Air-time thresholds must satisfy 0 <= threshold < threshold_max")
+
+    @property
+    def range(self) -> tuple[float, float]:
+        n = inf if self._num_feet is None else self._num_feet
+        lo, hi = -self.threshold * n, (self.threshold_max - self.threshold) * n
+        if self.weight == 0.0:
+            return 0.0, 0.0
+        a, b = self.weight * lo, self.weight * hi
+        return min(a, b), max(a, b)
+
+    @property
+    def physical_fields(self) -> frozenset[tuple[str, str]]:
+        return frozenset({(self.sensor, "first_contact"), (self.sensor, "last_air_time")})
+
+    def _initialize(self, scene: "Scene") -> Self:
+        scene.resolve_physical_fields(self.physical_fields)
+        sensor = scene.sensors[self.sensor]
+        return replace(self, _num_feet=sensor.body_ids.shape[-1])
+
+    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
+        first = physical_state[self.sensor, "first_contact"].float()
+        last_air = physical_state[self.sensor, "last_air_time"].clamp(max=self.threshold_max)
+        return self.weight * ((last_air - self.threshold) * first).sum(dim=-1, keepdim=True)
 
 
 @dataclass(frozen=True)

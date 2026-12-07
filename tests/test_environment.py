@@ -504,9 +504,10 @@ class EnvironmentTests(unittest.TestCase):
                 self.assertTrue(torch.isfinite(sensor["current_contact_pose_w"]).all())
                 self.assertEqual(sensor["current_contact_pose_w"].shape[-1], 7)
                 self.assertEqual(sensor["last_contact_pose_w"].shape[-1], 7)
-                air = sensor["current_air_time"]
-                weight = dict(env.mdp.rewards["regularization"].terms)["feet_air_time"].weight
-                expected_reward = weight * ((air > 0.05) & (air < 0.5)).sum(
+                term = dict(env.mdp.rewards["regularization"].terms)["feet_air_time"]
+                first = sensor["first_contact"].float()
+                last_air = sensor["last_air_time"].clamp(max=term.threshold_max)
+                expected_reward = term.weight * ((last_air - term.threshold) * first).sum(
                     -1, keepdim=True
                 )
                 torch.testing.assert_close(

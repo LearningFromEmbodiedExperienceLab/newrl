@@ -1,6 +1,7 @@
 """Velocity-tracking presets for legged and wheeled robots."""
 
 from collections.abc import Callable
+from dataclasses import replace
 
 from newrl.assets.robots import (
     RobotConfig, assetx_as2, assetx_as2w, assetx_as2w_sphere,
@@ -17,7 +18,7 @@ from newrl.mdp.rewards import (
     BodyAngularVelocity2,
     BodyLinearVelocity2,
     BodyUpright,
-    FeetAirTime,
+    FeetAirTimeOnContact,
     FootSlip,
     JointDeviation2,
     JointEnergy1,
@@ -57,12 +58,14 @@ def _velocity_task(
         "joint_energy1": JointEnergy1(weight=0.0002),
         "joint_vel2": JointVel2(weight=0.0002),
     }
-    sensors = {"feet_ground": ContactSensorConfig("robot", feet, track_air_time=True, track_contact_pose=True)}
+    sensors = {"feet_ground": ContactSensorConfig(
+        "robot", feet, track_air_time=True, track_first_contact=True, track_contact_pose=True,
+    )}
     if calves is not None:
         regularization["undesired_contact"] = UndesiredContact("calves_ground", weight=1.0)
         sensors["calves_ground"] = ContactSensorConfig("robot", calves)
     if foot_slip_weight is not None:
-        regularization["feet_air_time"] = FeetAirTime(sensor="feet_ground", weight=0.2)
+        regularization["feet_air_time"] = FeetAirTimeOnContact(sensor="feet_ground", weight=0.2)
         regularization["foot_slip"] = FootSlip(sensor="feet_ground", weight=foot_slip_weight)
     regularization["survival"] = Survival(weight=1.0)
     mdp = VelocityMDP(
@@ -123,6 +126,11 @@ def SpotLocoFlat(*, history: int = 1, contact_observation: bool = False, foot_sl
     task.sensors["illegal_ground"] = ContactSensorConfig(
         "robot", ("base_link", r"(fl|fr|hl|hr)_uleg"),
     )
+    # Spot is a large quadruped, so the period should be long enough.
+    terms = dict(task.mdp.rewards["regularization"].terms)
+    terms["feet_air_time"] = replace(terms["feet_air_time"], threshold=0.9, threshold_max=1.0)
+    terms["soft_landing"] = SoftLanding("feet_ground", weight=0.01, threshold=50.0)
+    task.mdp.rewards["regularization"] = RewardGroup(terms)
     task.mdp.terminations["illegal_contact"] = IllegalContact("illegal_ground")
     return task
 

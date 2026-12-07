@@ -197,10 +197,12 @@ down. `*_valid` is false until that sample exists. These histories are
 checkpointed and cleared for selected worlds on reset. `LastContactPosition`
 reads the last (completed) translation in world, root-body, or yaw coordinates.
 
-`FeetAirTime` rewards each foot whose current air time lies strictly between
-its configured thresholds, following mjlab's velocity task without command
-gating. The locomotion preset enables the term and
-air-time tracking.
+`FeetAirTimeInRange` (mjlab) rewards each foot whose current air time lies
+strictly between its configured thresholds. `FeetAirTimeOnContact` (Isaac Lab)
+credits ``min(last_air_time, threshold_max) - threshold`` on first contact.
+The upper clamp stops a hovering foot from accumulating unbounded credit.
+Neither gates on the velocity command. The locomotion preset enables the
+Isaac Lab term with air-time and first-contact tracking.
 
 ## Randomization and wheeled robots
 
