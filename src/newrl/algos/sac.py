@@ -12,7 +12,8 @@ from torch import nn
 from newrl.algos.common.batch import group_width, stack_groups
 from newrl.algos.common.capture import CapturedUpdate
 from newrl.algos.common.modules import (
-    BODY_ARCHITECTURES, RESIDUAL_NORMS, BodyArchitecture, ResidualNorm, build_body, hold_out_net,
+    BODY_ARCHITECTURES, RESIDUAL_NORMS, BodyArchitecture, ResidualNorm, build_body, floored_log_std,
+    hold_out_net, std_ceiling_penalty,
 )
 from newrl.algos.common.normalization import EmpiricalNormalization, RewardNormalization
 from newrl.algos.common.optimizer import build_optimizer
@@ -60,6 +61,12 @@ class SACConfig:
     tau_critic: float = 0.02
     target_action_noise: float = 0.01
     soft_bound: float = 2 * math.pi
+    # Policy std bounds: a smooth floor at min_std and a soft quadratic wall above
+    # max_std. init_std=None starts every dimension at max_std, so early replay
+    # spans a wide action range before the critic shapes the policy.
+    min_std: float = 1e-3
+    max_std: float = 1.0
+    init_std: float | None = None
     max_grad_norm: float = 1.0
     critic: Literal["scalar", "c51", "classification"] = "c51"
     num_critics: int = 2
@@ -124,6 +131,9 @@ class SACConfig:
         if min(self.lr, self.alpha_lr, self.alpha_gain, self.alpha_init, self.target_entropy_sigma,
                self.soft_bound, self.max_grad_norm) <= 0 or self.target_action_noise < 0:
             raise ValueError("Invalid SAC optimization parameter")
+        init_std = self.max_std if self.init_std is None else self.init_std
+        if not 0 < self.min_std < init_std <= self.max_std:
+            raise ValueError(f"{self.algo_id} requires 0 < min_std < init_std <= max_std")
         for architecture, hidden in ((self.actor_architecture, self.actor_hidden),
                                      (self.critic_architecture, self.critic_hidden)):
             if architecture not in BODY_ARCHITECTURES:
@@ -158,8 +168,10 @@ cs.store(SACConfig.algo_id, SACConfig(), group="algo")
 
 class Actor(nn.Module):
     def __init__(self, obs_dim: int, action_dim: int, hidden: tuple[int, ...],
-                 architecture: BodyArchitecture = "mlp", residual_norm: ResidualNorm = "rms") -> None:
+                 architecture: BodyArchitecture = "mlp", residual_norm: ResidualNorm = "rms", *,
+                 min_std: float, init_std: float) -> None:
         super().__init__()
+        self.min_std, self.init_std = min_std, init_std
         # AA's actor input projection keeps the default initialization.
         self.body = build_body(obs_dim, hidden, architecture, residual_norm=residual_norm, orthogonal_input=False)
         self.head = nn.Linear(hidden[-1], 2 * action_dim)
@@ -170,8 +182,7 @@ class Actor(nn.Module):
     @override
     def forward(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         mean, raw = self.head(self.body(obs)).chunk(2, dim=-1)
-        log_std = math.log(0.001) * (1 - torch.tanh(raw)) * 0.5
-        return mean, log_std.exp()
+        return mean, floored_log_std(raw, self.min_std, self.init_std).exp().to(mean.dtype)
 
     def distribution(self, obs: torch.Tensor) -> torch.distributions.Normal:
         mean, std = self(obs)
@@ -263,7 +274,9 @@ class SAC(nn.Module):
         super().__init__()
         self.cfg, self.reward_groups, self.num_envs = cfg, reward_groups, num_envs
         self.action_dim = action_dim
-        self.actor = Actor(policy_dim, action_dim, cfg.actor_hidden, cfg.actor_architecture, cfg.residual_norm)
+        self.actor = Actor(policy_dim, action_dim, cfg.actor_hidden, cfg.actor_architecture, cfg.residual_norm,
+                           min_std=cfg.min_std,
+                           init_std=cfg.max_std if cfg.init_std is None else cfg.init_std)
         # One head per reward group plus a final head for the soft entropy bonus.
         self.critic = Critic(cfg, critic_dim, action_dim, len(reward_groups) + 1)
         self.actor_target = copy.deepcopy(self.actor).requires_grad_(False)
@@ -660,7 +673,8 @@ class SAC(nn.Module):
         values = (aggregate_critics(critic.values(q_predictions.float(), support), cfg.policy_q_aggregation)
                   * value_scale).sum(-1, keepdim=True)
         loss = (self.log_alpha.exp().detach() * log_prob * self.entropy_scale - values
-                + 0.01 * (distribution.mean / cfg.soft_bound).pow(6).sum(-1, keepdim=True)).mean()
+                + 0.01 * (distribution.mean / cfg.soft_bound).pow(6).sum(-1, keepdim=True)
+                + std_ceiling_penalty(distribution.stddev, cfg.max_std)).mean()
         return loss, log_prob.detach(), entropy.detach(), action.detach()
 
     def _update_actor_batch(self, batch: TensorDict) -> TensorDict:

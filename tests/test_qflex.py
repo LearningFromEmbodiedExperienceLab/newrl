@@ -11,6 +11,7 @@ import torch
 from tensordict import TensorDict
 
 from newrl.algos.qflex import Qflex, QflexConfig
+from newrl.algos.common.modules import std_ceiling_penalty
 from newrl.algos.sac import SAC, SACConfig
 
 
@@ -242,7 +243,8 @@ class QflexTests(unittest.TestCase):
                 values = agent._policy_value(obs, action, critic).sum(-1, keepdim=True)
                 log_prob = distribution.log_prob(action).sum(-1, keepdim=True)
                 expected = (agent._alpha() * log_prob * agent.entropy_scale - values
-                            + 0.01 * (distribution.mean / agent.cfg.soft_bound).pow(6).sum(-1, keepdim=True)).mean()
+                            + 0.01 * (distribution.mean / agent.cfg.soft_bound).pow(6).sum(-1, keepdim=True)
+                            + std_ceiling_penalty(distribution.stddev, agent.cfg.max_std)).mean()
             losses[source] = agent._update_actor_batch(batch)["actor/loss"]
             torch.testing.assert_close(losses[source], expected)
             self.assertTrue(all(p.grad is None for p in agent.critic.parameters()))

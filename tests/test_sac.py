@@ -16,7 +16,7 @@ from newrl.algos.common.support import ValueSupport
 from newrl.mdp.base import RewardGroup
 from newrl.mdp.rewards import Survival
 from newrl.algos.common.policy_evaluation import n_step_return
-from newrl.algos.common.modules import hold_out_net
+from newrl.algos.common.modules import hold_out_net, std_ceiling_penalty
 from newrl.algos.common.optimizer import MuonAdamW
 from newrl.tasks.locomotion import AS2WLocoFlat
 from newrl.env import StatefulEnvironment
@@ -265,7 +265,8 @@ class SACCriticTests(unittest.TestCase):
                     values = critic.values(critic(batch["observation", "obs"], action),
                                            learner._support()).mean(-2).sum(-1, keepdim=True)
                     expected = (learner.log_alpha.exp() * log_prob * learner.entropy_scale - values
-                                + 0.01 * (distribution.mean / cfg.soft_bound).pow(6).sum(-1, keepdim=True)).mean()
+                                + 0.01 * (distribution.mean / cfg.soft_bound).pow(6).sum(-1, keepdim=True)
+                                + std_ceiling_penalty(distribution.stddev, cfg.max_std)).mean()
                 target_before = [p.clone() for p in learner.critic_target.parameters()]
                 metrics = learner._update_actor_batch(batch)
                 torch.testing.assert_close(metrics["actor/loss"], expected)
@@ -392,7 +393,8 @@ class SACCriticTests(unittest.TestCase):
                     log_prob = distribution.log_prob(action).sum(-1, keepdim=True)
                     expected = (learner.log_alpha.exp() * log_prob * learner.entropy_scale
                                 - reduced.sum(-1, keepdim=True)
-                                + 0.01 * (action / cfg.soft_bound).pow(6).sum(-1, keepdim=True)).mean()
+                                + 0.01 * (action / cfg.soft_bound).pow(6).sum(-1, keepdim=True)
+                                + std_ceiling_penalty(distribution.stddev, cfg.max_std)).mean()
                 metrics = learner._update_actor_batch(batch)
                 torch.testing.assert_close(metrics["actor/loss"], expected)
 
@@ -439,8 +441,38 @@ class SACCriticTests(unittest.TestCase):
             values = learner.critic.values(learner.critic(obs, action), None).mean(-2)
             soft = (values[..., :2] * divisor * 0.5).sum(-1, keepdim=True) + values[..., 2:]
             expected = (learner.log_alpha.exp() * log_prob * learner.entropy_scale - soft
-                        + 0.01 * (distribution.mean / cfg.soft_bound).pow(6).sum(-1, keepdim=True)).mean()
+                        + 0.01 * (distribution.mean / cfg.soft_bound).pow(6).sum(-1, keepdim=True)
+                        + std_ceiling_penalty(distribution.stddev, cfg.max_std)).mean()
         torch.testing.assert_close(learner._update_actor_batch(batch)["actor/loss"], expected)
+
+    def test_actor_std_starts_at_ceiling_with_live_gradient(self):
+        def make(**overrides):
+            cfg = SACConfig(critic="scalar", actor_hidden=(8,), critic_hidden=(8,),
+                            policy_obs_keys=("obs",), critic_obs_keys=("obs",), **overrides)
+            return SAC(cfg, 3, 3, 2, ("a",), 1)
+
+        obs = torch.randn(5, 3)
+        _, std = make(max_std=0.8).actor(obs)
+        torch.testing.assert_close(std, torch.full((5, 2), 0.8))
+        actor = make(init_std=0.2).actor
+        _, std = actor(obs)
+        torch.testing.assert_close(std, torch.full((5, 2), 0.2))
+        # Far below the floor the std settles at min_std.
+        with torch.no_grad():
+            actor.head.bias[2:] = -50.0
+        _, std = actor(obs)
+        torch.testing.assert_close(std, torch.full((5, 2), 1e-3))
+
+        actor = make().actor
+        _, std = actor(obs)
+        (std.log().sum() + std_ceiling_penalty(std, 1.0).sum()).backward()
+        self.assertGreater(float(actor.head.bias.grad[2:].abs().min()), 0.9)
+        above = torch.full((1, 2), 1.1)
+        torch.testing.assert_close(std_ceiling_penalty(above, 1.0), 2 * math.log(1.1) ** 2 * torch.ones(1, 1))
+        torch.testing.assert_close(std_ceiling_penalty(torch.full((1, 2), 0.5), 1.0), torch.zeros(1, 1))
+        for overrides in ({"min_std": 0.0}, {"max_std": 1e-3}, {"init_std": 1.5}, {"init_std": 1e-3}):
+            with self.subTest(**overrides), self.assertRaises(ValueError):
+                make(**overrides)
 
     def test_reward_normalization_keeps_raw_units_until_two_samples(self):
         norm = RewardNormalization(0.9, 2.0)
