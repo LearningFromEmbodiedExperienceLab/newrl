@@ -10,6 +10,7 @@ import newton
 from newrl.tasks.locomotion import AS2LocoFlat
 from newrl.tasks.locomotion import G1LocoFlat
 from newrl.tasks.locomotion import SpotLocoFlat
+from newrl.tasks.motion_tracking import G1LAFAN1Tracking
 from newrl.mdp.actions import ActionLayout
 from newrl.assets.robots import (
     ActuatorGroup, RobotConfig, assetx_as2, assetx_as2w, assetx_as2w_sphere,
@@ -205,6 +206,12 @@ class ActuatorSpecTests(unittest.TestCase):
         self.assertTrue(set(bodies) <= set(config.body_mirror))
         SymmetryTransform.from_names(bodies, config.body_mirror)
 
+    def test_lafan1_g1_keeps_sliding_contact_on_non_feet(self):
+        loco = assetx_g1()
+        tracking = G1LAFAN1Tracking().robots["robot"]()
+        self.assertEqual(loco.contact_condim, {r".*_ankle_roll_link": 6, ".*": 1})
+        self.assertEqual(tracking.contact_condim, {r".*_ankle_roll_link": 6, ".*": 3})
+
     def test_spot_and_as2_cover_their_joints(self):
         for factory, task, hip_stiffness, calf_armature, scale in (
             (assetx_spot, SpotLocoFlat, 60.0, 0.01, 0.5),
@@ -237,6 +244,81 @@ class ActuatorSpecTests(unittest.TestCase):
         self.assertIn("grasp_point", bodies)
         self.assertTrue(set(bodies) <= set(config.body_mirror))
         SymmetryTransform.from_names(bodies, config.body_mirror)
+
+    def test_per_body_contact_material_and_priority(self):
+        from dataclasses import replace
+
+        def import_robot(builder, *args, **kwargs):
+            joints = []
+            for name in ("base", "left_foot", "right_foot"):
+                body = builder.add_link(label=f"robot/{name}", mass=1.0)
+                builder.add_shape_sphere(body, radius=0.05)
+                joints.append(builder.add_joint_free(child=body))
+            builder.add_articulation(joints)
+
+        with tempfile.TemporaryDirectory() as directory:
+            asset = Path(directory) / "robot.usda"
+            asset.touch()
+            base_cfg = RobotConfig(
+                asset=asset, position=(0, 0, 0), joint_position=(),
+                stiffness=(), damping=(), armature=(),
+            )
+            with patch.object(newton.ModelBuilder, "add_usd", import_robot):
+                # Defaults: condim=3, friction=0.75, priority=1 (above terrain's 0).
+                default_robot = base_cfg.build()
+                self.assertEqual(
+                    default_robot.shape_material_friction_mode,
+                    [int(newton.ShapeFrictionMode.SLIDING)] * 3,
+                )
+                self.assertEqual(default_robot.shape_material_mu, [0.75, 0.75, 0.75])
+                self.assertEqual(
+                    default_robot.custom_attributes["mujoco:geom_priority"].values,
+                    {0: 1, 1: 1, 2: 1},
+                )
+
+                # Per-body overrides + replication + terrain + SolverMuJoCo.
+                cfg = replace(
+                    base_cfg,
+                    contact_condim={".*_foot": 6, ".*": 1},
+                    contact_friction={".*_foot": (1.0, 5e-3, 5e-4)},
+                    contact_priority={".*_foot": 2},
+                )
+                robot = cfg.build()
+                replicated = newton.ModelBuilder(up_axis=newton.Axis.Z)
+                replicated.replicate(robot, copy_count=2)
+                replicated.add_ground_plane()
+                replicated_model = replicated.finalize(device="cpu")
+                # 2 worlds * 3 robot shapes + 1 terrain plane (priority 0).
+                self.assertEqual(
+                    replicated_model.mujoco.geom_priority.numpy().tolist(),
+                    [1, 2, 2, 1, 2, 2, 0],
+                )
+
+                scene = newton.ModelBuilder(up_axis=newton.Axis.Z)
+                scene.replicate(robot, copy_count=1)
+                scene.add_ground_plane()
+                model = scene.finalize(device="cpu")
+                solver = newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=True)
+                # Worldbody terrain plane is geom 0 (priority 0, condim 3); robot geoms follow.
+                condim = solver.mj_model.geom_condim
+                priority = solver.mj_model.geom_priority
+                friction = solver.mj_model.geom_friction
+                self.assertEqual(condim.tolist(), [3, 1, 6, 6])
+                self.assertEqual(priority.tolist(), [0, 1, 2, 2])
+                self.assertAlmostEqual(friction[1, 0], 0.75, places=5)
+                self.assertAlmostEqual(friction[2, 0], 1.0, places=5)
+                self.assertAlmostEqual(friction[2, 1], 5e-3, places=6)
+                self.assertAlmostEqual(friction[2, 2], 5e-4, places=6)
+
+                with self.assertRaisesRegex(ValueError, "shadowed"):
+                    replace(base_cfg, contact_condim={".*": 1, ".*_foot": 6}).build()
+
+            with self.assertRaisesRegex(ValueError, "contact_condim"):
+                replace(base_cfg, contact_condim=2)
+            with self.assertRaisesRegex(ValueError, "contact_friction"):
+                replace(base_cfg, contact_friction=-0.1)
+            with self.assertRaisesRegex(ValueError, "contact_priority"):
+                replace(base_cfg, contact_priority=True)
 
 
 if __name__ == "__main__":

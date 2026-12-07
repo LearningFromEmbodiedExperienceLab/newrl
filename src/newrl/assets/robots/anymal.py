@@ -5,7 +5,7 @@ import yaml
 
 from newrl.utils.symmetry import mirrored
 
-from .config import RobotConfig
+from .config import RobotConfig, legged_foot_contact
 
 
 def newton_anymal_c() -> RobotConfig:
@@ -33,4 +33,5 @@ def newton_anymal_c() -> RobotConfig:
             "LF_FOOT": "RF_FOOT",
             "LH_FOOT": "RH_FOOT",
         }),
+        **legged_foot_contact(r".*_FOOT"),
     )

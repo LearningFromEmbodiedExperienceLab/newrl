@@ -1,6 +1,8 @@
 """Humanoid reference-motion tracking presets."""
 
-from newrl.assets.robots import assetx_g1
+from dataclasses import replace
+
+from newrl.assets.robots import assetx_g1, legged_foot_contact
 from newrl.collision import MujocoCollisionConfig
 from newrl.configs import EnvironmentConfig
 from newrl.mdp.base import ObservationGroup, RewardGroup
@@ -63,9 +65,14 @@ def G1LAFAN1Tracking(*, history: int = 1) -> EnvironmentConfig:
         truncations={"timeout": Timeout(1000), "clip_end": ClipEnd()},
     )
     return EnvironmentConfig(
-        name="G1LAFAN1Tracking", num_envs=4096, robots={"robot": assetx_g1},
+        name="G1LAFAN1Tracking", num_envs=4096, robots={"robot": _g1_lafan1},
         mdp=mdp, compile_mdp=True, solver=MujocoSimConfig(), collision=MujocoCollisionConfig(),
     )
+
+
+def _g1_lafan1():
+    """Get-up motions need sliding friction on non-foot bodies (condim 3), not frictionless 1."""
+    return replace(assetx_g1(), **legged_foot_contact(r".*_ankle_roll_link", body_condim=3))
 
 
 cs.store("G1LAFAN1Tracking", G1LAFAN1Tracking, group="task", factory=True)

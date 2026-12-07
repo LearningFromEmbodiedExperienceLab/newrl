@@ -116,8 +116,10 @@ def SpotLocoFlat(*, history: int = 1, contact_observation: bool = False, foot_sl
         base="base_link", feet=".*_foot", calves=r"(fl|fr|hl|hr)_lleg",
         history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight,
     )
-    task.sensors["thighs_ground"] = ContactSensorConfig("robot", r"(fl|fr|hl|hr)_uleg")
-    task.mdp.terminations["illegal_contact"] = IllegalContact("thighs_ground")
+    task.sensors["illegal_ground"] = ContactSensorConfig(
+        "robot", ("base_link", r"(fl|fr|hl|hr)_uleg"),
+    )
+    task.mdp.terminations["illegal_contact"] = IllegalContact("illegal_ground")
     return task
 
 

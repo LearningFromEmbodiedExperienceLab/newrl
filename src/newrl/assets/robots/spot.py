@@ -17,7 +17,7 @@ from assetx import (
 from newrl.utils.symmetry import mirrored
 
 from ..cooking import cooked_robot, cooked_usd, robot_model_dir
-from .config import ActuatorGroup, RobotConfig
+from .config import ActuatorGroup, RobotConfig, legged_foot_contact
 
 MENAGERIE_SPOT = (
     "https://github.com/google-deepmind/mujoco_menagerie/tree/"
@@ -158,6 +158,7 @@ def assetx_spot() -> RobotConfig:
         actuators=_spot_leg_actuators(),
         joint_mirror=_spot_leg_joint_mirror(),
         body_mirror=_spot_leg_body_mirror(),
+        **legged_foot_contact(r".*_foot"),
     )
 
 
@@ -208,4 +209,5 @@ def assetx_spot_arm() -> RobotConfig:
             **_spot_leg_body_mirror(),
             **{name: name for name in _SPOT_ARM_BODIES},
         }),
+        **legged_foot_contact(r".*_foot"),
     )

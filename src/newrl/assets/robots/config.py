@@ -13,6 +13,30 @@ from newrl.utils.string import resolve_scene_names
 
 
 ValueSpec = float | dict[str, float]
+FrictionValue = float | tuple[float, ...]
+_DEFAULT_CONTACT_FRICTION = 0.75
+_DEFAULT_CONTACT_CONDIM = 3
+_DEFAULT_CONTACT_PRIORITY = 1
+_CONDIM_TO_FRICTION_MODE = {
+    1: newton.ShapeFrictionMode.NONE,
+    3: newton.ShapeFrictionMode.SLIDING,
+    4: newton.ShapeFrictionMode.SLIDING_TORSIONAL,
+    6: newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING,
+}
+
+_FOOT_CONTACT_FRICTION = (1.0, 5e-3, 5e-4)
+_FOOT_CONTACT_PRIORITY = 2
+
+
+def legged_foot_contact(
+    foot_bodies: str, *, body_condim: int = 1,
+) -> dict[str, int | dict[str, int | FrictionValue]]:
+    """mjlab-style foot contact: condim 6 on feet; ``body_condim`` on other bodies (default 1)."""
+    return {
+        "contact_condim": {foot_bodies: 6, ".*": body_condim},
+        "contact_friction": {foot_bodies: _FOOT_CONTACT_FRICTION},
+        "contact_priority": {foot_bodies: _FOOT_CONTACT_PRIORITY},
+    }
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -100,7 +124,16 @@ class RobotConfig:
     contact_stiffness: float = 5.0e4
     contact_damping: float = 5.0e2
     contact_friction_stiffness: float = 1.0e3
-    contact_friction: float = 0.75
+    contact_friction: FrictionValue | dict[str, FrictionValue] = _DEFAULT_CONTACT_FRICTION
+    """Sliding, optional torsional, and optional rolling friction per body.
+
+    Accepts a float, a 1-/2-/3-tuple ``(sliding[, torsional[, rolling]])``, or a
+    body-pattern dict evaluated in order (unmatched bodies keep the default).
+    """
+    contact_condim: int | dict[str, int] = _DEFAULT_CONTACT_CONDIM
+    """MuJoCo contact dimension (1, 3, 4, or 6) per body, or a body-pattern dict."""
+    contact_priority: int | dict[str, int] = _DEFAULT_CONTACT_PRIORITY
+    """MuJoCo geom priority per body (defaults to 1, above terrain's 0)."""
     joint_mirror: dict[str, tuple[str, int]] = field(default_factory=dict)
     body_mirror: dict[str, tuple[str, int]] = field(default_factory=dict)
     wheels: tuple[RoundedWheel, ...] = ()
@@ -116,6 +149,9 @@ class RobotConfig:
             value is None for value in (self.stiffness, self.damping, self.armature)
         ):
             raise ValueError("Actuator gains require actuators or explicit sequences")
+        _validate_body_spec(self.contact_condim, _parse_condim)
+        _validate_body_spec(self.contact_friction, _parse_friction)
+        _validate_body_spec(self.contact_priority, _parse_priority)
 
     def build(self, *, wheel_mesh_segments: int | None = None) -> newton.ModelBuilder:
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
@@ -128,7 +164,7 @@ class RobotConfig:
         builder.default_shape_cfg.ke = self.contact_stiffness
         builder.default_shape_cfg.kd = self.contact_damping
         builder.default_shape_cfg.kf = self.contact_friction_stiffness
-        builder.default_shape_cfg.mu = self.contact_friction
+        builder.default_shape_cfg.mu = _DEFAULT_CONTACT_FRICTION
         if not self.asset.is_file():
             raise FileNotFoundError(f"Missing robot asset {self.asset}")
         builder.add_usd(
@@ -138,6 +174,29 @@ class RobotConfig:
             collapse_fixed_joints=False,
             enable_self_collisions=False,
         )
+        friction_modes = _resolve_body_values(
+            self.contact_condim, builder.body_label, _DEFAULT_CONTACT_CONDIM, _parse_condim, "contact_condim",
+        )
+        frictions = _resolve_body_values(
+            self.contact_friction, builder.body_label, _DEFAULT_CONTACT_FRICTION, _parse_friction, "contact_friction",
+        )
+        priorities = _resolve_body_values(
+            self.contact_priority, builder.body_label, _DEFAULT_CONTACT_PRIORITY, _parse_priority, "contact_priority",
+        )
+        priority_values = builder.custom_attributes["mujoco:geom_priority"].values
+        for body, (mode, friction, priority) in enumerate(
+            zip(friction_modes, frictions, priorities, strict=True)
+        ):
+            for shape in builder.body_shapes[body]:
+                if not builder.shape_flags[shape] & newton.ShapeFlags.COLLIDE_SHAPES:
+                    continue
+                builder.shape_material_friction_mode[shape] = int(mode)
+                builder.shape_material_mu[shape] = friction[0]
+                if len(friction) >= 2:
+                    builder.shape_material_mu_torsional[shape] = friction[1]
+                if len(friction) == 3:
+                    builder.shape_material_mu_rolling[shape] = friction[2]
+                priority_values[shape] = priority
         if self.self_collision_groups:
             allowed = set()
             for patterns in self.self_collision_groups:
@@ -236,6 +295,63 @@ class RobotConfig:
         if missing:
             raise ValueError(f"Actuator groups do not cover {missing}")
         return stiffness, damping, armature, effort, velocity, friction, viscous
+
+
+def _parse_condim(value: int) -> newton.ShapeFrictionMode:
+    if type(value) is not int or value not in _CONDIM_TO_FRICTION_MODE:
+        raise ValueError(f"contact_condim must be 1, 3, 4, or 6 (got {value!r})")
+    return _CONDIM_TO_FRICTION_MODE[value]
+
+
+def _parse_priority(value: int) -> int:
+    if type(value) is not int:
+        raise ValueError(f"contact_priority must be an integer (got {value!r})")
+    return value
+
+
+def _parse_friction(value: FrictionValue) -> tuple[float, ...]:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        values = (float(value),)
+    elif (
+        isinstance(value, tuple)
+        and 1 <= len(value) <= 3
+        and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in value)
+    ):
+        values = tuple(float(v) for v in value)
+    else:
+        raise ValueError(
+            "contact_friction must be a number or a 1-, 2-, or 3-tuple "
+            f"(sliding[, torsional[, rolling]]), got {value!r}"
+        )
+    if any(not math.isfinite(v) or v < 0 for v in values):
+        raise ValueError(f"contact_friction values must be finite and non-negative (got {value!r})")
+    return values
+
+
+def _validate_body_spec(spec, parse) -> None:
+    if isinstance(spec, dict):
+        for value in spec.values():
+            parse(value)
+    else:
+        parse(spec)
+
+
+def _resolve_body_values(spec, labels: Sequence[str], default, parse, name: str) -> list:
+    if not isinstance(spec, dict):
+        return [parse(spec)] * len(labels)
+    assigned = [parse(default)] * len(labels)
+    claimed = [False] * len(labels)
+    for pattern, value in spec.items():
+        parsed = parse(value)
+        applied = False
+        for index in resolve_scene_names(pattern, labels):
+            if not claimed[index]:
+                claimed[index] = True
+                assigned[index] = parsed
+                applied = True
+        if not applied:
+            raise ValueError(f"{name} pattern {pattern!r} was shadowed by earlier patterns")
+    return assigned
 
 
 def _resolve_values(spec: ValueSpec, labels: Sequence[str], name: str) -> list[float]:
