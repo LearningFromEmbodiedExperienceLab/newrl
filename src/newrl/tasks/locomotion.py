@@ -111,11 +111,14 @@ def AnymalLocoRough(*, history: int = 1, contact_observation: bool = False, foot
 
 
 def SpotLocoFlat(*, history: int = 1, contact_observation: bool = False, foot_slip_weight: float = 0.1) -> EnvironmentConfig:
-    return _velocity_task(
+    task = _velocity_task(
         "SpotLocoFlat", assetx_spot, actions={"position": JointPosition(scale=0.5)},
         base="base_link", feet=".*_foot", calves=r"(fl|fr|hl|hr)_lleg",
         history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight,
     )
+    task.sensors["thighs_ground"] = ContactSensorConfig("robot", r"(fl|fr|hl|hr)_uleg")
+    task.mdp.terminations["illegal_contact"] = IllegalContact("thighs_ground")
+    return task
 
 
 def SpotLocoRough(*, history: int = 1, contact_observation: bool = False, foot_slip_weight: float = 0.1) -> EnvironmentConfig:
