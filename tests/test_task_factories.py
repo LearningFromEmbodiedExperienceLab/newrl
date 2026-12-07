@@ -34,6 +34,21 @@ class TaskFactoryTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "history"):
                     cs.get("task", name + "(history=0)")
 
+    def test_flat_and_rough_defaults(self):
+        from newrl.collision import MujocoCollisionConfig, NewrlCollisionConfig
+        from newrl.terrains import GeneratedTerrainConfig, PlaneTerrainConfig
+        for robot in ("Anymal", "AS2", "AS2W", "G1", "Spot", "M20S"):
+            flat = cs.get("task", robot + "LocoFlat")
+            rough = cs.get("task", robot + "LocoRough")
+            self.assertIsInstance(flat.terrain, PlaneTerrainConfig)
+            self.assertNotIn("extero", flat.mdp.observations)
+            self.assertIsInstance(rough.terrain, GeneratedTerrainConfig)
+            self.assertIsInstance(rough.collision, MujocoCollisionConfig)
+            self.assertIn("extero", rough.mdp.observations)
+            self.assertIn("terrain_scan", rough.sensors)
+            self.assertIsInstance(flat.collision, NewrlCollisionConfig if robot in ("AS2W", "M20S") else MujocoCollisionConfig)
+            self.assertEqual(load(dump(rough)), rough)
+
     def test_cli_resolution_roundtrip_and_nested_overrides(self):
         config = resolve(TrainConfig, ["task.num_envs=4", "task=G1LocoFlat(history=4)", "algo=sac"])
         self.assertEqual(config.task.num_envs, 4)
@@ -81,5 +96,5 @@ class TaskFactoryTests(unittest.TestCase):
         self.assertEqual(terms["joint_pos"].shape, torch.Size((4, env.action_dim)))
         self.assertEqual(terms["joint_vel"].shape, torch.Size((4, env.action_dim)))
         self.assertEqual(output["observation", "proprio"].shape[-1], env.mdp.observations["proprio"].shape.numel())
-        successor = env.step(TensorDict({"action": torch.zeros(2, env.action_dim, device=env.device)}, [2]))
+        successor = env.step_(TensorDict({"action": torch.zeros(2, env.action_dim, device=env.device)}, [2]))["next"]
         self.assertTrue(torch.isfinite(successor["observation", "proprio"]).all())

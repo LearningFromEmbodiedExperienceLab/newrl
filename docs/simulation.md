@@ -3,8 +3,8 @@
 ## Solvers, state, and contact sensors
 
 The environment defaults to Newton's MuJoCo Warp solver. Set
-`AnymalLocomotion(solver=SteelSimConfig())` to use Newton's Steel solver, or
-run `newrl play task=AnymalLocoFlat task.solver=steel`. Steel uses augmented
+`replace(AnymalLocoFlat(), solver=SteelSimConfig(), collision=NewtonCollisionConfig())` to use Newton's Steel solver, or
+run `newrl play task=AnymalLocoFlat task.solver=steel task.collision=newton`. Steel uses augmented
 position drives and an updated mass matrix each physics step. Its iteration
 count and per-articulation constraint capacity are configurable with
 `iterations` and `articulation_constraint_max` in `SteelSimConfig`. A step that
@@ -33,9 +33,10 @@ force can exceed the configured effort limit. It excludes passive damping and
 constraint forces. MuJoCo and Steel have different dynamics and contact models;
 their trajectories and actuator forces need not match.
 
-Stateful `reset()` and `step()` return observations and a projected `mdp_state`
-containing `episode_step` (shape `[num_envs, 1]`) by default. Step also returns
-rewards and episode-end flags. The count belongs to the returned observation:
+Stateful `reset()` returns observations and a projected `mdp_state`
+containing `episode_step` (shape `[num_envs, 1]`) by default. `step_()` attaches
+those successor fields, rewards, and episode-end flags under `next` in the
+input TensorDict. The count belongs to the returned observation:
 it is zero after reset and advances even on a terminal step. Reset explicitly
 after consuming a terminal transition. Use `output_mdp_fields` and
 `output_physical_fields` in the environment configuration to include additional
@@ -169,7 +170,7 @@ checkpoint fields unchanged, such as iteration counts or substeps of the same
 backend, may differ: a planner can branch an executor's checkpoint with a
 cheaper, approximate model of the executor's dynamics.
 
-In Python, use `AnymalLocomotion(contact_observation=True, foot_slip_weight=0.1)`
+In Python, use `AnymalLocoFlat(contact_observation=True, foot_slip_weight=0.1)`
 to add privileged foot load flags and a horizontal foot slip penalty.
 For diagnostics, request `("feet_ground", "force_w")` or
 `("feet_ground", "loaded")` in `output_physical_fields`. These fields report
@@ -181,18 +182,24 @@ steps still register.
 Immediately after reset, selected worlds report zero force until they step.
 
 `ContactSensorConfig` can enable `track_first_contact`, `track_air_time`, and
-`track_contact_position`. The sensor then samples every physics substep. A
-first-contact event records any unloaded-to-loaded transition during the
-control step, including contact on the first substep after reset. Air time
+`track_contact_pose`. The sensor then samples every physics substep. A
+first-contact event (`first_contact`) records any unloaded-to-loaded
+transition during the control step, including contact on the first substep
+after reset. `impact_force_w` is the unweighted sum of substep forces on
+those transitions, so stance load is omitted. `SoftLanding` penalizes the
+excess of that magnitude over a newton deadband. Air time
 accumulates while unloaded; the last completed duration is retained at
-touchdown. The last touchdown position is a force-weighted world-space contact
-midpoint, accompanied by `last_contact_pos_valid`, which is false until a
-touchdown has been observed since reset. These histories are checkpointed and
-cleared for selected worlds on reset.
+touchdown. Contact pose follows Isaac Lab's current/last split.
+`current_contact_pose_w` is the force-weighted midpoint of the stance in
+progress (updated every loaded substep). `last_contact_pose_w` is that pose
+committed on lift-off, so it is the previous stance point while the foot is
+down. `*_valid` is false until that sample exists. These histories are
+checkpointed and cleared for selected worlds on reset. `LastContactPosition`
+reads the last (completed) translation in world, root-body, or yaw coordinates.
 
 `FeetAirTime` rewards each foot whose current air time lies strictly between
 its configured thresholds, following mjlab's velocity task without command
-gating. `AnymalLocomotion(feet_air_time_weight=...)` enables the term and
+gating. The locomotion preset enables the term and
 air-time tracking.
 
 ## Randomization and wheeled robots
@@ -426,8 +433,8 @@ were observed at.
 ## Procedural locomotion terrain
 
 ```sh
-newrl train task=AnymalLocoFlat task.terrain=rough_easy algo=ppo
-newrl play task=AnymalLocoFlat task.terrain=rough_hard
+newrl train task=AnymalLocoRough task.terrain=rough_easy algo=ppo
+newrl play task=AnymalLocoRough
 ```
 
 `rough_easy` mixes two native heightfield roughness scales. `rough_hard`
@@ -440,7 +447,8 @@ Generated terrains default to outer walls. Use `task.terrain.border=apron`
 for a flat border and `task.terrain.border.width=5.0` to set its width.
 `task.terrain.border=wall` selects walls explicitly.
 
-Set `task.collision=newton` for the default detector, `task.collision=mujoco`
+Flat legged and generated rough-terrain tasks default to MuJoCo collision. Hiking and rounded-wheel plane tasks use the NewRL collider.
+Set `task.collision=newton` for Newton's detector, `task.collision=mujoco`
 for MuJoCo Warp's built-in detector, or `task.collision=newrl` to use the
 custom detector on supported mesh pairs and rounded wheels against infinite planes. The custom mode delegates heightfields,
 boxes, and other pairs to Newton. All three refresh contacts on each physics
@@ -450,12 +458,34 @@ wheels converted to meshes) and `task.collision.max_cached_faces` and
 `task.collision.cache_skin` (newrl, the per-query terrain face cache). In
 Python, pass `collision=NewrlCollisionConfig(...)` and so on.
 
-Terrain contact material belongs to the terrain:
-`task.terrain.contact_stiffness` and `task.terrain.contact_damping` (Newton's
-`ke` and `kd`, defaults 1e3 and 1e2) apply to terrain shapes only, and MuJoCo
-Warp converts them into contact parameters for each robot–terrain pair.
-Builder-callback terrains use the same defaults and may override them on the
-builder.
+### Contact material (solref, solimp, ke/kd)
+
+Foot sink and bounce are **MuJoCo `solref` / `solimp`**, applied in
+`RobotConfig` after USD import (`legged_foot_contact` in
+`newrl.assets.robots.config`). Legged robots currently use `solref=(0.01, 1)`
+on every collision geom and foot `solimp=(0.9, 0.95, 0.003)` (impedance reaches
+~full stiffness in 3 mm). That **overrides** imported MJCF (Spot's menagerie
+foot used `solimp` width = 36 mm sphere radius, so the pad looked like it
+went through the floor).
+
+`RobotConfig.contact_stiffness` / `contact_damping` are Newton `ke` / `kd`.
+SolverMuJoCo uses them **only** when the shape is not in raw-`solref` mode
+(no authored MJCF `solref` and `contact_solref` left `None`). Then
+`solref ≈ (2/kd, kd/(2√ke))`. With `legged_foot_contact`, robot geoms are
+raw, so changing `ke`/`kd` does **not** change standing contact. Steel
+ignores `solref`/`solimp`/priority entirely.
+
+MuJoCo mixes a contact by **geom priority**: the higher geom supplies
+`condim`, friction, `solref`, and `solimp`. Terrain is priority 0; robots
+default to 1 and feet to 2, so foot–ground uses the foot. Terrain
+`task.terrain.contact_stiffness` / `contact_damping` (defaults 1e3 / 1e2)
+still set the **terrain** shapes' `ke`/`kd` and only win a pair if priority
+does not prefer the robot. Builder-callback terrains use the same defaults.
+
+`condim` 6 on feet is sliding+torsion+roll under MuJoCo. `condim` 1 on other
+bodies is frictionless **if** robot priority beats terrain. Steel ORs both
+shapes' modes, so non-foot–ground stays sliding against default terrain.
+LAFAN1 tracking sets `body_condim=3` so the torso and limbs can push off.
 
 ### Contact detection gap
 
@@ -630,11 +660,12 @@ exposes a prismatic `slide`. Both fixtures default to a fixed base.
 Positions are in meters and orientations are XYZW quaternions.
 
 ```python
-from newrl.configs import G1Locomotion
+from dataclasses import replace
+from newrl.tasks.locomotion import G1LocoFlat
 from newrl.assets.objects import BoxConfig, DoorConfig, ObjectVariants
 from newrl.sensors import ContactSensorConfig
 
-task = G1Locomotion(
+task = replace(G1LocoFlat(),
     num_envs=32,
     objects={
         "parcel": ObjectVariants((
@@ -644,9 +675,9 @@ task = G1Locomotion(
         "door": DoorConfig(position=(2, 0, 0)),
     },
     object_seed=17,
-    sensors={"parcel_touch": ContactSensorConfig("robot", ".*wrist.*", counterpart="parcel")},
     output_physical_fields=(("door", "joint_pos"), ("parcel_touch", "loaded")),
 )
+task.sensors["parcel_touch"] = ContactSensorConfig("robot", ".*wrist.*", counterpart="parcel")
 ```
 
 For a rigid or articulated USD, use `USDObjectConfig(asset=path)`.
@@ -689,7 +720,9 @@ support alone does not supply those task-level contracts.
 ## Spatial observations
 
 Height maps (`HeightMapObservation`), depth (`DepthCameraObservation`) and RGB
-(`RGBCameraObservation`) are spatial terms with shape `[C, H, W]`. Height and
+(`RGBCameraObservation`) are spatial terms with shape `[C, H, W]`. Height is
+terrain Z minus the mounting body's Z, clipped to ``clip`` (default
+``(-1.5, 1.5)``). Height and
 depth return FP16, in meters, followed by an optional validity channel; RGB
 returns uint8. An observation group is either all vector terms, flattened and
 concatenated into one vector as before, or all spatial terms concatenated

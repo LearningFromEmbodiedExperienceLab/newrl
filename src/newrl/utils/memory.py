@@ -142,10 +142,10 @@ class CudaMemoryProfiler:
             ) / _MIB
         return metrics
 
-    def rollout(self, batch: TensorDict, carry: TensorDict) -> dict[str, float]:
+    def rollout(self, policy: Learner, carry: TensorDict) -> dict[str, float]:
         seen: set[int] = set()
         return {
-            "memory/buffers/rollout_mib": storage_bytes(batch, seen=seen) / _MIB,
+            "memory/buffers/rollout_mib": storage_bytes(getattr(getattr(policy, "rollout", None), "storage", None), seen=seen) / _MIB,
             "memory/buffers/carry_mib": storage_bytes(carry, seen=seen) / _MIB,
         }
 

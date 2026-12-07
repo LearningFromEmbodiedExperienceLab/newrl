@@ -1,5 +1,6 @@
 from dataclasses import replace
 from pathlib import Path
+from typing import override
 
 import mujoco
 import numpy as np
@@ -22,7 +23,7 @@ from assetx import (
 from newrl.utils.symmetry import mirrored
 
 from ..cooking import cooked_robot, cooked_usd, robot_model_dir
-from .config import ActuatorGroup, RobotConfig
+from .config import ActuatorGroup, RobotConfig, legged_foot_contact
 
 MENAGERIE_SPOT = (
     "https://github.com/google-deepmind/mujoco_menagerie/tree/"
@@ -65,6 +66,7 @@ class _SetInertials(Transform):
     def __init__(self, inertials: dict) -> None:
         self.inertials = inertials
 
+    @override
     def transform(self, asset: MujocoAsset) -> MujocoAsset:
         spec = asset.spec.copy()
         for name, (mass, com, (ixx, iyy, izz, ixy, ixz, iyz)) in self.inertials.items():
@@ -244,6 +246,7 @@ def assetx_spot() -> RobotConfig:
         actuators=_spot_leg_actuators(),
         joint_mirror=_spot_leg_joint_mirror(),
         body_mirror=_spot_leg_body_mirror(),
+        **legged_foot_contact(r".*_foot"),
     )
 
 
@@ -251,6 +254,7 @@ def assetx_spot_arm() -> RobotConfig:
     bundle = cooked_robot("spot_arm", robot_model_dir())
     return RobotConfig(
         asset=cooked_usd(bundle),
+        self_collision_groups=((r"(fl|fr|hl|hr)_lleg",),),
         position=(0.0, 0.0, 0.60),
         joint_position={**_SPOT_LEG_POSITION, **_SPOT_ARM_POSITION},
         actuators=(*_spot_leg_actuators(), *_spot_arm_actuators()),
@@ -262,4 +266,5 @@ def assetx_spot_arm() -> RobotConfig:
             **_spot_leg_body_mirror(),
             **{name: name for name in _SPOT_ARM_BODIES},
         }),
+        **legged_foot_contact(r".*_foot"),
     )

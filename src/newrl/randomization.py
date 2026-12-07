@@ -174,3 +174,18 @@ class DomainRandomization:
             self.values[name].copy_(value)
         self._apply()
         return True
+
+
+from newrl.utils.config import cs
+
+cs.store(
+    "g1",
+    DomainRandomizationConfig(
+        mass=BodyMassScale(body_names="pelvis", bounds=(0.85, 1.15)),
+        friction=ShapeFriction(
+            body_names=r"(left|right)_ankle_roll_link", bounds=(1.0, 1.4)
+        ),
+        gains=JointGainScale(joint_names=".*", bounds=(0.9, 1.1)),
+    ),
+    group="randomization",
+)

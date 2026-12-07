@@ -1,15 +1,15 @@
 """Batched downward raycasts against the shared terrain mesh."""
 
-from typing import TYPE_CHECKING
-
 from dataclasses import dataclass
 from math import isfinite
+from typing import TYPE_CHECKING, override
 
 import newton
 import torch
 import warp as wp
 from tensordict import TensorDict
 
+from .base import Sensor, SensorConfig
 from .camera import camera_refresh_mask
 
 if TYPE_CHECKING:
@@ -19,10 +19,10 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
-class HeightMapConfig:
+class HeightMapConfig(SensorConfig):
     """Yaw-aligned height grid with forward rows and lateral columns.
 
-    Heights are relative to the mounting body's Z position. All lengths are
+    Heights are terrain Z minus the mounting body's Z. All lengths are
     in meters. The center offset moves the grid forward from the body.
     Each world samples on reset and holds the grid for ``update_every``
     control steps between refreshes.
@@ -49,6 +49,7 @@ class HeightMapConfig:
         if type(self.update_every) is not int or self.update_every < 1:
             raise ValueError("Height map update_every must be a positive integer")
 
+    @override
     def build(self, scene: "Scene") -> "HeightMap":
         return HeightMap(self, scene.entities[self.entity], scene.model)
 
@@ -82,23 +83,21 @@ def _sample_height_map(
     y = (0.5 * float(cols - 1) - float(col)) * spacing
     c = wp.cos(yaw)
     s = wp.sin(yaw)
-    origin = wp.transform_get_translation(pose) + wp.vec3(
-        c * x - s * y, s * x + c * y, ray_start_height
-    )
+    body = wp.transform_get_translation(pose)
+    origin = body + wp.vec3(c * x - s * y, s * x + c * y, ray_start_height)
     hit = wp.mesh_query_ray(mesh, origin, wp.vec3(0.0, 0.0, -1.0), ray_length)
     if hit.result:
-        height[world, row, col] = ray_start_height - hit.t
+        hit_z = origin[2] - hit.t
+        height[world, row, col] = hit_z - body[2]
         valid[world, row, col] = True
-        hit_pos[world, row, col] = wp.vec3(origin[0], origin[1], origin[2] - hit.t)
+        hit_pos[world, row, col] = wp.vec3(origin[0], origin[1], hit_z)
     else:
         height[world, row, col] = 0.0
         valid[world, row, col] = False
         hit_pos[world, row, col] = wp.vec3(0.0, 0.0, 0.0)
 
 
-class HeightMap:
-    fields = ("height", "valid", "hit_pos_w")
-
+class HeightMap(Sensor):
     def __init__(self, config: HeightMapConfig, entity: "Entity", model: newton.Model) -> None:
         self.config = config
         self.model = model
@@ -106,11 +105,17 @@ class HeightMap:
         self._bodies = wp.from_torch(entity.body_indices[:, body].to(torch.int32), dtype=wp.int32)
         self.shape = torch.Size((config.rows, config.cols))
 
+    @property
+    @override
+    def fields(self) -> tuple[str, ...]:
+        return ("height", "valid", "hit_pos_w")
+
     def visualizations(self, name: str) -> tuple["TaskVisualization", ...]:
         from newrl.visualizations.height_map import HeightScan
 
         return (HeightScan(name, min(0.025, self.config.spacing * 0.25)),)
 
+    @override
     def initialize(self, scene: "Scene") -> None:
         if scene.terrain_mesh is None:
             raise ValueError("HeightMap requires a static terrain triangle mesh")
@@ -166,6 +171,7 @@ class HeightMap:
             views["steps_until_refresh"] = self._steps_until_refresh.unsqueeze(-1)
         return views
 
+    @override
     def read(self, state: newton.State, fields: tuple[str, ...]) -> TensorDict:
         values = {
             "height": self._height_view,

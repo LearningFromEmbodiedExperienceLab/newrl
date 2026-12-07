@@ -1,9 +1,11 @@
 """Benchmark environment stepping, checkpoints, and collision modes on CUDA."""
 
+from newrl.collision import NewtonCollisionConfig
+
 import argparse
 import json
 import re
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from statistics import median
 from time import perf_counter
@@ -13,7 +15,7 @@ from benchmark_metadata import collect_metadata
 from tensordict import TensorDict
 
 from newrl.terrains import TERRAIN_CONTACT_DAMPING, TERRAIN_CONTACT_STIFFNESS
-from newrl.configs import AnymalLocomotion
+from newrl.tasks.locomotion import AnymalLocoFlat
 from newrl.env import StatefulEnvironment, StatelessEnvironment
 from newrl.solver_adapters import MujocoSimConfig, SteelSimConfig
 from newrl.utils.profiling import StageProfiler
@@ -37,7 +39,7 @@ def measure(
         if stateless:
             sim, mdp, _ = env.step(sim, mdp, inputs[frame])
         else:
-            env.step(inputs[frame])
+            env.step_(inputs[frame].copy())
         if reset_every and (step + 1) % reset_every == 0:
             ids = reset_ids[(step // reset_every) % len(reset_ids)]
             if stateless:
@@ -125,16 +127,13 @@ def main():
     graphs = (False, True) if args.graph == "both" else (args.graph == "on",)
     for n in args.num_envs:
         for graph in graphs:
-            cfg = AnymalLocomotion(
-                num_envs=n,
-                device=args.device,
-                substeps=args.substeps,
-                graph_capture=graph,
-                solver=SteelSimConfig()
+            cfg = replace(AnymalLocoFlat(contact_observation=args.contact_observation), num_envs=n,
+                      device=args.device,
+                      substeps=args.substeps,
+                      graph_capture=graph,
+                      collision=NewtonCollisionConfig(), solver=SteelSimConfig()
                 if args.solver_backend == "steel"
-                else MujocoSimConfig(),
-                contact_observation=args.contact_observation,
-            )
+                else MujocoSimConfig())
             envs = (StatefulEnvironment(cfg), StatelessEnvironment(cfg))
             device = envs[0].device
             if args.output is not None and "metadata" not in run:

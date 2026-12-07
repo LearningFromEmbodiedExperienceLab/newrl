@@ -24,7 +24,7 @@ throughput.
 | Steel friction model | `task.solver.friction=point` / `patches` | `point` |
 | Contact detection gap | `task.solver.contact_gap` (per shape, m) | MuJoCo 0.01, Steel `None` (asset gaps) |
 | Steel row gating | `task.solver.contact_friction_gap_max`, `contact_gap_gate`, `contact_speculative_scale` | Steel's defaults: `None`, `None`, `1.0` |
-| Collision backend | `task.collision=newton` / `newrl` / `mujoco` | `newton` (`AnymalHikingTrack`: `newrl`) |
+| Collision backend | `task.collision=newton` / `newrl` / `mujoco` | `mujoco` for flat legged and rough tasks; `newrl` for hiking and rounded-wheel plane tasks |
 | newrl face cache | `task.collision.max_cached_faces`, `cache_skin` | see `collision.py` |
 
 Code: `src/newrl/solver_adapters.py`, `src/newrl/collision.py`,

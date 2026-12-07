@@ -13,6 +13,12 @@ import torch.nn as nn
 from newrl.utils.distributed import reduce_sum, world_size
 
 
+@torch.compile(fullgraph=True, options={"triton.cudagraphs": False})
+def _spatial_moments(values: torch.Tensor, dims: tuple[int, ...]) -> tuple[torch.Tensor, torch.Tensor]:
+    values = values.float()
+    return values.sum(dims, keepdim=True), values.square().sum(dims, keepdim=True)
+
+
 class EmpiricalNormalization(nn.Module):
     """Normalize trailing dimensions with decayed mean and variance.
 
@@ -72,11 +78,19 @@ class EmpiricalNormalization(nn.Module):
 
     @torch.no_grad()
     def update(self, values: torch.Tensor, *, distributed: bool = False) -> None:
-        flat = values.detach().reshape(-1, *self.input_shape).to(self.sum.dtype)
-        dims = (0, *self.pooled)
-        total = flat.sum(dims, keepdim=True)[0]
-        squares = flat.square().sum(dims, keepdim=True)[0]
-        count = flat.shape[0] * self.pool_factor
+        if self.pooled and values.is_cuda:
+            batch_ndim = values.ndim - len(self.input_shape)
+            dims = tuple(range(batch_ndim)) + tuple(batch_ndim + dim - 1 for dim in self.pooled)
+            total, squares = _spatial_moments(values.detach(), dims)
+            total = total.reshape_as(self.sum)
+            squares = squares.reshape_as(self.sum_sq)
+            count = math.prod(values.shape[:batch_ndim]) * self.pool_factor
+        else:
+            flat = values.detach().reshape(-1, *self.input_shape).to(self.sum.dtype)
+            dims = (0, *self.pooled)
+            total = flat.sum(dims, keepdim=True)[0]
+            squares = flat.square().sum(dims, keepdim=True)[0]
+            count = flat.shape[0] * self.pool_factor
         if distributed and world_size() > 1:
             moments = torch.cat((total.reshape(-1), squares.reshape(-1), self.count.new_tensor([count])))
             reduce_sum(moments)
@@ -113,6 +127,11 @@ class EmpiricalNormalization(nn.Module):
     def normalize(self, values: torch.Tensor) -> torch.Tensor:
         mean, std = self.mean_std()
         return torch.where(self.count == 0, values, (values - mean) / std)
+
+    def denormalize(self, values: torch.Tensor) -> torch.Tensor:
+        """Map normalized values back to raw units, inverting ``normalize``."""
+        mean, std = self.mean_std()
+        return torch.where(self.count == 0, values, values * std + mean)
 
     @contextmanager
     def freeze(self) -> Iterator[None]:
@@ -240,12 +259,17 @@ class RewardNormalization(ReturnNormalization):
     def scale(self) -> torch.Tensor:
         count = self.count.clamp_min(1)
         variance = (self.square_sum / count - (self.sum / count).square()).clamp_min(0)
-        return torch.maximum(
+        scale = torch.maximum(
             (variance + self.eps).sqrt(), self.max_return / self.max_return_bound
-        ).clamp_min(self.eps).detach()
+        ).clamp_min(self.eps)
+        # Before two samples the variance is meaningless and sqrt(eps) would be a
+        # tiny divisor, so keep raw units until statistics exist.
+        return torch.where(self.count < 2.0, 1.0, scale).detach()
 
 
 def step_reward_bound(group: Any) -> float:
-    """Positive per-step upper bound for one reward group, or 1 if unbounded."""
+    """Positive per-step upper bound for one bound reward group, or 1 if it is never positive."""
     total = sum(max(term.range[1], 0.0) for _, term in group.terms)
-    return total if math.isfinite(total) and total > 0 else 1.0
+    if not math.isfinite(total):
+        raise ValueError("Reward terms need finite upper bounds")
+    return total if total > 0 else 1.0

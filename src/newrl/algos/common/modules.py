@@ -144,6 +144,29 @@ def build_body(input_dim: int, hidden: tuple[int, ...], architecture: BodyArchit
     raise ValueError(f"Unknown body architecture {architecture!r}")
 
 
+def floored_log_std(raw: torch.Tensor, min_std: float, init_std: float) -> torch.Tensor:
+    """Log std with a smooth floor at ``min_std``, equal to ``log(init_std)`` at ``raw = 0``.
+
+    Above the floor the map is nearly the identity in log space, so the std keeps
+    a live gradient wherever it starts, including at the ``max_std`` ceiling that
+    ``std_ceiling_penalty`` enforces softly. A saturating map such as tanh can only
+    approach its upper bound with a vanishing gradient.
+    """
+    span = math.log(init_std / min_std)
+    offset = span + math.log(-math.expm1(-span))  # softplus^-1(span)
+    return math.log(min_std) + nn.functional.softplus(raw.float() + offset)
+
+
+def std_ceiling_penalty(std: torch.Tensor, max_std: float) -> torch.Tensor:
+    """Quadratic wall on log std above ``max_std``, summed per sample to ``[batch, 1]``.
+
+    Its slope matches the entropy bonus's constant push of ``alpha * entropy_scale``
+    per dimension at an excess of half that, so the std overshoots the ceiling by
+    well under one percent at typical temperatures.
+    """
+    return (std.log() - math.log(max_std)).clamp_min(0).square().sum(-1, keepdim=True)
+
+
 def _bounded_std_raw(min_std: float, max_std: float) -> float:
     """Initialize the unconstrained std near 1 while keeping a sigmoid gradient."""
     margin = 0.25 * (max_std - min_std)

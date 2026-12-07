@@ -1,6 +1,7 @@
 """Explicit physical dynamics with independently selected privileged inputs."""
 
 from typing import TYPE_CHECKING
+from collections.abc import Callable
 
 import torch
 from torch import nn
@@ -90,6 +91,8 @@ class ExplicitWorldModel(nn.Module):
         initial_state: TensorDict,
         memory: TensorDict,
         actions: torch.Tensor,
+        *,
+        mdp_step: Callable[[TensorDict, TensorDict, torch.Tensor], tuple[TensorDict, TensorDict]],
     ) -> TensorDict:
         """Open-loop predictions, scoring true successors against decision goals."""
         state = initial_state
@@ -98,7 +101,7 @@ class ExplicitWorldModel(nn.Module):
         states, rewards = [], []
         for t in range(actions.shape[-2]):
             state, physical = self.predict(state, actions[..., t, :], physical, memory)
-            memory, transition = mdp.step(physical, memory, actions[..., t, :])
+            memory, transition = mdp_step(physical, memory, actions[..., t, :])
             states.append(state)
             values = [value.sum(-1, keepdim=True) for value in transition['reward'].values()]
             rewards.append(sum(values, actions.new_zeros((*initial_state.batch_size, 1))))

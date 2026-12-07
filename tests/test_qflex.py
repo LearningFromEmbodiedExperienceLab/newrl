@@ -11,6 +11,7 @@ import torch
 from tensordict import TensorDict
 
 from newrl.algos.qflex import Qflex, QflexConfig
+from newrl.algos.common.modules import std_ceiling_penalty
 from newrl.algos.sac import SAC, SACConfig
 
 
@@ -52,14 +53,15 @@ def actor_batch(seed: int = 1) -> TensorDict:
 
 
 class LinearValue:
-    """Replace the actor objective with sum(weights * action) per sample, for both groups."""
+    """Replace the actor objective with sum(weights * action) per sample, in the first group's head."""
 
     def __init__(self, weights: torch.Tensor) -> None:
         self.weights = weights
 
     def __call__(self, obs: torch.Tensor, action: torch.Tensor, critic=None) -> torch.Tensor:
         value = (self.weights * action).sum(-1, keepdim=True)
-        return torch.cat((value, torch.zeros_like(value)), -1)
+        # Heads for groups "one" and "two", then the entropy head.
+        return torch.cat((value, torch.zeros_like(value), torch.zeros_like(value)), -1)
 
 
 class QflexTests(unittest.TestCase):
@@ -228,7 +230,7 @@ class QflexTests(unittest.TestCase):
         losses = {}
         for source in ("online", "target"):
             torch.manual_seed(0)
-            agent = learner(policy_q_source=source, exploration="gaussian")
+            agent = learner(policy_q_source=source, exploration="gaussian", normalize_policy_value=False)
             with torch.no_grad():
                 for parameter in agent.critic_target.parameters():
                     parameter.add_(0.5 * torch.randn_like(parameter))
@@ -241,7 +243,8 @@ class QflexTests(unittest.TestCase):
                 values = agent._policy_value(obs, action, critic).sum(-1, keepdim=True)
                 log_prob = distribution.log_prob(action).sum(-1, keepdim=True)
                 expected = (agent._alpha() * log_prob * agent.entropy_scale - values
-                            + 0.01 * (distribution.mean / agent.cfg.soft_bound).pow(6).sum(-1, keepdim=True)).mean()
+                            + 0.01 * (distribution.mean / agent.cfg.soft_bound).pow(6).sum(-1, keepdim=True)
+                            + std_ceiling_penalty(distribution.stddev, agent.cfg.max_std)).mean()
             losses[source] = agent._update_actor_batch(batch)["actor/loss"]
             torch.testing.assert_close(losses[source], expected)
             self.assertTrue(all(p.grad is None for p in agent.critic.parameters()))
@@ -270,7 +273,7 @@ class QflexTests(unittest.TestCase):
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class QflexEnvironmentTests(unittest.TestCase):
     def test_capture_matches_eager(self):
-        from newrl.configs import AS2WLocomotion
+        from newrl.tasks.locomotion import AS2WLocoFlat
         from newrl.env import StatefulEnvironment
 
         for entropy in (True, False):
@@ -280,7 +283,7 @@ class QflexEnvironmentTests(unittest.TestCase):
                                   actor_hidden=(16, 16), critic_hidden=(16, 16), flow_hidden=(16, 16),
                                   flow_steps=3, ascent_steps=3,
                                   capture_update=True)
-                env = StatefulEnvironment(AS2WLocomotion(num_envs=2, graph_capture=False))
+                env = StatefulEnvironment(replace(AS2WLocoFlat(), num_envs=2, graph_capture=False))
                 captured = cfg.build(env)
                 eager = replace(cfg, capture_update=False).build(env)
                 captured.warmup(env, env.reset())
@@ -302,12 +305,12 @@ class QflexEnvironmentTests(unittest.TestCase):
                 self.assertIsNone(captured._actor_update.graph)
 
     def test_compiled_ascent_acting(self):
-        from newrl.configs import AS2WLocomotion
+        from newrl.tasks.locomotion import AS2WLocoFlat
         from newrl.env import StatefulEnvironment
 
         cfg = QflexConfig(exploration="ascent", num_atoms=11, actor_hidden=(32,), critic_hidden=(32,),
                           ascent_steps=3, warmup_steps=2, buffer_steps=4, batch_size=8, n_steps=1)
-        env = StatefulEnvironment(AS2WLocomotion(num_envs=4, graph_capture=False))
+        env = StatefulEnvironment(replace(AS2WLocoFlat(), num_envs=4, graph_capture=False))
         agent = cfg.build(env)
         carry = env.reset()
         # The trainer compiles act with fullgraph=True; ascent must trace without breaks.
@@ -323,20 +326,21 @@ class QflexEnvironmentTests(unittest.TestCase):
         for mode in ("gaussian", "ascent"):
             other = replace(cfg, exploration=mode).build(env)
             batch, _ = other.warmup(env, carry)
-            metrics = other.train_op(batch)
+            metrics = other.train_op()
             self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in metrics.values()))
 
     def test_rollout_prior_update_and_checkpoint(self):
-        from newrl.configs import AS2WLocomotion
+        from newrl.tasks.locomotion import AS2WLocoFlat
         from newrl.env import StatefulEnvironment
 
         cfg = QflexConfig(warmup_steps=4, buffer_steps=12, batch_size=8, n_steps=2, update_every=1,
                           utd_ratio=1, num_atoms=11, actor_hidden=(32,), critic_hidden=(32,),
                           flow_hidden=(32,), flow_steps=3, ascent_steps=3)
-        env = StatefulEnvironment(AS2WLocomotion(num_envs=2, substeps=3, graph_capture=True))
+        env = StatefulEnvironment(replace(AS2WLocoFlat(), num_envs=2, substeps=3, graph_capture=True))
         agent = cfg.build(env)
-        batch, carry = agent.warmup(env, env.reset())
-        metrics = agent.train_op(batch)
+        carry, stats = agent.warmup(env, env.reset())
+        batch = agent.replay.storage[:agent.replay.filled].transpose(0, 1)
+        metrics = agent.train_op()
         self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in metrics.values()))
         self.assertTrue({"actor/entropy", "critic/value_mean", "reward/scale", "flow/loss",
                          "explore/flow_gain", "explore/ascent_gain", "explore/noise_cost",
@@ -346,16 +350,16 @@ class QflexEnvironmentTests(unittest.TestCase):
             path = Path(directory) / "prior.pt"
             torch.save({"version": 1, "transitions": batch.to_dict()}, path)
             mixed = replace(cfg, prior_data=str(path)).build(env)
-            other, carry = mixed.warmup(env, carry)
-            metrics = mixed.train_op(other)
+            carry, _ = mixed.warmup(env, carry)
+            metrics = mixed.train_op()
             self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in metrics.values()))
             self.assertIn("prior/online_advantage", metrics)
         restored = cfg.build(env)
         restored.load_training_state_dict(agent.training_state_dict())
         torch.testing.assert_close(agent.eval().act(carry.clone(), deterministic=True)["action"],
                                    restored.eval().act(carry.clone(), deterministic=True)["action"])
-        batch, _ = agent.collect(env, 2, carry)
-        self.assertEqual(batch.batch_size, torch.Size([2, 2]))
+        _, stats = agent.collect(env, carry)
+        self.assertEqual(stats.frames, 2 * cfg.update_every)
 
 
 if __name__ == "__main__":

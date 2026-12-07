@@ -302,6 +302,39 @@ class FeetAirTime:
 
 
 @dataclass(frozen=True)
+class BodyUpright:
+    """Reward the body's up axis aligning with world up, in ``[0, 1]`` per body.
+
+    Uses ``-projected_gravity_z`` (1 when upright, 0 at 90° or inverted). Multiple
+    bodies are averaged. ``weight`` scales that unit score.
+    """
+
+    entity: str
+    body_names: str | Sequence[str]
+    weight: float = 1.0
+    preserve_order: bool = field(default=False, kw_only=True)
+    _indices: torch.Tensor | None = runtime_field()
+
+    @property
+    def range(self) -> tuple[float, float]:
+        return _weighted_range(self.weight, 1.0)
+
+    @property
+    def physical_fields(self) -> frozenset[tuple[str, str]]:
+        return frozenset({(self.entity, "projected_gravity")})
+
+    def _initialize(self, scene: "Scene") -> Self:
+        scene.resolve_physical_fields(self.physical_fields)
+        selected, _ = scene.entities[self.entity].find_bodies(self.body_names, self.preserve_order)
+        return replace(self, _indices=torch.tensor(selected, device=scene.entities[self.entity].body_indices.device, dtype=torch.long))
+
+    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
+        gravity = physical_state[self.entity, "projected_gravity"].index_select(-2, self._indices)
+        upright = (-gravity[..., 2]).clamp(0.0, 1.0)
+        return self.weight * upright.mean(dim=-1, keepdim=True)
+
+
+@dataclass(frozen=True)
 class BodyAngularVelocity2:
     """Penalize squared angular velocity after scaling each axis in the chosen frame."""
 
@@ -525,3 +558,81 @@ class JointLimit:
             raise RuntimeError("Bind JointLimit before evaluating it")
         q = physical_state[self.entity, "joint_pos"].index_select(-1, self._indices)
         return -self.weight * ((self._lower - q).relu() + (q - self._upper).relu()).sum(-1, keepdim=True)
+
+
+@dataclass(frozen=True)
+class JointDeviation2(_JointTerm):
+    """Squared penalty for joint position deviations from the default positions."""
+
+    _default: torch.Tensor | None = runtime_field()
+
+    @property
+    @override
+    def physical_fields(self) -> frozenset[tuple[str, str]]:
+        return frozenset({(self.entity, "joint_pos")})
+
+    @override
+    def _initialize(self, scene: "Scene") -> Self:
+        bound = super()._initialize(scene)
+        default = scene.entities[self.entity].default_position[0].index_select(
+            0, bound._indices
+        ).clone()
+        return replace(bound, _default=default)
+
+    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
+        if self._default is None:
+            raise RuntimeError("Bind JointDeviation2 to a scene before evaluating it")
+        q = self._select(physical_state[self.entity, "joint_pos"])
+        penalty = (q - self._default).square()
+        return -self.weight * penalty.sum(dim=-1, keepdim=True)
+
+
+@dataclass(frozen=True)
+class SoftLanding:
+    """Penalize touchdown force above a deadband, not stance load.
+
+    Reads ``impact_force_w``. Each body's excess over ``threshold`` (newtons)
+    is summed. Landings at or below the deadband cost nothing.
+    The named sensor must track contact history (air time, first contact, or
+    touchdown pose).
+    """
+
+    sensor: str
+    weight: float
+    threshold: float
+    entity: str = "robot"
+    body_names: str | Sequence[str] = field(default=".*", kw_only=True)
+    _indices: torch.Tensor | None = runtime_field()
+
+    def __post_init__(self) -> None:
+        if not isfinite(self.threshold) or self.threshold < 0:
+            raise ValueError("SoftLanding threshold must be finite and nonnegative")
+
+    @property
+    def range(self) -> tuple[float, float]:
+        return _weighted_range(-self.weight)
+
+    @property
+    def physical_fields(self) -> frozenset[tuple[str, str]]:
+        return frozenset({(self.sensor, "impact_force_w")})
+
+    def _initialize(self, scene: "Scene") -> Self:
+        scene.resolve_physical_fields(self.physical_fields)
+        sensor = scene.sensors[self.sensor]
+        if sensor.config.entity != self.entity:
+            raise ValueError(
+                f"SoftLanding entity {self.entity!r} does not match sensor "
+                f"{self.sensor!r} entity {sensor.config.entity!r}"
+            )
+        slots, _ = sensor.find_bodies(self.body_names)
+        return replace(
+            self,
+            _indices=torch.tensor(slots, device=sensor.body_ids.device, dtype=torch.long),
+        )
+
+    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
+        if self._indices is None:
+            raise RuntimeError("Bind SoftLanding to a scene before evaluating it")
+        force = physical_state[self.sensor, "impact_force_w"].index_select(-2, self._indices)
+        excess = (force.norm(dim=-1) - self.threshold).relu()
+        return -self.weight * excess.sum(dim=-1, keepdim=True)

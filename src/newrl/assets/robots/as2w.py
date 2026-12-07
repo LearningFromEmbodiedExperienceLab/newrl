@@ -19,7 +19,7 @@ from assetx.conversion.urdf2mjcf import urdf_to_mjcf
 from newrl.utils.symmetry import mirrored
 
 from ..cooking import cooked_robot, cooked_usd, robot_model_dir
-from .config import ActuatorGroup, RobotConfig, RoundedWheel
+from .config import ActuatorGroup, RobotConfig, RoundedWheel, legged_foot_contact
 
 
 UNITREE_AS2W = (
@@ -123,6 +123,7 @@ def assetx_as2w(*, wheel_geometry: Literal["rounded", "mesh", "sphere"] = "round
             "FL_foot": "FR_foot",
             "RL_foot": "RR_foot",
         }),
+        **legged_foot_contact(r".*_foot"),
     )
 
 

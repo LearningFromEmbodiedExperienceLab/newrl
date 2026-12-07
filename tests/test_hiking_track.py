@@ -13,7 +13,7 @@ from tensordict import TensorDict
 
 from newrl.assets.objects import SphereConfig
 from newrl.commands.train import TrainConfig
-from newrl.configs import AnymalHikingTrack
+from newrl.tasks.hiking import AnymalHikingTrack
 from newrl.env import StatefulEnvironment, StatelessEnvironment
 from newrl.terrains import HikingTrackTerrainConfig, merge_meshes
 from newrl.utils.config import dump, load, resolve
@@ -184,25 +184,23 @@ class HikingTrackTests(unittest.TestCase):
         y = float(np.interp(x, route.x, route.center_y))
         ground = -0.1
         radius = 0.08
-        cfg = AnymalHikingTrack(
-            num_envs=1, terrain=terrain,
-            objects={"sphere": SphereConfig(radius=radius, position=(x, y, ground + 0.3))},
-            output_physical_fields=(("sphere", "body_pose_w"),),
-        )
+        cfg = replace(AnymalHikingTrack(), num_envs=1,
+                  terrain=terrain,
+                  objects={"sphere": SphereConfig(radius=radius, position=(x, y, ground + 0.3))},
+                  output_physical_fields=(("sphere", "body_pose_w"),))
         cfg.mdp = replace(cfg.mdp, spawn_index=0)
         env = StatefulEnvironment(cfg)
         env.reset()
         inputs = TensorDict({"action": torch.zeros((1, env.action_dim), device=env.device)}, [1])
         for _ in range(40):
-            transition = env.step(inputs)
+            transition = env.step_(inputs)["next"]
         height = transition["physical_state", "sphere", "body_pose_w"][0, 0, 2].item()
         self.assertAlmostEqual(height, ground + radius, delta=0.02)
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_descending_tread_progress_edges_and_finish(self):
-        cfg = AnymalHikingTrack(
-            num_envs=3, terrain=HikingTrackTerrainConfig(first_flight_uphill=False),
-        )
+        cfg = replace(AnymalHikingTrack(), num_envs=3,
+                  terrain=HikingTrackTerrainConfig(first_flight_uphill=False))
         cfg.mdp = replace(cfg.mdp, spawn_index=0)
         env = StatefulEnvironment(cfg)
         env.reset()
@@ -238,7 +236,7 @@ class HikingTrackTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_branch_choice_controls_goals_and_survives_partial_reset(self):
-        cfg = AnymalHikingTrack(num_envs=2)
+        cfg = replace(AnymalHikingTrack(), num_envs=2)
         cfg.mdp = replace(cfg.mdp, spawn_index=0)
         env = StatefulEnvironment(cfg)
         env.reset()
@@ -269,9 +267,8 @@ class HikingTrackTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_scan_rollout_and_selective_reset_replay(self):
-        cfg = AnymalHikingTrack(
-            num_envs=2, output_physical_fields=(("trail_scan", "height"), ("trail_scan", "valid")),
-        )
+        cfg = replace(AnymalHikingTrack(), num_envs=2,
+                  output_physical_fields=(("trail_scan", "height"), ("trail_scan", "valid")))
         cfg.mdp = replace(cfg.mdp, spawn_index=0)
         env = StatelessEnvironment(cfg)
         sim, mdp, initial = env.reset()
@@ -294,7 +291,7 @@ class HikingTrackTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_random_spawns_preserve_pose_branch_and_rng_on_partial_reset(self):
-        env = StatelessEnvironment(AnymalHikingTrack(num_envs=32))
+        env = StatelessEnvironment(replace(AnymalHikingTrack(), num_envs=32))
         sim, mdp, initial = env.reset()
         self.assertGreater(mdp["spawn_index"].unique().numel(), 10)
         self.assertFalse(mdp["track_failed"].any())
@@ -336,7 +333,7 @@ class HikingTrackTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_merged_track_uses_only_terrain_collision(self):
-        env = StatefulEnvironment(AnymalHikingTrack(num_envs=1, collision=NewrlCollisionConfig()))
+        env = StatefulEnvironment(replace(AnymalHikingTrack(), num_envs=1, collision=NewrlCollisionConfig()))
         self.assertEqual(len(env.collision.terrain_colliders), 1)
         ground = env.collision.terrain_colliders[0].ground
         if env.collision.newton is not None:
@@ -345,10 +342,8 @@ class HikingTrackTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_height_map_refresh_survives_partial_reset(self):
-        cfg = AnymalHikingTrack(
-            num_envs=2,
-            output_physical_fields=(("trail_scan", "height"), ("trail_scan", "valid")),
-        )
+        cfg = replace(AnymalHikingTrack(), num_envs=2,
+                  output_physical_fields=(("trail_scan", "height"), ("trail_scan", "valid")))
         cfg.sensors["trail_scan"] = replace(cfg.sensors["trail_scan"], update_every=3, rows=3, cols=3)
         cfg.mdp = replace(cfg.mdp, spawn_index=0)
         env = StatelessEnvironment(cfg)

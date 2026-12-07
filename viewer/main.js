@@ -279,7 +279,8 @@ async function main() {
   const gridEnabled = uniform(Number(gridInput.checked));
   gridInput.addEventListener("change", () => { gridEnabled.value = Number(gridInput.checked); });
   const hasTerrainMesh = Object.values(manifest.instances).some(batch =>
-    batch.meshGeometry && batch.layers.some(categories => categories.includes("Ground")));
+    batch.meshGeometry && batch.layers.some(categories =>
+      categories.includes("Ground") || categories.includes("Scan mesh")));
   const tessellation = hasTerrainMesh ? visibilityControl("Terrain triangles", false).input : null;
   let terrainWireframes;
   const batches = buildMeshBatches(scene, manifest.instances, geometries, layers, gridEnabled);
@@ -649,14 +650,20 @@ async function main() {
     if (poseFrame) {
       const {from, to, alpha} = poseFrame;
       updateInstances(camera, batches, ghosts, from, to, alpha);
-      const showTriangles = tessellation?.checked && layers.get("Ground").checked;
+      const showTriangles = !!tessellation?.checked;
       if (showTriangles && !terrainWireframes) {
         terrainWireframes = buildTerrainWireframes(manifest.instances, geometries, to.poses);
         scene.add(terrainWireframes);
       }
       if (terrainWireframes) {
-        terrainWireframes.visible = showTriangles;
-        if (showTriangles) {
+        let anyVisible = false;
+        for (const child of terrainWireframes.children) {
+          const layer = child.userData.terrainLayer;
+          child.visible = showTriangles && (layers.get(layer)?.checked ?? false);
+          anyVisible ||= child.visible;
+        }
+        terrainWireframes.visible = anyVisible;
+        if (anyVisible) {
           // Keep edge depth slightly in front of the surface on slopes and vertical faces.
           camera.getWorldDirection(terrainWireframes.position).multiplyScalar(-0.002);
         }

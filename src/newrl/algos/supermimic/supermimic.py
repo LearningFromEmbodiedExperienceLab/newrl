@@ -3,7 +3,8 @@
 import copy
 import math
 from time import perf_counter
-from newrl.algos.rollout import collect_rollout
+from newrl.algos.rollout import EpisodeStats, collect_rollout
+from newrl.algos.interfaces import CollectionStats
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -55,7 +56,7 @@ class SuperMimicConfig:
     # Dynamics optimizer steps per collection cycle.
     wm_updates: int = 10
     # Replay states used to start each imagined rollout batch.
-    imagination_batch: int = 4096
+    imagination_batch: int = 2048
     # Number of imagined transitions before bootstrapping.
     horizon: int = 32
     # Hidden layer widths of the actor.
@@ -63,7 +64,7 @@ class SuperMimicConfig:
     # Hidden layer widths of the critic.
     critic_hidden: tuple[int, ...] = (512, 256, 256)
     # Hidden layer widths of the dynamics network.
-    wm_hidden: tuple[int, ...] = (2048, 2048, 2048)
+    wm_hidden: tuple[int, ...] = (1024, 1024, 1024)
     # Number of independently trained value heads.
     critic_heads: int = 2
     # Passes over the imagined transitions.
@@ -100,6 +101,8 @@ class SuperMimicConfig:
     amp: str = 'bf16'
     # Compile the CUDA dynamics prediction and forward kinematics.
     compile_world_model: bool = True
+    # Compile task transitions used by dynamics training and imagination.
+    compile_mdp: bool = True
     # Capture and replay the CUDA dynamics optimizer update.
     capture_wm_update: bool = True
     # Capture and replay the CUDA actor and critic update.
@@ -244,6 +247,10 @@ class SuperMimic(nn.Module):
         super().__init__()
         self.config, self.mdp = config, mdp
         self.device = torch.device(device)
+        self._mdp_step = (
+            torch.compile(mdp.step, fullgraph=True, dynamic=False, isolate_recompiles=True)
+            if config.compile_mdp and self.device.type == 'cuda' else mdp.step
+        )
         if config.amp == 'bf16' and self.device.type == 'cuda':
             with torch.cuda.device(self.device):
                 if not torch.cuda.is_bf16_supported():
@@ -285,6 +292,7 @@ class SuperMimic(nn.Module):
         self.opt_critic = build_optimizer(self.critics, lr=config.critic_lr, kind=config.critic_optim, capturable=capture_policy)
         # Replay world count is bound on first collection, not to imagination batch size.
         self.replay = None
+        self.episode_stats = EpisodeStats()
         self.wm_steps = self.policy_steps = 0
         if config.compile_world_model and self.device.type == 'cuda':
             self.wm.predict = torch.compile(self.wm.predict, fullgraph=True, dynamic=False,
@@ -346,22 +354,21 @@ class SuperMimic(nn.Module):
         return tensordict
 
     @torch.no_grad()
-    def warmup(self, env: "StatefulEnvironment", carry: TensorDict) -> tuple[TensorDict, TensorDict]:
+    def warmup(self, env: "StatefulEnvironment", carry: TensorDict) -> tuple[TensorDict, CollectionStats]:
         self.return_norm.returns.zero_()
-        return self.collect(env, self.config.warmup_steps, carry)
+        return self._collect(env, self.config.warmup_steps, carry)
 
     @torch.no_grad()
-    def collect(self, env: "StatefulEnvironment", steps: int, carry: TensorDict) -> tuple[TensorDict, TensorDict]:
+    def collect(self, env: "StatefulEnvironment", carry: TensorDict) -> tuple[TensorDict, CollectionStats]:
+        return self._collect(env, self.config.update_every, carry)
+
+    def _collect(self, env: "StatefulEnvironment", steps: int, carry: TensorDict) -> tuple[TensorDict, CollectionStats]:
         if self.replay is None:
             self.replay = ReplayBuffer(self.config.buffer_steps, env.num_envs, self.device)
-        batch, carry = collect_rollout(env, self, steps, carry)
-        if self.config.normalize_reward:
-            raw = aggregate_reward(batch)
-            self.return_norm.update(raw, batch["next", "done"])
-        return batch, carry
+        return collect_rollout(env, self, steps, carry, self.episode_stats)
 
     @torch.no_grad()
-    def record(self, transition: TensorDict) -> TensorDict:
+    def record(self, transition: TensorDict) -> None:
         state = self.representation.encode(transition["physical_state"])
         action = transition["action"]
         self.wm.update_normalization(state, action, transition["physical_state"], transition["mdp_state"])
@@ -377,9 +384,10 @@ class SuperMimic(nn.Module):
                 **{key: successor[key] for key in ("done", "terminated", "truncated")},
             }, transition.batch_size),
         }, transition.batch_size))
-        return transition.select(("mdp_state", "episode_step"), *(("next", key) for key in ("reward", "terminated", "done", "termination_terms", "truncation_terms")))
+        if self.config.normalize_reward:
+            self.return_norm.update(reward.unsqueeze(1), successor["done"].unsqueeze(1))
 
-    def train_op(self, batch: TensorDict) -> dict[str, float]:
+    def train_op(self) -> dict[str, float]:
         start = perf_counter()
         metrics = self.update_world_model()
         model_end = perf_counter()
@@ -403,7 +411,10 @@ class SuperMimic(nn.Module):
     def _update_world_model_batch(self, batch: TensorDict) -> TensorDict:
         cfg = self.config
         action = torch.where(batch['valid'], batch['action'], 0.)
-        prediction = self.wm.rollout(self.mdp, batch['state'][:, 0], batch['mdp_state'][:, 0], action)
+        prediction = self.wm.rollout(
+            self.mdp, batch['state'][:, 0], batch['mdp_state'][:, 0], action,
+            mdp_step=self._mdp_step,
+        )
         state_loss = self.representation.compute_loss(prediction['state'], batch['next','state'], batch['valid'])
         reward_loss = ((prediction['reward'] - batch['next','reward']).abs() * batch['valid']).sum() / batch['valid'].sum().clamp_min(1)
         loss = state_loss + cfg.analytic_reward_loss_weight * reward_loss
@@ -433,7 +444,7 @@ class SuperMimic(nn.Module):
         for _ in range(horizon):
             action = self.actor_action(observation, memory)
             state, physical = self.wm.predict(state, action, physical, memory)
-            memory, transition = self.mdp.step(physical, memory, action)
+            memory, transition = self._mdp_step(physical, memory, action)
             observation = transition['observation']
             observations.append(observation)
             rewards.append(sum((value.sum(-1, keepdim=True) for value in transition['reward'].values()), action.new_zeros((*state.batch_size,1))))

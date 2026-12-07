@@ -138,13 +138,22 @@ export function buildTerrainWireframes(specifications, geometries, poses) {
   });
   for (const [name, spec] of Object.entries(specifications)) {
     const transforms = poses[name];
-    if (!spec.meshGeometry || !transforms) continue;
+      if (!spec.meshGeometry || !transforms) continue;
     for (let i = 0; i < spec.count; i++) {
-      if (!spec.layers[i].includes("Ground")) continue;
-      if (!edges.has(spec.mesh)) {
-        edges.set(spec.mesh, new THREE.WireframeGeometry(geometries.get(spec.mesh)));
+      const ground = spec.layers[i].includes("Ground");
+      const scan = spec.layers[i].includes("Scan mesh");
+      if (!ground && !scan) continue;
+      const key = scan ? `${spec.mesh}:scan` : spec.mesh;
+      if (!edges.has(key)) {
+        edges.set(key, new THREE.WireframeGeometry(geometries.get(spec.mesh)));
       }
-      const wireframe = new THREE.LineSegments(edges.get(spec.mesh), material);
+      const lineMaterial = scan
+        ? new THREE.LineBasicMaterial({
+            color: 0x55ddee, opacity: 0.85, transparent: true, depthWrite: false,
+          })
+        : material;
+      const wireframe = new THREE.LineSegments(edges.get(key), lineMaterial);
+      wireframe.userData.terrainLayer = scan ? "Scan mesh" : "Ground";
       wireframe.position.fromArray(transforms, i * 7);
       wireframe.quaternion.fromArray(transforms, i * 7 + 3);
       if (spec.scales) wireframe.scale.fromArray(spec.scales[i]);

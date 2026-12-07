@@ -64,7 +64,8 @@ simulation stepping. **Reset selected** restores the followed world;
 including while paused at the latest step, and is disabled while scrubbing the
 timeline. The camera and recording remain active while paused.
 Use `viewer.port` to select the preferred port. The **Scene** panel toggles
-ground, robot visuals, collision geometry, camera frustums, and individual
+ground (collision terrain), scan mesh (height-scan tessellation), robot visuals,
+collision geometry, camera frustums, and individual
 Gaussian clouds. Frustums follow the selected world and remain available
 when playback skips camera observations.
 **Shadows** is on by default for mesh and plane terrain and turns off while
@@ -72,7 +73,12 @@ a Gaussian cloud is visible. Only robot geometry in view casts shadows.
 **1 m grid** is on by default. Toggle it under **Scene** to hide or show the
 world-aligned grid. Fine lines fade smoothly with distance.
 On mesh terrain, enable **Terrain triangles** under **Scene** to inspect
-the triangle edges. The viewer builds the overlay the first time it is enabled.
+the triangle edges. The overlay follows **Ground** and **Scan mesh**
+independently. Generated terrains keep native boxes and heightfields on
+**Ground** and the tessellated scan surface on **Scan mesh**. Hiking and other
+mesh-only terrains show the same triangles in both items so you can toggle
+them apart. The viewer builds the overlay the first time it is enabled.
+Hide the scan overlay with `viewer.terrain_scan_mesh=false`.
 Gaussian clouds load the first time they are enabled. Pass
 `viewer.splat_path=/path/to/scene.ply` (or `.spz`) to add a cloud already aligned to
 simulation coordinates.
@@ -91,11 +97,23 @@ the same scale. The command is the one the policy sees for the next decision.
 Toggle either arrow under **Markers**, or set `viewer.task_visualizations=false`
 to skip task and sensor marker reads entirely. Height-map sensors draw green
 dots at valid terrain intersections for the selected world. Toggle each map
-under **Markers**. Contact sensors configured with `track_contact_position=True`
-draw pink dots at each body's most recent valid touchdown. These remain visible
-in the air until the next touchdown or reset. Toggle them under **Last contacts**.
+under **Markers**. Contact sensors configured with `track_contact_pose=True`
+draw cyan dots at the current stance (`current_contact_pose_w`, hidden until
+that foot is loaded) and pink dots at the last completed stance
+(`last_contact_pose_w`, committed on lift-off). Toggle them under
+**Current contacts** and **Last contacts**.
 Timeline frames keep the marker values
 that were drawn when the frame was published.
+
+A learner can draw its own quantities, such as a state estimate, which no
+environment read can supply. It declares markers from a `visualizations()`
+method and publishes their inputs from `act` under the reserved
+`visualization` key of the transition; the play loops hand the latest decision
+to the playback adapter with `set_inputs`. The environment never stores these
+values, so a timeline rewind does not restore them. Such markers stay hidden
+until the first decision is published, and they pair a decision-time value
+with the pose read when the frame is published, which lags it by one control
+step, as the velocity arrows do.
 
 `G1LAFAN1Tracking` shows a translucent G1 ghost at each world's current
 reference pose. Toggle **Reference motion** under **Scene**. Each ghost

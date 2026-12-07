@@ -1,18 +1,17 @@
 """Batched pinhole depth camera."""
 
-import newton
-
-from typing import TYPE_CHECKING
-
 from dataclasses import dataclass
 from math import isfinite, pi
+from typing import TYPE_CHECKING, override
 
+import newton
 import torch
 import warp as wp
 from newton.sensors import SensorCamera
 from tensordict import TensorDict
 
-from .camera import camera_refresh_mask
+from .base import SensorConfig
+from .camera import FrameCamera, camera_refresh_mask
 
 if TYPE_CHECKING:
     from newrl.scene import Scene
@@ -22,7 +21,7 @@ _MIN_FP16_DEPTH = wp.constant(2.0 ** -24)
 
 
 @dataclass(frozen=True)
-class DepthCameraConfig:
+class DepthCameraConfig(SensorConfig):
     """Pinhole camera with a body-relative mount in the forward-left-up frame.
 
     Position is in meters and roll, pitch, yaw are in radians about X, Y, Z.
@@ -55,6 +54,7 @@ class DepthCameraConfig:
         if type(self.update_every) is not int or self.update_every < 1:
             raise ValueError("Camera update_every must be a positive integer")
 
+    @override
     def build(self, scene: "Scene") -> "DepthCamera":
         return DepthCamera(self, scene.entities[self.entity], scene.model)
 
@@ -88,8 +88,7 @@ def _store_depth(
         depth[world, row, col] = wp.float16(0.0)
 
 
-class DepthCamera:
-    fields = ("depth", "valid")
+class DepthCamera(FrameCamera):
     requires_bvh_refit = True
 
     def __init__(
@@ -109,6 +108,12 @@ class DepthCamera:
         rotation = wp.quat_rpy(*map(float, config.rpy))
         self.mount_transform = wp.transform(config.pos, rotation * optical)
 
+    @property
+    @override
+    def fields(self) -> tuple[str, ...]:
+        return ("depth", "valid")
+
+    @override
     def initialize(self, scene: "Scene") -> None:
         config = self.config
         device = self.model.device
@@ -127,6 +132,7 @@ class DepthCamera:
             else None
         )
 
+    @override
     def sample(
         self,
         state: newton.State,
@@ -168,6 +174,7 @@ class DepthCamera:
             device=self.model.device,
         )
 
+    @override
     def checkpoint_views(self) -> dict[str, torch.Tensor]:
         views = {"depth": self._depth_view}
         if self._steps_until_refresh is not None:
@@ -178,6 +185,7 @@ class DepthCamera:
         """Return a view of one world's latest cached depth in meters."""
         return self._depth_view[world]
 
+    @override
     def read(self, state: newton.State, fields: tuple[str, ...]) -> TensorDict:
         values = {}
         if "depth" in fields:

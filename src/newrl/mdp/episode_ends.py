@@ -4,7 +4,9 @@ import torch
 from dataclasses import dataclass, replace
 from typing import ClassVar, Self, TYPE_CHECKING
 
-from .observations import BodyHeight, ProjectedGravity
+from newrl.utils.config import runtime_field
+
+from .observations import BodyHeight
 
 if TYPE_CHECKING:
     from newrl.scene import Scene
@@ -40,19 +42,33 @@ class HeightTermination:
 
 @dataclass(frozen=True)
 class TiltTermination:
-    gravity: ProjectedGravity
+    """End the episode when one body's upright cosine falls below ``min_upright_cosine``.
+
+    Reads ``projected_gravity`` from the physical snapshot. ``-gravity_z`` is 1
+    when the body is upright and 0 at 90°. Observation noise is not applied.
+    """
+
+    entity: str
+    body: str
     min_upright_cosine: float = 0.5
+    _index: torch.Tensor | None = runtime_field()
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
-        return self.gravity.physical_fields
+        return frozenset({(self.entity, "projected_gravity")})
 
     def _initialize(self, scene: "Scene") -> Self:
-        return replace(self, gravity=self.gravity._initialize(scene))
+        scene.resolve_physical_fields(self.physical_fields)
+        entity = scene.entities[self.entity]
+        selected, labels = entity.find_bodies(self.body)
+        if len(selected) != 1:
+            raise ValueError(f"Tilt termination requires one body, {self.body!r} matched {labels}")
+        index = torch.tensor(selected, device=entity.body_indices.device, dtype=torch.long)
+        return replace(self, _index=index)
 
     def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
-        gravity = self.gravity(physical_state, mdp_state)
-        return -gravity[:, :1, 2] < self.min_upright_cosine
+        gravity = physical_state[self.entity, "projected_gravity"].index_select(-2, self._index)
+        return -gravity[..., 2] < self.min_upright_cosine
 
 
 @dataclass(frozen=True)

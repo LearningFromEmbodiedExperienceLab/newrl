@@ -60,6 +60,15 @@ class StatusBoardTests(unittest.TestCase):
         self.assertIn("running", rows[0])
         self.assertIn("last tilt", rows[1])
         self.assertIn("8081", rows[2])
+        rows = playback_rows(
+            name="Anymal", worlds=4, step=12, time_s=0.24,
+            paused=False, resets=2, last="timeout", url=None,
+            episode_metrics={"train/episodes": 2, "train/reward_mean": 1.25,
+                             "train/return": 12.5, "train/episode_len": 10,
+                             "train/termination_rate": 0.5},
+        )
+        self.assertIn("episodes 2   reward/step 1.250", rows)
+        self.assertIn("return 12.50   length 10.0 steps   terminated 50%", rows)
         self.assertEqual(
             viewer_url(SimpleNamespace(server=SimpleNamespace(server_port=9))),
             "http://127.0.0.1:9",

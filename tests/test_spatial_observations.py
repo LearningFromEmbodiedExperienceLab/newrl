@@ -1,7 +1,7 @@
 """Spatial ([C, H, W]) observation groups, per-channel normalization and CNN fusion."""
 
 import unittest
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import ClassVar
 
 import torch
@@ -12,7 +12,7 @@ from newrl.algos.common.normalization import EmpiricalNormalization
 from newrl.algos.ppo import PPO, PPOConfig
 from newrl.algos.ppo_symaug import PPOSymAug, PPOSymAugConfig
 from newrl.mdp.base import ObservationGroup
-from newrl.mdp.observations import History
+from newrl.mdp.observations import HeightMapObservation, History, LastContactPosition
 from newrl.utils.symmetry import SymmetryTransform
 
 
@@ -50,6 +50,61 @@ class Vector:
 
 def mdp_state(n=3):
     return TensorDict({}, [n])
+
+
+class HeightMapObservationTests(unittest.TestCase):
+    def test_clips_body_relative_height_and_keeps_validity(self):
+        term = HeightMapObservation("scan", clip=(-1.5, 1.5))
+        physical = TensorDict({
+            "scan": {
+                "height": torch.tensor([[[-2.0, 0.2], [3.0, -0.4]]]),
+                "valid": torch.tensor([[[True, True], [False, True]]]),
+            },
+        }, [1])
+        value = term(physical, mdp_state(1))
+        self.assertEqual(value.shape, (1, 2, 2, 2))
+        torch.testing.assert_close(
+            value[0, 0].float(), torch.tensor([[-1.5, 0.2], [1.5, -0.4]]),
+            atol=1e-3, rtol=1e-3,
+        )
+        torch.testing.assert_close(
+            value[0, 1].float(), torch.tensor([[1.0, 1.0], [0.0, 1.0]])
+        )
+        with self.assertRaisesRegex(ValueError, "clip"):
+            HeightMapObservation("scan", clip=(1.5, -1.5))
+
+
+class LastContactPositionTests(unittest.TestCase):
+    def test_world_body_and_yaw_frames(self):
+        pose = torch.tensor([[[1.0, 2.0, 0.5, 0.0, 0.0, 0.0, 1.0]]])
+        physical = TensorDict({
+            "feet": {"last_contact_pose_w": pose},
+            "robot": {"body_pose_w": torch.tensor([[
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.70710678, 0.70710678],
+            ]])},
+        }, [1])
+        slots = torch.tensor([0])
+        world = LastContactPosition(
+            "feet", frame="world", _root=0, _indices=slots, _shape=torch.Size((1, 3)),
+        )
+        torch.testing.assert_close(world(physical, mdp_state(1)), pose[..., :3])
+        body = LastContactPosition(
+            "feet", frame="body", _root=0, _indices=slots, _shape=torch.Size((1, 3)),
+        )
+        relative = body(physical, mdp_state(1))
+        torch.testing.assert_close(relative, torch.tensor([[[1.0, -1.0, 0.5]]]), atol=1e-5, rtol=1e-5)
+        yaw = LastContactPosition(
+            "feet", frame="yaw", _root=0, _indices=slots, _shape=torch.Size((1, 3)),
+        )
+        torch.testing.assert_close(yaw(physical, mdp_state(1)), relative, atol=1e-5, rtol=1e-5)
+
+    def test_selects_a_subset_of_sensor_bodies(self):
+        pose = torch.tensor([[[1.0, 0.0, 0.0, 0, 0, 0, 1], [4.0, 5.0, 6.0, 0, 0, 0, 1]]])
+        physical = TensorDict({"feet": {"last_contact_pose_w": pose}}, [1])
+        term = LastContactPosition(
+            "feet", _indices=torch.tensor([1]), _shape=torch.Size((1, 3)),
+        )
+        torch.testing.assert_close(term(physical, mdp_state(1)), pose[:, 1:, :3])
 
 
 class SpatialGroupTests(unittest.TestCase):
@@ -137,7 +192,9 @@ def _ppo_batch(learner, steps=4, worlds=6, shape=(2, 5, 7)):
     def observation():
         return TensorDict({"state": torch.randn(worlds, 2), "extero": torch.randn(worlds, *shape).half()}, [worlds])
 
-    rows, current = [], observation()
+    from newrl.algos.common.replay import ReplayBuffer
+    learner.rollout = ReplayBuffer(steps, worlds, learner.device)
+    current = observation()
     for _ in range(steps):
         row = learner.act(TensorDict({"observation": current}, [worlds]))
         successor = observation()
@@ -147,9 +204,9 @@ def _ppo_batch(learner, steps=4, worlds=6, shape=(2, 5, 7)):
             "terminated": torch.zeros(worlds, 1, dtype=torch.bool),
             "done": torch.zeros(worlds, 1, dtype=torch.bool),
         }, [worlds])
-        rows.append(learner.record(row))
+        learner.record(row)
         current = successor
-    return torch.stack(rows, dim=1)
+    return learner.rollout.storage.transpose(0, 1)
 
 
 class PPOExteroTests(unittest.TestCase):
@@ -168,12 +225,13 @@ class PPOExteroTests(unittest.TestCase):
         # Acting reads frozen spatial statistics.
         torch.testing.assert_close(learner.policy_extero.norms["extero"].count, count)
         self.assertEqual(batch["extero", "extero"].dtype, torch.float16)
-        self.assertIn(("next", "extero", "extero"), batch.keys(True, True))
+        self.assertNotIn(("next", "extero", "extero"), batch.keys(True, True))
+        self.assertIn(("next", "value"), batch.keys(True, True))
         # The update recomputes exactly the act-time log probabilities: the first ratio is one.
         with torch.no_grad():
             features = learner.policy_extero.fuse(batch["policy_observation"], batch["extero"])
             torch.testing.assert_close(learner.actor.log_prob(features, batch["action"]), batch["action_log_prob"])
-        metrics = learner.train_op(batch)
+        metrics = learner._train_batch(batch)
         self.assertTrue(all(torch.isfinite(torch.tensor(value)) for value in metrics.values()))
         self.assertGreater(learner.policy_extero.norms["extero"].count.item(), count.item())
         self.assertGreater(learner.critic_extero.norms["extero"].count.item(), 0)
@@ -186,7 +244,7 @@ class PPOExteroTests(unittest.TestCase):
         learner = PPOSymAug(self.config(PPOSymAugConfig), policy_dim=2, critic_dim=2, action_dim=2,
                             policy_extero=shapes, critic_extero=shapes, observation_mirror=mirror,
                             action_mirror=action_mirror, extero_mirrors={"extero": width})
-        metrics = learner.train_op(_ppo_batch(learner))
+        metrics = learner._train_batch(_ppo_batch(learner))
         self.assertTrue(torch.isfinite(torch.tensor(metrics["actor/symmetry_loss"])))
         with self.assertRaisesRegex(ValueError, "width reflection"):
             PPOSymAug(self.config(PPOSymAugConfig), policy_dim=2, critic_dim=2, action_dim=2,
@@ -213,10 +271,10 @@ class SpatialShapeTests(unittest.TestCase):
 class HikingExteroTests(unittest.TestCase):
     def test_hiking_scan_is_a_compact_spatial_group(self):
         from newrl.commands import with_used_observations
-        from newrl.configs import AnymalHikingTrack
+        from newrl.tasks.hiking import AnymalHikingTrack
         from newrl.env import StatefulEnvironment
 
-        task = AnymalHikingTrack(num_envs=2)
+        task = replace(AnymalHikingTrack(), num_envs=2)
         kept = with_used_observations(task, PPOConfig())
         self.assertIn("extero", kept.mdp.observations)
         env = StatefulEnvironment(kept)

@@ -64,8 +64,8 @@ the true successor observation, including on termination or truncation; any
 requested physical snapshot describes that same successor. Preserve the physics and MDP state of unselected worlds during
 a partial reset.
 
-- `StatefulEnvironment.step(sim_inputs)` accepts a TensorDict containing the
-  action and returns a transition and advances the
+- `StatefulEnvironment.step_(step_inputs)` accepts a TensorDict containing the
+  action, attaches the true successor under `next` in place, and advances the
   environment's internal physics and MDP state. Use this API for play and
   ordinary rollout collection. Call `reset()` before the first step and
   `reset(env_ids)` to reset selected worlds.
@@ -123,29 +123,48 @@ next/
 ```
 
 - `act(decision)` adds action and learner-specific data at the root.
-  The collector passes the resulting TensorDict to the environment's step,
-  attaches its output at `next`, and calls `record(transition)` before
+  The collector passes the resulting TensorDict to `step_`, which attaches
+  its output at `next`, and calls `record(transition)` before
   any reset. Reset observations replace only the selected worlds in the
-  carry for the following decision.
-- `record(transition)` returns the row to retain for training and episode
-  statistics. Stacked rollout rows have batch size `[num_envs, steps]`.
+  carry for the following decision. Learner-owned successor fields carry
+  forward and are zeroed for reset worlds.
+- A learner that carries its own state across decisions, such as a recurrent
+  module, keeps that state in the carry rather than inside the module. `act`
+  reads the decision-time state from the root and writes the successor state
+  under `next`, which `step_` merges with the environment's own outputs. The
+  learner implements `reset(carry)` to fill that state for every world of an
+  environment reset observation; the collector, the trainer, and the play
+  loops apply it through `learner_reset` and copy only the worlds they reset.
+  A learner without the hook keeps the zeroing default. Nothing about a run's
+  worlds then lives in the module, so it needs no world count to build and
+  the same code path serves collection, play, and evaluation.
+- A learner may publish viewer-only quantities under the reserved
+  `visualization` root key in `act` and declare the markers that read them
+  from `visualizations()`. The playback adapter collects those terms next to
+  the task, sensor, and perturbation markers and receives the latest decision
+  through `set_inputs`. Keep these values out of learner storage and out of
+  the environment, which owns only physics and MDP state.
+- `record(transition)` writes directly into learner-owned storage. The
+  collector accumulates episode statistics from each transition. On-policy
+  learners reuse persistent rollout storage across updates.
   Retain `mdp_state.episode_step` from decision time and reward groups and
   ending flags under `next`. Episode length is the decision-time count plus
   one at an ending transition.
 - PPO, PPO SymAug and GenPO retain the normalized actor input as
   `policy_observation`, the behavior action log probability as
-  `action_log_prob`, and critic inputs at `critic_observation` and
-  `("next", "critic_observation")`. Extra algorithm-specific inputs, such
+  `action_log_prob`, the critic input at `critic_observation`, and collection-time critic values
+  at `value` and `("next", "value")`. Recompute cached values after resets
+  and at each rollout boundary. Extra algorithm-specific inputs, such
   as flow history or normalized mirrored observations, remain at the root.
   Use `next.terminated` to mask value bootstrapping and `next.done` to
   stop the advantage trace.
 - SuperMimic encodes physical snapshots into `state` and
   `("next", "state")`, and copies these, decision-time replay MDP state,
   action, summed reward and ending flags into persistent replay storage.
-  Its returned rollout rows retain episode statistics.
-- The shared trainer uses `collect(env, steps, carry)` and
-  `train_op(batch)` for all learners. A learner may implement
-  `warmup(env, carry)` returning a batch and the next carry. Warmup frames
+- The shared trainer uses `collect(env, carry)` and
+  `train_op()` for all learners. Collection returns `(carry, stats)`, with
+  global frame count and episode metrics. A learner may implement
+  `warmup(env, carry)` with the same return convention. Warmup frames
   and episode statistics count toward training totals. SuperMimic performs
   world-model and imagined actor/critic updates inside `train_op`.
 
@@ -165,7 +184,8 @@ next/
   constructing fresh configs on selection. Built-in task factories accept
   `history=K`, e.g. `task=G1LocoFlat(history=4)`. K=1 preserves single-frame
   terms; larger K wraps existing joint-position/velocity observations only.
-- Define environment presets in [configs.py](src/newrl/configs.py), robot
+- Define task presets in [tasks](src/newrl/tasks), environment configuration in
+  [configs.py](src/newrl/configs.py), robot
   asset and actuator settings in [robot families](src/newrl/assets/robots/), and
   terrain geometry in [terrains](src/newrl/terrains). The scene builds
   a template world and replicates it with Newton.
@@ -214,7 +234,9 @@ next/
   individual rewards, episode-end flags, and task state such as RNG counters.
   Episode-end flags are boolean. Indices and other unbatched or intermediate
   tensors follow their own API requirements.
-  Reward groups concatenate their terms into one vector per group. An
+  Reward terms declare a weighted per-step `range`. Its upper bound must be
+  finite once bound to the scene; categorical critics anchor their supports
+  on it. Reward groups concatenate their terms into one vector per group. An
   observation group is either all vector terms, flattened and concatenated
   into one vector, or all spatial terms (`spatial = True`, shape `[C, H, W]`,
   shared H, W and dtype) concatenated along channels; mixing them raises.
@@ -222,7 +244,9 @@ next/
   dtypes (FP16 heights and depth, uint8 RGB). Name spatial groups `extero` by
   convention. Step outputs expose reward groups at `("reward", group_name)`.
   PPO sums the reward columns across groups before computing advantages.
-- The RL environment defaults to Newton's `CollisionPipeline`.
+- Built-in flat legged and generated rough-terrain tasks default to MuJoCo collision.
+  Hiking and rounded-wheel plane tasks use NewRL collision. Custom environment
+  configs default to Newton's `CollisionPipeline`.
   `task.collision=mujoco` uses MuJoCo Warp's built-in detector and requires the
   MuJoCo solver. `task.collision=newrl` routes supported primitive–terrain mesh
   pairs and rounded-wheel–infinite-plane pairs to the custom collider and delegates the remaining pairs to Newton.
@@ -240,14 +264,21 @@ next/
   for its speculative rows. Follow the
   [solver and collision tuning skill](skills/tune-solver-collision/SKILL.md)
   when changing solver, gap, capacity, or collision settings.
+  Legged robot contact (condim, priority, raw MuJoCo solref/solimp vs Newton
+  ke/kd, Steel differences) is documented on `RobotConfig` /
+  `legged_foot_contact` and in [simulation.md](docs/simulation.md)
+  ("Contact material"). Tune sink with solref/solimp, not
+  `contact_stiffness`/`contact_damping`, when `legged_foot_contact` is used.
 - Terrain contact sensors bind named robot bodies and terrain shape IDs at
   initialization and read solved forces on every physics substep. Sensor
   fields aggregate over the control step: `force_w` is the net force in
-  newtons averaged over substeps (impulse per control period), and `loaded`
-  is set when the force exceeded the configured threshold on any substep.
+  newtons averaged over substeps (impulse per control period), `loaded`
+  is set when the force exceeded the configured threshold on any substep,
+  `first_contact` is true on an unloaded-to-loaded transition, and
+  `impact_force_w` is the unweighted force on those transition substeps only.
   Reset clears selected sensor rows. Stateless checkpoints preserve reduced
   forces for unselected worlds without storing raw contact rows.
-  Optional first-contact, air-time, and touchdown-position tracking samples
+  Optional first-contact, air-time, and touchdown-pose tracking samples
   every physics substep. Sensor history and control-step events are part of
   the simulator checkpoint and are reset only for selected worlds.
 
@@ -275,6 +306,9 @@ The bound MDP unions these requirements across observation, reward, and episode-
 terms. Terms without a declaration retain a full scene snapshot.
 `Scene._initialize` combines the MDP requirements with
 `output_physical_fields` and initializes the sensors needed for those reads.
+Training discards observation groups the learner does not declare. A learner
+with an auxiliary module, such as a supervised estimator, declares that
+module's input and target groups in `extra_obs_keys` on its config.
 `output_physical_fields` controls which physical fields appear in outputs;
 `output_mdp_fields` requests additional MDP fields. Outputs always include
 `mdp_state.episode_step`, with shape `[num_envs, 1]`, describing the returned

@@ -1,5 +1,7 @@
 """CUDA regression tests for checkpoint replay and explicit resets."""
 
+from newrl.collision import NewtonCollisionConfig
+
 import unittest
 from pathlib import Path
 from typing import override
@@ -11,9 +13,13 @@ import torch
 import warp as wp
 from tensordict import TensorDict
 
-from newrl.configs import (
-    AS2Locomotion, AS2WLocomotion, AnymalLocomotion, EnvironmentConfig, G1Locomotion, M20SLocomotion, SpotLocomotion,
-)
+from newrl.tasks.locomotion import AS2LocoFlat
+from newrl.tasks.locomotion import AS2WLocoFlat
+from newrl.tasks.locomotion import AnymalLocoFlat
+from newrl.configs import EnvironmentConfig
+from newrl.tasks.locomotion import G1LocoFlat
+from newrl.tasks.locomotion import M20SLocoFlat
+from newrl.tasks.locomotion import SpotLocoFlat
 from newrl.sensors import ContactSensorConfig
 from newrl.env import StatefulEnvironment, StatelessEnvironment
 from newrl.assets.robots import ActuatorGroup, RobotConfig
@@ -40,12 +46,14 @@ class EnvironmentTests(unittest.TestCase):
     def test_force_pulses_replay_with_capture_and_selective_reset(self):
         for solver in (MujocoSimConfig(), SteelSimConfig()):
             with self.subTest(solver=type(solver).__name__):
-                config = AnymalLocomotion(
-                    num_envs=2, substeps=3, deterministic=True, graph_capture=False,
-                    solver=solver, perturbations={"push": RandomForcePulse(
+                config = replace(AnymalLocoFlat(), num_envs=2,
+                             substeps=3,
+                             deterministic=True,
+                             graph_capture=False,
+                             collision=NewtonCollisionConfig(), solver=solver,
+                             perturbations={"push": RandomForcePulse(
                         wait_s=(0.01, 0.01), duration_s=(0.2, 0.2),
-                    )},
-                )
+                    )})
                 eager = StatelessEnvironment(config)
                 captured = StatelessEnvironment(replace(config, graph_capture=True))
                 sim, mdp, _ = eager.reset()
@@ -70,7 +78,7 @@ class EnvironmentTests(unittest.TestCase):
 
     def test_reset_finalization_reads_spawned_physics(self):
         from unittest.mock import patch
-        cfg = AnymalLocomotion(num_envs=2, graph_capture=False)
+        cfg = replace(AnymalLocoFlat(), num_envs=2, graph_capture=False)
         for env_type in (StatefulEnvironment, StatelessEnvironment):
             env = env_type(cfg)
             finalize = env.mdp.finalize_reset
@@ -108,13 +116,11 @@ class EnvironmentTests(unittest.TestCase):
     def _check_randomized_g1_checkpoint(self, solver: MujocoSimConfig | SteelSimConfig) -> None:
         randomization = cs.get("randomization", "g1")
         fields = ("body_mass_scale", "shape_friction", "joint_gain_scale")
-        cfg = G1Locomotion(
-            num_envs=3,
-            solver=solver,
-            deterministic=True,
-            randomization=randomization,
-            output_physical_fields=tuple(("robot", name) for name in fields),
-        )
+        cfg = replace(G1LocoFlat(), num_envs=3,
+                  collision=NewtonCollisionConfig(), solver=solver,
+                  deterministic=True,
+                  randomization=randomization,
+                  output_physical_fields=tuple(("robot", name) for name in fields))
         env = StatelessEnvironment(cfg)
         sim, mdp, reset = env.reset()
         inputs = TensorDict(
@@ -139,11 +145,11 @@ class EnvironmentTests(unittest.TestCase):
         torch.testing.assert_close(replay["joint_qd"], expected["joint_qd"])
 
     def test_wheel_velocity_control_and_partial_reset(self):
-        for factory in (AS2WLocomotion, M20SLocomotion):
+        for factory in (AS2WLocoFlat, M20SLocoFlat):
             for solver in (MujocoSimConfig(), SteelSimConfig()):
                 with self.subTest(robot=factory.__name__, solver=type(solver).__name__):
                     env = StatefulEnvironment(
-                        factory(num_envs=2, solver=solver, graph_capture=False)
+                        replace(factory(), num_envs=2, collision=NewtonCollisionConfig(), solver=solver, graph_capture=False)
                     )
                     env.reset()
                     entity = env.scene.entities["robot"]
@@ -151,7 +157,7 @@ class EnvironmentTests(unittest.TestCase):
                     self.assertEqual(mask, [3, 7, 11, 15])
                     action = torch.zeros(2, env.action_dim, device=env.device)
                     action[:, mask] = 0.5
-                    env.step(TensorDict({"action": action}, action.shape[:-1]))
+                    env.step_(TensorDict({"action": action}, action.shape[:-1]))["next"]
                     target = wp.to_torch(env.control.joint_target_qd)[entity.joint_qd_indices]
                     torch.testing.assert_close(target[:, mask], torch.full_like(target[:, mask], 5.0))
                     self.assertGreater(
@@ -191,7 +197,7 @@ class EnvironmentTests(unittest.TestCase):
                 newton.ModelBuilder, "add_usd", import_joint
             ):
                 cfg = EnvironmentConfig(
-                    num_envs=2, robots={"robot": robot}, solver=solver, substeps=1, sim_dt=1.0e-4,
+                    num_envs=2, robots={"robot": robot}, collision=NewtonCollisionConfig(), solver=solver, substeps=1, sim_dt=1.0e-4,
                     graph_capture=False, output_physical_fields=(("robot", "joint_torque"),),
                 )
                 env = StatefulEnvironment(cfg, mdp=mdp)
@@ -201,7 +207,7 @@ class EnvironmentTests(unittest.TestCase):
                 self.assertEqual(env.scene.actions.slices, {"position": slice(0, 1), "velocity": slice(1, 2)})
                 self.assertEqual(env.scene.action_symmetry_transform().signs.tolist(), [-1, -1])
                 action = torch.tensor([[0.2, 0.25], [0.4, 0.5]], device=env.device)
-                transition = env.step(TensorDict({"action": action}, [2]))
+                transition = env.step_(TensorDict({"action": action}, [2]))["next"]
                 entity = env.scene.robots["robot"]
                 q = wp.to_torch(env.control.joint_target_q)[entity.joint_target_indices]
                 qd = wp.to_torch(env.control.joint_target_qd)[entity.joint_qd_indices]
@@ -225,7 +231,7 @@ class EnvironmentTests(unittest.TestCase):
                     )
 
     def test_joint_reference_model_capture_replay_and_partial_reset(self):
-        cfg = AS2WLocomotion(num_envs=2, substeps=3, graph_capture=True)
+        cfg = replace(AS2WLocoFlat(), num_envs=2, substeps=3, graph_capture=True)
         cfg.mdp.actions["FL_position"] = JointReferenceModel(
             joint_names="FL_(hip|thigh|calf)", scale=0.4, omega=20.0, zeta=0.8,
         )
@@ -250,7 +256,7 @@ class EnvironmentTests(unittest.TestCase):
             for _ in range(cfg.substeps):
                 v = v + cfg.sim_dt * (400.0 * (target - q) - 32.0 * v)
                 q = q + cfg.sim_dt * v
-            expected = env.step(inputs)
+            expected = env.step_(inputs)["next"]
             sim, mdp, actual = stateless.step(sim, mdp, inputs)
             torch.testing.assert_close(actual, expected)
             state, _ = env.snapshot()
@@ -275,7 +281,7 @@ class EnvironmentTests(unittest.TestCase):
             torch.testing.assert_close(partial[key], stateless_partial[key])
 
         env.restore(initial, initial_mdp)
-        expected = env.step(inputs)
+        expected = env.step_(inputs)["next"]
         replay, _, actual = stateless.step(initial, initial_mdp, inputs)
         torch.testing.assert_close(actual, expected)
         state, _ = env.snapshot()
@@ -283,7 +289,7 @@ class EnvironmentTests(unittest.TestCase):
         torch.testing.assert_close(state[velocity], replay[velocity])
 
     def test_joint_position_delta_integrates_and_replays(self):
-        cfg = AS2WLocomotion(num_envs=2, substeps=3, graph_capture=True)
+        cfg = replace(AS2WLocoFlat(), num_envs=2, substeps=3, graph_capture=True)
         for leg, alpha in (("FL", 1.0), ("FR", 0.25)):
             cfg.mdp.actions[f"{leg}_position"] = JointPositionDelta(
                 joint_names=f"{leg}_(hip|thigh|calf)", scale=2.0, alpha=alpha,
@@ -309,7 +315,7 @@ class EnvironmentTests(unittest.TestCase):
             action = torch.full((2, env.action_dim), magnitude, device=env.device)
             inputs = TensorDict({"action": action}, [2])
             next_sim, next_mdp, transition = stateless.step(sim, mdp, inputs)
-            torch.testing.assert_close(env.step(inputs), transition)
+            torch.testing.assert_close(env.step_(inputs)["next"], transition)
             for columns, alpha, position, rate, _, target_indices in cases:
                 q, v = sim[position], sim[rate]
                 for _ in range(cfg.substeps):
@@ -359,7 +365,7 @@ class EnvironmentTests(unittest.TestCase):
             def build(self, robots, sim_dt):
                 return Accumulator()
 
-        base = AS2WLocomotion(num_envs=2, substeps=3, graph_capture=True)
+        base = replace(AS2WLocoFlat(), num_envs=2, substeps=3, graph_capture=True)
         for name in ("FL_position", "FL_velocity", "FR_position"):
             base.mdp.actions[name] = replace(base.mdp.actions[name], alpha=0.25)
         base.mdp.actions["non_joint"] = AccumulatorConfig()
@@ -382,7 +388,7 @@ class EnvironmentTests(unittest.TestCase):
                 q = q + 0.25 * (desired_q - q)
                 v = v + 0.25 * (desired_v - v)
                 right = right + 0.25 * (desired_right - right)
-            env.step(TensorDict({"action": action}, [2]))
+            env.step_(TensorDict({"action": action}, [2]))["next"]
         sim, _ = env.snapshot()
         torch.testing.assert_close(sim[q_key], q)
         torch.testing.assert_close(sim[v_key], v)
@@ -404,13 +410,12 @@ class EnvironmentTests(unittest.TestCase):
 
     def test_quadruped_flat_step_reflects_observations_and_rewards(self):
         for factory in (
-            AnymalLocomotion, SpotLocomotion, AS2Locomotion,
-            AS2WLocomotion, M20SLocomotion,
+            AnymalLocoFlat, SpotLocoFlat, AS2LocoFlat,
+            AS2WLocoFlat, M20SLocoFlat,
         ):
             with self.subTest(robot=factory.__name__):
-                cfg = factory(
+                cfg = replace(factory(contact_observation=True),
                     num_envs=2,
-                    contact_observation=True,
                     graph_capture=False,
                     deterministic=True,
                 )
@@ -426,14 +431,14 @@ class EnvironmentTests(unittest.TestCase):
                 env.mdp_state["command_steps_left"][:] = 2
                 action = torch.linspace(-0.2, 0.15, env.action_dim, device=env.device)
                 mirror_action = env.scene.action_symmetry_transform().to(env.device)
-                transition = env.step(TensorDict({"action": torch.stack((action, mirror_action(action)))}, [2]))
+                transition = env.step_(TensorDict({"action": torch.stack((action, mirror_action(action)))}, [2]))["next"]
 
                 for name, values in transition["observation"].items():
                     with self.subTest(observation=name):
                         mirror = env.observation_symmetry_transform((name,)).to(
                             env.device
                         )
-                        tolerance = 5e-3 if factory is M20SLocomotion else 2e-3
+                        tolerance = 5e-3 if factory is M20SLocoFlat else 2e-3
                         torch.testing.assert_close(
                             mirror(values[0]), values[1], atol=tolerance, rtol=2e-3
                         )
@@ -448,29 +453,29 @@ class EnvironmentTests(unittest.TestCase):
     def test_contact_history_checkpoint_and_partial_reset(self):
         for solver in (MujocoSimConfig(), SteelSimConfig()):
             with self.subTest(solver=type(solver).__name__):
-                cfg = AnymalLocomotion(
-                    num_envs=2,
-                    solver=solver,
-                    graph_capture=True,
-                    substeps=3,
-                    deterministic=True,
-                    output_physical_fields=tuple(
+                cfg = replace(AnymalLocoFlat(), num_envs=2,
+                          collision=NewtonCollisionConfig(), solver=solver,
+                          graph_capture=True,
+                          substeps=3,
+                          deterministic=True,
+                          output_physical_fields=tuple(
                         ("feet_ground", field)
                         for field in (
                             "first_contact",
                             "current_air_time",
                             "last_air_time",
-                            "last_contact_pos_w",
-                            "last_contact_pos_valid",
+                            "current_contact_pose_w",
+                            "current_contact_pose_valid",
+                            "last_contact_pose_w",
+                            "last_contact_pose_valid",
                         )
-                    ),
-                )
+                    ))
                 cfg.sensors["feet_ground"] = ContactSensorConfig(
                     "robot",
                     r"(LF|LH|RF|RH)_FOOT",
                     track_air_time=True,
                     track_first_contact=True,
-                    track_contact_position=True,
+                    track_contact_pose=True,
                 )
                 env = StatelessEnvironment(cfg)
                 stateful = StatefulEnvironment(cfg)
@@ -480,7 +485,7 @@ class EnvironmentTests(unittest.TestCase):
                 )
                 self.assertFalse(
                     initial[
-                        "physical_state", "feet_ground", "last_contact_pos_valid"
+                        "physical_state", "feet_ground", "last_contact_pose_valid"
                     ].any()
                 )
                 inputs = TensorDict(
@@ -490,13 +495,15 @@ class EnvironmentTests(unittest.TestCase):
                 seen = torch.zeros((2, 4), dtype=torch.bool, device=env.device)
                 for _ in range(30):
                     sim, mdp, transition = env.step(sim, mdp, inputs)
-                    actual = stateful.step(inputs)
+                    actual = stateful.step_(inputs)["next"]
                     torch.testing.assert_close(actual, transition, atol=2e-3, rtol=2e-3)
                     seen |= transition["physical_state", "feet_ground", "first_contact"]
                 self.assertTrue(seen.any(dim=-1).all())
                 sensor = transition["physical_state", "feet_ground"]
-                self.assertTrue(sensor["last_contact_pos_valid"].any(dim=-1).all())
-                self.assertTrue(torch.isfinite(sensor["last_contact_pos_w"]).all())
+                self.assertTrue(sensor["current_contact_pose_valid"].any(dim=-1).all())
+                self.assertTrue(torch.isfinite(sensor["current_contact_pose_w"]).all())
+                self.assertEqual(sensor["current_contact_pose_w"].shape[-1], 7)
+                self.assertEqual(sensor["last_contact_pose_w"].shape[-1], 7)
                 air = sensor["current_air_time"]
                 weight = dict(env.mdp.rewards["regularization"].terms)["feet_air_time"].weight
                 expected_reward = weight * ((air > 0.05) & (air < 0.5)).sum(
@@ -512,7 +519,7 @@ class EnvironmentTests(unittest.TestCase):
                 torch.testing.assert_close(replay, expected, atol=2e-3, rtol=2e-3)
                 reset_sim, _, reset = env.reset(sim, mdp, env_ids=torch.tensor([0]))
                 self.assertFalse(
-                    reset["physical_state", "feet_ground", "last_contact_pos_valid"][
+                    reset["physical_state", "feet_ground", "last_contact_pose_valid"][
                         0
                     ].any()
                 )
@@ -611,22 +618,19 @@ class EnvironmentTests(unittest.TestCase):
             ("steel", FlatMeshTerrainConfig(resolution=4)),
         ):
             with self.subTest(backend=backend, terrain=type(terrain).__name__):
-                cfg = AnymalLocomotion(
-                    num_envs=2,
-                    graph_capture=True,
-                    substeps=3,
-                    deterministic=True,
-                    solver=SteelSimConfig()
+                cfg = replace(AnymalLocoFlat(contact_observation=True, foot_slip_weight=0.5), num_envs=2,
+                          graph_capture=True,
+                          substeps=3,
+                          deterministic=True,
+                          collision=NewtonCollisionConfig(), solver=SteelSimConfig()
                     if backend == "steel"
                     else MujocoSimConfig(),
-                    terrain=terrain,
-                    contact_observation=True,
-                    foot_slip_weight=0.5,
-                    output_physical_fields=(
+                          terrain=terrain,
+                          output_physical_fields=(
                         ("feet_ground", "force_w"),
                         ("feet_ground", "loaded"),
-                    ),
-                )
+                        ("robot", "body_twist_w"),
+                    ))
                 env = StatelessEnvironment(cfg)
                 sim, mdp, first = env.reset()
                 self.assertFalse(first["physical_state", "feet_ground", "loaded"].any())
@@ -641,7 +645,11 @@ class EnvironmentTests(unittest.TestCase):
                 self.assertTrue((force[..., 2][loaded] > 0).all())
                 privileged = transition["observation", "privileged"]
                 torch.testing.assert_close(privileged[:, -4:], loaded.float())
-                feet_xy = privileged[:, -16:-4].reshape(2, 4, 3)[..., :2]
+                slip = dict(env.mdp.rewards["regularization"].terms)["foot_slip"]
+                twist = transition["physical_state", "robot", "body_twist_w"].index_select(
+                    -2, slip._velocity._indices
+                )
+                feet_xy = twist[..., :2]
                 torch.testing.assert_close(
                     _reward_term(env, transition, "regularization", "foot_slip"),
                     -0.5 * (feet_xy.square().sum(-1) * loaded).sum(-1, keepdim=True),
@@ -661,7 +669,7 @@ class EnvironmentTests(unittest.TestCase):
                 torch.testing.assert_close(reset_force[1], force[1], atol=0, rtol=0)
 
     def test_scene_projected_gravity(self):
-        env = StatefulEnvironment(AnymalLocomotion(num_envs=2))
+        env = StatefulEnvironment(replace(AnymalLocoFlat(), num_envs=2))
         env.reset()
         pose = wp.to_torch(env.state.body_q)
         indices = env.scene.entities["robot"].body_indices[:, 0]
@@ -676,14 +684,12 @@ class EnvironmentTests(unittest.TestCase):
 
     def test_actuator_torque_observable_reset_and_replay(self):
         env = StatelessEnvironment(
-            AnymalLocomotion(
-                num_envs=2,
+            replace(AnymalLocoFlat(), num_envs=2,
                 graph_capture=True,
                 output_physical_fields=(
                     ("robot", "joint_torque"),
                     ("robot", "joint_vel"),
-                ),
-            )
+                ))
         )
         sim, mdp, initial = env.reset()
         torque = initial["physical_state", "robot", "joint_torque"]
@@ -725,11 +731,9 @@ class EnvironmentTests(unittest.TestCase):
 
     def test_mesh_terrain_spawn_replay_and_partial_reset(self):
         anchors = ((-2.0, 0.0, 0.0), (2.0, 0.0, 0.0))
-        cfg = AnymalLocomotion(
-            num_envs=4,
-            terrain=FlatMeshTerrainConfig(resolution=4, spawn_locations=anchors),
-            output_physical_fields=(("robot", "body_pose_w"),),
-        )
+        cfg = replace(AnymalLocoFlat(), num_envs=4,
+                  terrain=FlatMeshTerrainConfig(resolution=4, spawn_locations=anchors), collision=NewtonCollisionConfig(),
+                  output_physical_fields=(("robot", "body_pose_w"),))
         cfg.mdp = replace(cfg.mdp, root_xy_noise=0.0)
         env = StatelessEnvironment(cfg)
         sim_state, mdp_state, transition = env.reset()
@@ -762,13 +766,11 @@ class EnvironmentTests(unittest.TestCase):
                 self._check_rollout_parity(graph_capture, substeps, "steel")
 
     def _check_rollout_parity(self, graph_capture, substeps, solver_backend="mujoco"):
-        cfg = AnymalLocomotion(
-            num_envs=3,
-            graph_capture=graph_capture,
-            substeps=substeps,
-            deterministic=True,
-            solver=SteelSimConfig() if solver_backend == "steel" else MujocoSimConfig(),
-        )
+        cfg = replace(AnymalLocoFlat(), num_envs=3,
+                  graph_capture=graph_capture,
+                  substeps=substeps,
+                  deterministic=True,
+                  collision=NewtonCollisionConfig(), solver=SteelSimConfig() if solver_backend == "steel" else MujocoSimConfig())
         cfg.mdp = replace(cfg.mdp, hold_steps=4)
         cfg.mdp.truncations["timeout"] = Timeout(18)
         stateful = StatefulEnvironment(cfg)
@@ -790,7 +792,7 @@ class EnvironmentTests(unittest.TestCase):
         )
         for step in range(40):
             action = 0.1 * (phase + 0.17 * step).sin()
-            actual = stateful.step(TensorDict({"action": action}, action.shape[:-1]))
+            actual = stateful.step_(TensorDict({"action": action}, action.shape[:-1]))["next"]
             sim, mdp, expected = stateless.step(
                 sim, mdp, TensorDict({"action": action}, batch_size=[3])
             )
@@ -817,14 +819,12 @@ class EnvironmentTests(unittest.TestCase):
                 self._check_checkpoint_replay_after_another_branch(backend)
 
     def _check_checkpoint_replay_after_another_branch(self, backend):
-        cfg = AnymalLocomotion(
-            num_envs=2,
-            substeps=3,
-            graph_capture=True,
-            solver=SteelSimConfig() if backend == "steel" else MujocoSimConfig(),
-            output_physical_fields=(("robot", "joint_pos"),),
-            output_mdp_fields=("velocity_command",),
-        )
+        cfg = replace(AnymalLocoFlat(), num_envs=2,
+                  substeps=3,
+                  graph_capture=True,
+                  collision=NewtonCollisionConfig(), solver=SteelSimConfig() if backend == "steel" else MujocoSimConfig(),
+                  output_physical_fields=(("robot", "joint_pos"),),
+                  output_mdp_fields=("velocity_command",))
         cfg.mdp = replace(cfg.mdp, hold_steps=25)
         env = StatelessEnvironment(cfg)
         sim, mdp, initial = env.reset()
@@ -885,7 +885,7 @@ class EnvironmentTests(unittest.TestCase):
         )
 
     def test_stateful_step_returns_terminal_successor_without_reset(self):
-        cfg = AnymalLocomotion(num_envs=2)
+        cfg = replace(AnymalLocoFlat(), num_envs=2)
         cfg.output_physical_fields = (("robot", "joint_pos"),)
         cfg.output_mdp_fields = ("velocity_command",)
         cfg.mdp.truncations["timeout"] = Timeout(1)
@@ -904,7 +904,7 @@ class EnvironmentTests(unittest.TestCase):
         )
         self.assertEqual(initial["mdp_state", "episode_step"].shape, (2, 1))
         action = torch.zeros((2, env.action_dim), device=env.device)
-        transition = env.step(TensorDict({"action": action}, action.shape[:-1]))
+        transition = env.step_(TensorDict({"action": action}, action.shape[:-1]))["next"]
         self.assertTrue(transition["done"].all())
         self.assertEqual(env.mdp_state["episode_step"].tolist(), [[1], [1]])
         self.assertEqual(transition["mdp_state", "episode_step"].tolist(), [[1], [1]])
@@ -922,7 +922,7 @@ class EnvironmentTests(unittest.TestCase):
         from newrl.mdp.base import MDP, ObservationGroup
         from newrl.mdp.observations import JointPosition, ProjectedGravity
 
-        cfg = AnymalLocomotion(num_envs=2)
+        cfg = replace(AnymalLocoFlat(), num_envs=2)
         cfg.mdp = MDP(
             observations={
                 "policy": ObservationGroup({"joint": JointPosition("robot")})
@@ -953,7 +953,7 @@ class EnvironmentTests(unittest.TestCase):
         self.assertEqual(set(first["robot"].keys()), {"joint_pos"})
         saved = first.clone()
         action = torch.full((2, env.action_dim), 0.1, device=env.device)
-        result = env.step(TensorDict({"action": action}, action.shape[:-1]))
+        result = env.step_(TensorDict({"action": action}, action.shape[:-1]))["next"]
         self.assertEqual(set(result["physical_state", "robot"].keys()), {"joint_pos"})
         torch.testing.assert_close(first, saved, atol=0, rtol=0)
         cfg.output_physical_fields = (("robot", "body_pose_w"),)
@@ -978,7 +978,7 @@ class EnvironmentTests(unittest.TestCase):
             def __call__(self, physical_state, mdp_state):
                 return physical_state["robot", "body_twist_w"][:, 0, :1] * 0
 
-        cfg = AnymalLocomotion(num_envs=1)
+        cfg = replace(AnymalLocoFlat(), num_envs=1)
         cfg.mdp = MDP(rewards={"custom": RewardGroup({"term": Custom()})})
         env = StatefulEnvironment(cfg)
         self.assertEqual(
@@ -996,4 +996,4 @@ class EnvironmentTests(unittest.TestCase):
         self.assertNotIn(("robot", "projected_gravity"), env.scene.physical_read_plan.dependencies)
         self.assertIn("undeclared: reward/custom/term", repr(env.scene.physical_read_plan))
         self.assertNotIn("physical_state", env.reset())
-        env.step(TensorDict({"action": torch.zeros((1, env.action_dim), device=env.device)}, [1]))
+        env.step_(TensorDict({"action": torch.zeros((1, env.action_dim), device=env.device)}, [1]))["next"]

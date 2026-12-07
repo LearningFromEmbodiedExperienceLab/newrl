@@ -21,6 +21,14 @@ if TYPE_CHECKING:
     from newrl.utils.symmetry import SymmetryTransform
 
 
+@torch.compile(fullgraph=True, options={"triton.cudagraphs": False})
+def _normalize_spatial(
+    values: torch.Tensor, mean: torch.Tensor, std: torch.Tensor, count: torch.Tensor,
+) -> torch.Tensor:
+    values = values.float()
+    return torch.where(count == 0, values, (values - mean) / std).to(torch.bfloat16)
+
+
 def spatial_shapes(mdp: "MDP", keys: tuple[str, ...]) -> dict[str, torch.Size]:
     """Shapes of the listed spatial groups that the task defines, in order.
 
@@ -73,7 +81,8 @@ class ExteroEncoder(nn.Module):
     """Per-channel normalization and a CNN for each spatial group, fused with a vector.
 
     ``fuse`` reads frozen statistics; call ``update`` explicitly. Spatial inputs
-    may use compact dtypes (FP16, uint8); they are cast to float32 here. With no
+    may use compact dtypes (FP16, uint8). CUDA normalization computes in FP32
+    and writes BF16 directly; the CNN uses BF16 autocast. With no
     groups, ``fuse`` returns the vector unchanged and ``width`` is zero.
     """
 
@@ -110,15 +119,22 @@ class ExteroEncoder(nn.Module):
         batch = vector.shape[:-1]
         parts = [vector]
         for name in self.names:
-            values = self.norms[name].normalize(spatial[name].float())
+            raw = spatial[name]
+            norm = self.norms[name]
+            if raw.is_cuda:
+                mean, std = norm.mean_std()
+                values = _normalize_spatial(raw, mean, std, norm.count)
+            else:
+                values = norm.normalize(raw.float())
             if mirrors is not None:
                 values = mirrors[name](values)
-            features = self.encoders[name](values.reshape(-1, *values.shape[-3:]))
-            parts.append(features.reshape(*batch, -1))
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=raw.is_cuda, cache_enabled=False):
+                features = self.encoders[name](values.reshape(-1, *values.shape[-3:]))
+            parts.append(features.float().reshape(*batch, -1))
         return torch.cat(parts, dim=-1)
 
     @torch.no_grad()
     def update(self, spatial: TensorDict, *, distributed: bool = False) -> None:
         """Record per-channel statistics from raw spatial observations."""
         for name in self.names:
-            self.norms[name].update(spatial[name].float(), distributed=distributed)
+            self.norms[name].update(spatial[name], distributed=distributed)

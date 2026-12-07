@@ -4,7 +4,7 @@ import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from hashlib import sha256
-from math import ceil, isfinite
+from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import override, Protocol
@@ -15,6 +15,35 @@ import warp as wp
 from newton._src.utils.mesh import load_meshes_from_file
 
 SpawnLocations = tuple[tuple[float, float, float], ...]
+ScalarOrRange = float | tuple[float, float]
+
+
+def lerp_param(value: ScalarOrRange, difficulty: float) -> float:
+    """Return a scalar, or interpolate ``(low, high)`` by difficulty."""
+    if isinstance(value, tuple):
+        low, high = value
+        return float(low + difficulty * (high - low))
+    return float(value)
+
+
+def _validate_param(
+    value: ScalarOrRange,
+    name: str,
+    *,
+    min_value: float = 0.0,
+    positive: bool = False,
+) -> None:
+    if isinstance(value, tuple):
+        if len(value) != 2 or not (value[0] <= value[1]):
+            raise ValueError(f"{name} range must be an ordered (low, high) pair")
+        values = value
+    else:
+        values = (value,)
+    for item in values:
+        if not isfinite(item) or item < min_value:
+            raise ValueError(f"{name} must be finite and at least {min_value}")
+        if positive and item <= min_value:
+            raise ValueError(f"{name} must be greater than {min_value}")
 
 
 @dataclass(frozen=True)
@@ -39,8 +68,10 @@ class TerrainConfig:
     The MDP may sample an anchor and add it to the nominal root translation.
     Coordinates refer to the shared terrain seen by each Newton world.
     ``contact_stiffness`` and ``contact_damping`` are the terrain shapes'
-    contact material (Newton's ke and kd), which MuJoCo Warp converts into
-    contact parameters for each robot–terrain pair.
+    Newton ``ke`` / ``kd``. MuJoCo uses them for a pair only when that geom's
+    priority wins mixing; legged robots set higher priority and raw ``solref``,
+    so standing contacts follow the foot, not these fields. See
+    ``newrl.assets.robots.config`` and ``docs/simulation.md``.
     """
 
     spawn_locations: SpawnLocations = ()
@@ -59,6 +90,101 @@ class TerrainConfig:
         raise NotImplementedError
 
 
+def _box_quat(yaw: float, tilt_x: float, tilt_y: float) -> wp.quat:
+    quat = wp.quat_identity()
+    if tilt_x:
+        quat = wp.mul(wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), tilt_x), quat)
+    if tilt_y:
+        quat = wp.mul(wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), tilt_y), quat)
+    if yaw:
+        quat = wp.mul(wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), yaw), quat)
+    return quat
+
+
+# Shared-vertex box: -Z, +Z, -Y, +Y, -X, +X, winding outward.
+_BOX_FACES = np.array(
+    (
+        (0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7),
+        (0, 1, 5), (0, 5, 4), (2, 3, 7), (2, 7, 6),
+        (0, 4, 7), (0, 7, 3), (1, 2, 6), (1, 6, 5),
+    ),
+    dtype=np.int32,
+)
+
+
+class TerrainMesh:
+    """World-space triangle soup assembled while placing terrain primitives."""
+
+    def __init__(self) -> None:
+        self._vertices: list[np.ndarray] = []
+        self._faces: list[np.ndarray] = []
+
+    def add_box(
+        self,
+        x: float,
+        y: float,
+        hx: float,
+        hy: float,
+        top: float,
+        bottom: float,
+        *,
+        yaw: float = 0.0,
+        tilt_x: float = 0.0,
+        tilt_y: float = 0.0,
+    ) -> None:
+        if top <= bottom or hx <= 0.0 or hy <= 0.0:
+            return
+        hz = (top - bottom) / 2
+        points = np.array(
+            (
+                (-hx, -hy, -hz), (hx, -hy, -hz), (hx, hy, -hz), (-hx, hy, -hz),
+                (-hx, -hy, hz), (hx, -hy, hz), (hx, hy, hz), (-hx, hy, hz),
+            ),
+            dtype=np.float32,
+        )
+        rotation = np.asarray(
+            wp.quat_to_matrix(_box_quat(yaw, tilt_x, tilt_y)), dtype=np.float32
+        ).reshape(3, 3)
+        origin = np.array((x, y, (top + bottom) / 2), dtype=np.float32)
+        self._append(points @ rotation.T + origin, _BOX_FACES)
+
+    def add_heightfield(
+        self, center: tuple[float, float], heights: np.ndarray, half: float
+    ) -> None:
+        grid = np.asarray(heights, dtype=np.float32)
+        if grid.ndim != 2 or grid.shape[0] != grid.shape[1] or grid.shape[0] < 2:
+            raise ValueError("Heightfield scan mesh needs a square grid of at least 2x2 samples")
+        count = grid.shape[0]
+        axis = np.linspace(-half, half, count, dtype=np.float32)
+        xx, yy = np.meshgrid(axis, axis, indexing="xy")
+        points = np.column_stack(
+            (xx.ravel() + center[0], yy.ravel() + center[1], grid.ravel())
+        )
+        faces = []
+        for row in range(count - 1):
+            for col in range(count - 1):
+                a = row * count + col
+                b = a + 1
+                c = a + count + 1
+                d = a + count
+                faces.append((a, b, c))
+                faces.append((a, c, d))
+        self._append(points, np.asarray(faces, dtype=np.int32))
+
+    def _append(self, points: np.ndarray, faces: np.ndarray) -> None:
+        self._faces.append(faces + sum(len(block) for block in self._vertices))
+        self._vertices.append(points)
+
+    def to_mesh(self) -> newton.Mesh:
+        if not self._vertices:
+            raise ValueError("Terrain scan mesh is empty")
+        return newton.Mesh(
+            np.concatenate(self._vertices),
+            np.concatenate(self._faces).ravel(),
+            compute_inertia=False,
+        )
+
+
 def merge_meshes(*meshes: newton.Mesh) -> newton.Mesh:
     """Concatenate world-space triangle meshes into one Newton mesh."""
     if not meshes or any(not isinstance(mesh, newton.Mesh) or not len(mesh.indices) for mesh in meshes):
@@ -74,6 +200,36 @@ def merge_meshes(*meshes: newton.Mesh) -> newton.Mesh:
     return newton.Mesh(
         np.concatenate(vertices), np.concatenate(faces).ravel(), compute_inertia=False,
     )
+
+
+def add_terrain_box(
+    builder: newton.ModelBuilder,
+    mesh: TerrainMesh,
+    x: float,
+    y: float,
+    hx: float,
+    hy: float,
+    top: float,
+    bottom: float,
+    label: str,
+    *,
+    yaw: float = 0.0,
+    tilt_x: float = 0.0,
+    tilt_y: float = 0.0,
+) -> None:
+    """Add a static box to the builder and the scan mesh."""
+    if top <= bottom or hx <= 0.0 or hy <= 0.0:
+        return
+    quat = _box_quat(yaw, tilt_x, tilt_y)
+    builder.add_shape_box(
+        body=-1,
+        xform=wp.transform((x, y, (top + bottom) / 2), quat),
+        hx=hx,
+        hy=hy,
+        hz=(top - bottom) / 2,
+        label=label,
+    )
+    mesh.add_box(x, y, hx, hy, top, bottom, yaw=yaw, tilt_x=tilt_x, tilt_y=tilt_y)
 
 
 def warp_mesh(mesh: newton.Mesh, device: str) -> wp.Mesh:
@@ -300,9 +456,10 @@ class TerrainTile(Protocol):
         size: float,
         spawn_pad_width: float,
         rng: np.random.Generator,
+        difficulty: float,
         label: str,
-    ) -> float:
-        """Build a tile and return the ground height at its center."""
+    ) -> tuple[float, newton.Mesh]:
+        """Add collision and return the center height and a world-space scan mesh."""
         ...
 
 
@@ -315,6 +472,8 @@ class GeneratedTerrainConfig(TerrainConfig):
     tile_size: float = 8.0
     spawn_pad_width: float = 2.0
     seed: int = 0
+    curriculum: bool = True
+    difficulty_range: tuple[float, float] = (0.0, 1.0)
     border: BorderConfig = field(default_factory=BorderConfig)
     # Retained for loading configurations saved before border presets.
     border_width: float | None = None
@@ -328,6 +487,9 @@ class GeneratedTerrainConfig(TerrainConfig):
             raise ValueError("spawn_pad_width must be positive and smaller than tile_size")
         if self.seed < 0:
             raise ValueError("Terrain seed must be non-negative")
+        low, high = self.difficulty_range
+        if not (isfinite(low) and isfinite(high) and low <= high):
+            raise ValueError("difficulty_range must be a finite ordered (low, high) pair")
         if self.border_width is not None and (
             not isfinite(self.border_width) or self.border_width < 0
         ):
@@ -341,22 +503,32 @@ class GeneratedTerrainConfig(TerrainConfig):
     def build(self, builder: newton.ModelBuilder) -> Terrain:
         rng = np.random.default_rng(self.seed)
         anchors = []
+        meshes = []
+        low, high = self.difficulty_range
+        span = high - low
+        denom = max(self.rows - 1, 1)
         for row in range(self.rows):
             x = (row + 0.5 - self.rows / 2) * self.tile_size
+            difficulty = low + span * (row / denom)
             for column, (name, tile) in enumerate(self.tiles.items()):
                 y = (column + 0.5 - len(self.tiles) / 2) * self.tile_size
-                z = tile.build(
+                if not self.curriculum:
+                    difficulty = float(rng.uniform(low, high))
+                z, mesh = tile.build(
                     builder,
                     center=(x, y),
                     size=self.tile_size,
                     spawn_pad_width=self.spawn_pad_width,
                     rng=rng,
+                    difficulty=difficulty,
                     label=f"terrain_{row}_{column}_{name}",
                 )
                 anchors.append((x, y, z))
+                meshes.append(mesh)
         width = self.border.width if self.border_width is None else self.border_width
         height = self.border.height if self.border_height is None else self.border_height
         if width:
+            border = TerrainMesh()
             half_x = self.rows * self.tile_size / 2
             half_y = len(self.tiles) * self.tile_size / 2
             for name, x, y, hx, hy in (
@@ -366,324 +538,24 @@ class GeneratedTerrainConfig(TerrainConfig):
                 ("north", 0.0, half_y + width / 2, half_x, width / 2),
             ):
                 top = height if self.border.kind == "wall" else 0.0
-                builder.add_shape_box(
-                    body=-1,
-                    xform=wp.transform(
-                        (x, y, (top - self.border.thickness) / 2),
-                        wp.quat_identity(),
-                    ),
-                    hx=hx,
-                    hy=hy,
-                    hz=(top + self.border.thickness) / 2,
-                    label=f"border_{name}",
+                add_terrain_box(
+                    builder,
+                    border,
+                    x,
+                    y,
+                    hx,
+                    hy,
+                    top,
+                    -self.border.thickness,
+                    f"border_{name}",
                 )
+            meshes.append(border.to_mesh())
         origins = tuple(anchors)
-        return Terrain(spawn_locations=self.spawn_locations or origins, tile_origins=origins)
-
-
-def _add_ground_box(
-    builder: newton.ModelBuilder,
-    x: float,
-    y: float,
-    hx: float,
-    hy: float,
-    top: float,
-    label: str,
-) -> None:
-    bottom = -0.25
-    builder.add_shape_box(
-        body=-1,
-        xform=wp.transform((x, y, (top + bottom) / 2), wp.quat_identity()),
-        hx=hx,
-        hy=hy,
-        hz=(top - bottom) / 2,
-        label=label,
-    )
-
-
-@dataclass(frozen=True)
-class FlatTileConfig:
-    """Finite box slab with its upper surface at ground level."""
-
-    def build(
-        self,
-        builder: newton.ModelBuilder,
-        *,
-        center: tuple[float, float],
-        size: float,
-        spawn_pad_width: float,
-        rng: np.random.Generator,
-        label: str,
-    ) -> float:
-        _add_ground_box(builder, *center, size / 2, size / 2, 0.0, label)
-        return 0.0
-
-
-@dataclass(frozen=True)
-class RoughHeightfieldTileConfig:
-    """Interpolated uniform noise with a flat spawn pad and level edges."""
-
-    amplitude: float = 0.06
-    sample_spacing: float = 0.1
-    noise_spacing: float = 0.45
-    gap: float = 0.01
-
-    def __post_init__(self) -> None:
-        if not isfinite(self.gap) or self.gap < 0:
-            raise ValueError("Heightfield gap must be finite and non-negative")
-        if not 0.0 <= self.amplitude < float("inf"):
-            raise ValueError("Heightfield amplitude must be finite and non-negative")
-        if not 0.0 < self.sample_spacing <= self.noise_spacing < float("inf"):
-            raise ValueError("Spacings must satisfy 0 < sample_spacing <= noise_spacing")
-
-    def build(
-        self,
-        builder: newton.ModelBuilder,
-        *,
-        center: tuple[float, float],
-        size: float,
-        spawn_pad_width: float,
-        rng: np.random.Generator,
-        label: str,
-    ) -> float:
-        half = size / 2
-        count = ceil(size / self.sample_spacing) + 1
-        axis = np.linspace(-half, half, count)
-        noise_count = ceil(size / self.noise_spacing) + 1
-        noise_axis = np.linspace(-half, half, noise_count)
-        noise = rng.uniform(-self.amplitude, self.amplitude, (noise_count, noise_count))
-        along_x = np.stack([np.interp(axis, noise_axis, row) for row in noise])
-        heights = np.stack(
-            [np.interp(axis, noise_axis, col) for col in along_x.T], axis=1
+        return Terrain(
+            spawn_locations=self.spawn_locations or origins,
+            tile_origins=origins,
+            mesh=merge_meshes(*meshes),
         )
-
-        radius = np.maximum.outer(np.abs(axis), np.abs(axis))
-        # Include the cells intersecting the pad so triangle interpolation keeps it flat.
-        pad_edge = spawn_pad_width / 2 + size / (count - 1)
-        heights *= np.clip((radius - pad_edge) / self.noise_spacing, 0.0, 1.0)
-        heights *= np.clip((half - radius) / self.noise_spacing, 0.0, 1.0)
-        shape_cfg = builder.default_shape_cfg.copy()
-        shape_cfg.gap = self.gap
-        builder.add_shape_heightfield(
-            xform=wp.transform((*center, 0.0), wp.quat_identity()),
-            heightfield=newton.Heightfield(heights, count, count, hx=half, hy=half),
-            cfg=shape_cfg,
-            label=label,
-        )
-        return 0.0
-
-
-@dataclass(frozen=True)
-class PyramidSlopeTileConfig:
-    """Heightfield pyramid with level edges and a flat central platform."""
-
-    slope: float = 0.25
-    sample_spacing: float = 0.1
-    inverted: bool = False
-    gap: float = 0.01
-
-    def __post_init__(self) -> None:
-        if not isfinite(self.gap) or self.gap < 0:
-            raise ValueError("Heightfield gap must be finite and non-negative")
-        if not isfinite(self.slope) or self.slope <= 0:
-            raise ValueError("Slope must be finite and positive")
-        if not isfinite(self.sample_spacing) or self.sample_spacing <= 0:
-            raise ValueError("Sample spacing must be finite and positive")
-
-    def build(
-        self,
-        builder: newton.ModelBuilder,
-        *,
-        center: tuple[float, float],
-        size: float,
-        spawn_pad_width: float,
-        rng: np.random.Generator,
-        label: str,
-    ) -> float:
-        half = size / 2
-        count = ceil(size / self.sample_spacing) + 1
-        axis = np.linspace(-half, half, count)
-        radius = np.maximum.outer(np.abs(axis), np.abs(axis))
-        # Flatten every cell touching the spawn platform.
-        pad_edge = min(half, spawn_pad_width / 2 + size / (count - 1))
-        height = self.slope * (half - pad_edge)
-        heights = self.slope * np.minimum(half - radius, half - pad_edge)
-        if self.inverted:
-            heights = -heights
-            height = -height
-        shape_cfg = builder.default_shape_cfg.copy()
-        shape_cfg.gap = self.gap
-        builder.add_shape_heightfield(
-            xform=wp.transform((*center, 0.0), wp.quat_identity()),
-            heightfield=newton.Heightfield(heights, count, count, hx=half, hy=half),
-            cfg=shape_cfg,
-            label=label,
-        )
-        return height
-
-
-@dataclass(frozen=True)
-class StairsTileConfig:
-    """Square box treads ascending from a level rim to a flat center platform."""
-
-    step_height: float = 0.10
-    step_width: float = 0.40
-
-    def __post_init__(self) -> None:
-        if not 0.0 < self.step_height < float("inf"):
-            raise ValueError("step_height must be positive and finite")
-        if not 0.0 < self.step_width < float("inf"):
-            raise ValueError("step_width must be positive and finite")
-
-    def build(
-        self,
-        builder: newton.ModelBuilder,
-        *,
-        center: tuple[float, float],
-        size: float,
-        spawn_pad_width: float,
-        rng: np.random.Generator,
-        label: str,
-    ) -> float:
-        x, y = center
-        half = size / 2
-        levels = int((size - spawn_pad_width) / (2 * self.step_width))
-        if not levels:
-            raise ValueError("Tile needs room for a tread outside the spawn pad")
-        for level in range(levels):
-            outer = half - level * self.step_width
-            inner = outer - self.step_width
-            offset = (outer + inner) / 2
-            tread_half = self.step_width / 2
-            top = level * self.step_height
-            for side, (dx, dy, hx, hy) in enumerate(
-                (
-                    (-offset, 0.0, tread_half, outer),
-                    (offset, 0.0, tread_half, outer),
-                    (0.0, -offset, inner, tread_half),
-                    (0.0, offset, inner, tread_half),
-                )
-            ):
-                _add_ground_box(
-                    builder, x + dx, y + dy, hx, hy, top, f"{label}_{level}_{side}"
-                )
-
-        platform_half = half - levels * self.step_width
-        top = levels * self.step_height
-        _add_ground_box(builder, x, y, platform_half, platform_half, top, f"{label}_pad")
-        return top
-
-
-@dataclass(frozen=True)
-class SteppingStonesTileConfig:
-    """Separated box platforms with a level center pad and seeded heights."""
-
-    stone_size: float = 0.55
-    gap: float = 0.20
-    height_range: tuple[float, float] = (0.0, 0.15)
-
-    def __post_init__(self) -> None:
-        if (
-            not 0 < self.stone_size < float("inf")
-            or not 0 <= self.gap < float("inf")
-        ):
-            raise ValueError("Stone size must be positive and gap non-negative")
-        if not 0 <= self.height_range[0] <= self.height_range[1] < float("inf"):
-            raise ValueError("Stone heights must be finite, non-negative, and ordered")
-
-    def build(
-        self,
-        builder: newton.ModelBuilder,
-        *,
-        center: tuple[float, float],
-        size: float,
-        spawn_pad_width: float,
-        rng: np.random.Generator,
-        label: str,
-    ) -> float:
-        pitch = self.stone_size + self.gap
-        count = int(size // pitch)
-        if count < 2:
-            raise ValueError("Tile must fit at least two stepping stones per axis")
-        xs = (np.arange(count) - (count - 1) / 2) * pitch
-        half = self.stone_size / 2
-        for ix, dx in enumerate(xs):
-            for iy, dy in enumerate(xs):
-                if max(abs(dx), abs(dy)) < spawn_pad_width / 2 + half:
-                    continue
-                top = float(rng.uniform(*self.height_range))
-                _add_ground_box(
-                    builder,
-                    center[0] + float(dx),
-                    center[1] + float(dy),
-                    half,
-                    half,
-                    top,
-                    f"{label}_{ix}_{iy}",
-                )
-        _add_ground_box(
-            builder,
-            *center,
-            spawn_pad_width / 2,
-            spawn_pad_width / 2,
-            0.0,
-            f"{label}_pad",
-        )
-        return 0.0
-
-
-@dataclass(frozen=True)
-class RandomGridTileConfig:
-    """Random-height square cells around a fixed level spawn platform."""
-
-    cell_width: float = 0.8
-    height_range: tuple[float, float] = (0.0, 0.20)
-
-    def __post_init__(self) -> None:
-        if not 0 < self.cell_width < float("inf"):
-            raise ValueError("Cell width must be finite and positive")
-        if not 0 <= self.height_range[0] <= self.height_range[1] < float("inf"):
-            raise ValueError("Grid heights must be finite, non-negative, and ordered")
-
-    def build(
-        self,
-        builder: newton.ModelBuilder,
-        *,
-        center: tuple[float, float],
-        size: float,
-        spawn_pad_width: float,
-        rng: np.random.Generator,
-        label: str,
-    ) -> float:
-        count = int(size // self.cell_width)
-        if count < 2:
-            raise ValueError("Tile must fit at least two grid cells per axis")
-        pitch = size / count
-        half = pitch / 2
-        coords = (np.arange(count) - (count - 1) / 2) * pitch
-        for ix, dx in enumerate(coords):
-            for iy, dy in enumerate(coords):
-                if max(abs(dx), abs(dy)) < spawn_pad_width / 2 + half:
-                    continue
-                top = float(rng.uniform(*self.height_range))
-                _add_ground_box(
-                    builder,
-                    center[0] + float(dx),
-                    center[1] + float(dy),
-                    half,
-                    half,
-                    top,
-                    f"{label}_{ix}_{iy}",
-                )
-        _add_ground_box(
-            builder,
-            *center,
-            spawn_pad_width / 2,
-            spawn_pad_width / 2,
-            0.0,
-            f"{label}_pad",
-        )
-        return 0.0
 
 
 def flat_ground_mesh(resolution: int, size: float, thickness: float) -> newton.Mesh:

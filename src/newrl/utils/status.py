@@ -83,6 +83,7 @@ def playback_rows(
     last: str | None,
     url: str | None,
     activity: str | None = None,
+    episode_metrics: dict[str, float | int] | None = None,
 ) -> list[str]:
     if activity is not None:
         motion = activity
@@ -95,6 +96,17 @@ def playback_rows(
         f"{name}   worlds {worlds}   step {step}   {time_s:.1f} s   {motion}",
         detail,
     ]
+    if episode_metrics is not None:
+        episodes = f"episodes {format_count(episode_metrics['train/episodes'])}"
+        if "train/reward_mean" in episode_metrics:
+            episodes += f"   reward/step {episode_metrics['train/reward_mean']:.3f}"
+        rows.append(episodes)
+        if "train/return" in episode_metrics:
+            rows.append(
+                f"return {episode_metrics['train/return']:.2f}"
+                f"   length {episode_metrics['train/episode_len']:.1f} steps"
+                f"   terminated {episode_metrics['train/termination_rate']:.0%}"
+            )
     if url:
         rows.append(f"viewer  {url}")
     return rows

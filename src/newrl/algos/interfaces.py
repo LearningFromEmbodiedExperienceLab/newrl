@@ -1,5 +1,6 @@
 """Structural learner contracts for training dispatch and playback."""
 
+from dataclasses import dataclass
 from typing import override, TYPE_CHECKING, ClassVar, Protocol, runtime_checkable, Self
 
 from tensordict import TensorDict
@@ -23,15 +24,19 @@ class LearnerConfig(Protocol):
     def build(self, env: "StatefulEnvironment") -> Learner: ...
 
 
+@dataclass
+class CollectionStats:
+    frames: int
+    metrics: dict[str, float | int]
+
+
 class TrainingLearner(Learner, Protocol):
-    def record(self, transition: TensorDict) -> TensorDict: ...
-    def collect(self, env: "StatefulEnvironment", steps: int, carry: TensorDict) -> tuple[TensorDict, TensorDict]: ...
-    def train_op(self, batch: TensorDict) -> dict[str, float]: ...
+    def record(self, transition: TensorDict) -> None: ...
+    def collect(self, env: "StatefulEnvironment", carry: TensorDict) -> tuple[TensorDict, CollectionStats]: ...
+    def train_op(self) -> dict[str, float]: ...
 
 
 @runtime_checkable
 class TrainingConfig(LearnerConfig, Protocol):
-    update_every: int
-
     @override
     def build(self, env: "StatefulEnvironment") -> TrainingLearner: ...

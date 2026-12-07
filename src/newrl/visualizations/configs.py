@@ -57,6 +57,7 @@ class BrowserViewerConfig:
     splat_path: str | None = None
     recording_dir: str = "recordings"
     terrain_origin_frames: bool = True
+    terrain_scan_mesh: bool = True
     camera_preview: bool = False
     task_visualizations: bool = True
     paused: bool = False
@@ -76,6 +77,7 @@ class BrowserViewerConfig:
             recording_dir=self.recording_dir, task_name=env.config.name,
             timeline=timeline,
             terrain_origin_frames=self.terrain_origin_frames,
+            terrain_scan_mesh=self.terrain_scan_mesh,
             paused=self.paused,
         )
 

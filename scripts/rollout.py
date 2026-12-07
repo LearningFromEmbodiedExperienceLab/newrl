@@ -34,7 +34,7 @@ def rollout(cfg: RolloutConfig) -> None:
     with torch.no_grad():
         for _ in range(cfg.steps):
             decision = policy.act(carry.clone(), deterministic=cfg.deterministic)
-            successor = env.step(decision)
+            successor = env.step_(decision)["next"]
             rows.append(TensorDict({
                 "observation": carry["observation"],
                 "mdp_state": carry["mdp_state"].select("episode_step"),

@@ -18,7 +18,7 @@ from assetx import (
 from newrl.utils.symmetry import mirrored
 
 from ..cooking import cooked_robot, cooked_usd, robot_model_dir
-from .config import ActuatorGroup, RobotConfig, RoundedWheel
+from .config import ActuatorGroup, RobotConfig, RoundedWheel, legged_foot_contact
 
 
 DEEP_M20S = (
@@ -111,4 +111,5 @@ def assetx_m20s() -> RobotConfig:
             "fl_wheel": "fr_wheel",
             "hl_wheel": "hr_wheel",
         }),
+        **legged_foot_contact(r".*_wheel"),
     )

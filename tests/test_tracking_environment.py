@@ -1,5 +1,7 @@
 """CUDA checks for velocity resets and the PPO motion-tracking path."""
 
+from dataclasses import replace
+
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import override
@@ -12,7 +14,8 @@ from tensordict import TensorDict
 
 from newrl.algos.ppo import PPOConfig
 from newrl.algos.rollout import collect_rollout
-from newrl.configs import EnvironmentConfig, G1MotionTracking
+from newrl.configs import EnvironmentConfig
+from newrl.tasks.motion_tracking import G1LAFAN1Tracking
 from newrl.datasets import LAFAN1Dataset
 from newrl.datasets.lafan1 import JOINT_NAMES
 from newrl.env import StatefulEnvironment, StatelessEnvironment
@@ -48,9 +51,9 @@ class TrackingEnvironmentTests(unittest.TestCase):
             imagination_batch=8, horizon=2, actor_hidden=(32,32), critic_hidden=(32,32),
             wm_hidden=(64,64), critic_epochs=1, critic_minibatches=1,
         )
-        env = StatefulEnvironment(cfg.prepare_task(G1MotionTracking(num_envs=8,graph_capture=False)))
+        env = StatefulEnvironment(cfg.prepare_task(replace(G1LAFAN1Tracking(), num_envs=8, graph_capture=False)))
         learner = cfg.build(env)
-        _,carry = learner.collect(env,4,env.reset())
+        carry,_ = learner.collect(env,env.reset())
         self.assertEqual(learner.wm.observations.shape, (42,))
         state = learner.representation.encode(carry['physical_state'])
         # Before compilation/capture, verify hidden BF16 and FP32 physical outputs.
@@ -65,7 +68,7 @@ class TrackingEnvironmentTests(unittest.TestCase):
         self.assertEqual(dtype,[torch.bfloat16,torch.bfloat16])
         self.assertEqual(physical['robot','body_pose_w'].dtype,torch.float32)
         for _ in range(5):
-            _,carry = learner.collect(env,2,carry)
+            carry,_ = learner._collect(env,2,carry)
             metrics = learner.update_world_model()
             metrics.update(learner.update_actor_critic())
             self.assertTrue(all(np.isfinite(value) for value in metrics.values()))
@@ -88,7 +91,7 @@ class TrackingEnvironmentTests(unittest.TestCase):
             imagination_batch=4, horizon=2, actor_hidden=(16,), critic_hidden=(16,),
             wm_hidden=(32,), critic_epochs=1, critic_minibatches=1,
         )
-        task = cfg.prepare_task(G1MotionTracking(num_envs=4, graph_capture=False))
+        task = cfg.prepare_task(replace(G1LAFAN1Tracking(), num_envs=4, graph_capture=False))
         task.mdp.truncations['timeout'] = Timeout(2)
         env = StatefulEnvironment(task)
         learner = cfg.build(env)
@@ -105,8 +108,8 @@ class TrackingEnvironmentTests(unittest.TestCase):
             wp.to_torch(env.control.joint_target_q)[robot.joint_target_indices],
             initial["mdp_state", "future_reference", "joint_pos"][:, 0],
         )
-        batch, carry = learner.collect(env, 4, initial)
-        self.assertEqual(batch.batch_size, (4, 4))
+        carry, stats = learner.collect(env, initial)
+        self.assertEqual(stats.frames, 16)
         storage = learner.replay.storage
         self.assertTrue(storage['next', 'done'][1].all())
         self.assertTrue((storage['mdp_state', 'episode_step'][2] == 0).all())
@@ -125,14 +128,14 @@ class TrackingEnvironmentTests(unittest.TestCase):
         from newrl.algos.supermimic import SuperMimicConfig
 
         config = SuperMimicConfig()
-        task = config.prepare_task(G1MotionTracking(num_envs=3, graph_capture=False))
+        task = config.prepare_task(replace(G1LAFAN1Tracking(), num_envs=3, graph_capture=False))
         env = StatefulEnvironment(task)
         learner = config.build(env)
         rep = learner.representation
         env.reset()
         before = env.mdp_state.clone()
         action = torch.full((3, 29), .1, device=env.device)
-        real = env.step(TensorDict({"action": action}, action.shape[:-1]))
+        real = env.step_(TensorDict({"action": action}, action.shape[:-1]))["next"]
         physical = real['physical_state']
         compact = rep.encode(physical)
         decoded = rep.decode(compact)
@@ -141,6 +144,10 @@ class TrackingEnvironmentTests(unittest.TestCase):
         restored = env.mdp.restore_replay_state(real['mdp_state'])
         torch.testing.assert_close(restored, env.mdp_state)
         replay_state, replay = env.mdp.step(decoded, before, action)
+        self.assertNotIn('step', vars(learner.mdp))
+        compiled_state, compiled = learner._mdp_step(decoded, before, action)
+        torch.testing.assert_close(compiled_state, replay_state)
+        torch.testing.assert_close(compiled, replay, atol=2e-4, rtol=2e-4)
         torch.testing.assert_close(replay_state.select(*env.output_mdp_fields), real['mdp_state'])
         for key in ('reward', 'observation', 'terminated', 'truncated', 'done'):
             torch.testing.assert_close(replay[key], real[key], atol=2e-4, rtol=2e-4)
@@ -152,7 +159,12 @@ class TrackingEnvironmentTests(unittest.TestCase):
         imagined_physical = rep.decode(rep.apply_prediction(compact, prediction))
         _, imagined = env.mdp.step(imagined_physical, before, imagined_action)
         loss = -sum(group.sum() for group in imagined['reward'].values())
-        loss.backward()
+        expected_grad = torch.autograd.grad(loss, actor.weight, retain_graph=True)[0]
+        _, compiled_imagined = learner._mdp_step(imagined_physical, before, imagined_action)
+        compiled_loss = -sum(group.sum() for group in compiled_imagined['reward'].values())
+        torch.testing.assert_close(compiled_loss, loss)
+        compiled_loss.backward()
+        torch.testing.assert_close(actor.weight.grad, expected_grad, atol=2e-4, rtol=2e-4)
         self.assertTrue(torch.isfinite(actor.weight.grad).all())
         self.assertGreater(actor.weight.grad.abs().sum(), 0)
 
@@ -199,10 +211,11 @@ class TrackingEnvironmentTests(unittest.TestCase):
             np.savetxt(source, raw, delimiter=",")
             model = robot_config.asset.parent.parent / "model.xml"
             dataset = LAFAN1Dataset(source, model_path=model, cache_dir=directory)
-            config = G1MotionTracking(
-                num_envs=2, graph_capture=True, substeps=3, sim_dt=0.02 / 3,
-                deterministic=True,
-            )
+            config = replace(G1LAFAN1Tracking(), num_envs=2,
+                         graph_capture=True,
+                         substeps=3,
+                         sim_dt=0.02 / 3,
+                         deterministic=True)
             config.mdp.dataset = str(dataset.path)
             config.mdp.truncations["timeout"] = Timeout(2)
             live = StatefulEnvironment(config)
@@ -213,15 +226,16 @@ class TrackingEnvironmentTests(unittest.TestCase):
             initial_snapshot = initial.clone()
             action = torch.zeros(2, 29, device=live.device)
             for _ in range(3):
-                transition = live.step(TensorDict({"action": action}, action.shape[:-1]))
+                transition = live.step_(TensorDict({"action": action}, action.shape[:-1]))["next"]
                 sim, mdp, other = branch.step(sim, mdp, TensorDict({"action": action}, [2]))
                 torch.testing.assert_close(transition, other)
             torch.testing.assert_close(initial, initial_snapshot)
             self.assertEqual(transition["reward", "tracking"].shape, (2, 8))
             self.assertEqual(transition["observation", "command"].shape, (2, 389))
             policy = PPOConfig(actor_hidden=(32,), critic_hidden=(32,), num_epochs=1, num_minibatches=1).build(live)
-            batch, _ = collect_rollout(live, policy, 4, live.reset())
-            metrics = policy.train_op(batch)
+            policy.cfg.update_every = 4
+            policy.collect(live, live.reset())
+            metrics = policy.train_op()
             self.assertTrue(metrics)
             self.assertTrue(all(np.isfinite(value) for value in metrics.values()))
 

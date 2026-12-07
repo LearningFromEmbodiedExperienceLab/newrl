@@ -7,7 +7,10 @@ from unittest.mock import patch
 
 import newton
 
-from newrl.configs import AS2Locomotion, G1Locomotion, SpotLocomotion
+from newrl.tasks.locomotion import AS2LocoFlat
+from newrl.tasks.locomotion import G1LocoFlat
+from newrl.tasks.locomotion import SpotLocoFlat
+from newrl.tasks.motion_tracking import G1LAFAN1Tracking
 from newrl.mdp.actions import ActionLayout
 from newrl.assets.robots import (
     ActuatorGroup, RobotConfig, assetx_as2, assetx_as2w, assetx_as2w_sphere,
@@ -160,8 +163,28 @@ class ActuatorSpecTests(unittest.TestCase):
         joints = scalar_joints(builder)
         labels = [builder.joint_label[joint] for joint in joints]
         self.assertEqual(len(joints), 29)
+        self.assertEqual(config.self_collision_groups, ((r"(left|right)_knee_link",),))
+        shanks = resolve_scene_names(config.self_collision_groups[0], builder.body_label)
+        self.assertEqual(len(shanks), 2)
+        filtered = set(builder.shape_collision_filter_pairs)
+        shank_shapes = [
+            [shape for shape in builder.body_shapes[body]
+             if builder.shape_flags[shape] & newton.ShapeFlags.COLLIDE_SHAPES]
+            for body in shanks
+        ]
+        self.assertTrue(all(shank_shapes))
+        for a in shank_shapes[0]:
+            for b in shank_shapes[1]:
+                self.assertNotIn(tuple(sorted((a, b))), filtered)
+        for side in ("left", "right"):
+            foot_shapes = {
+                label.rsplit("/", 1)[-1]
+                for label, flags in zip(builder.shape_label, builder.shape_flags, strict=True)
+                if f"{side}_foot" in label and flags & newton.ShapeFlags.COLLIDE_SHAPES
+            }
+            self.assertEqual(foot_shapes, {f"{side}_foot{index}_collision" for index in (1, 2, 6, 7)})
         stiffness, damping, armature, effort, speed, _, _ = config._gains(labels)
-        layout = ActionLayout(G1Locomotion().mdp.actions, {"robot": (builder, joints)}, 0.005)
+        layout = ActionLayout(G1LocoFlat().mdp.actions, {"robot": (builder, joints)}, 0.005)
         scales = [channel.scale for channel in layout.channels[layout.slices["position"]]]
         for index, joint in enumerate(joints):
             dof = builder.joint_qd_start[joint]
@@ -183,10 +206,16 @@ class ActuatorSpecTests(unittest.TestCase):
         self.assertTrue(set(bodies) <= set(config.body_mirror))
         SymmetryTransform.from_names(bodies, config.body_mirror)
 
+    def test_lafan1_g1_keeps_sliding_contact_on_non_feet(self):
+        loco = assetx_g1()
+        tracking = G1LAFAN1Tracking().robots["robot"]()
+        self.assertEqual(loco.contact_condim, {r".*_ankle_roll_link": 6, ".*": 1})
+        self.assertEqual(tracking.contact_condim, {r".*_ankle_roll_link": 6, ".*": 3})
+
     def test_spot_and_as2_cover_their_joints(self):
         for factory, task, hip_stiffness, calf_armature, scale in (
-            (assetx_spot, SpotLocomotion, 60.0, 0.01, 0.5),
-            (assetx_as2, AS2Locomotion, 60.0, 0.038, 0.4),
+            (assetx_spot, SpotLocoFlat, 75.0, 0.01, 0.5),
+            (assetx_as2, AS2LocoFlat, 60.0, 0.038, 0.4),
         ):
             with self.subTest(factory=factory.__name__):
                 config = factory()
@@ -215,6 +244,96 @@ class ActuatorSpecTests(unittest.TestCase):
         self.assertIn("grasp_point", bodies)
         self.assertTrue(set(bodies) <= set(config.body_mirror))
         SymmetryTransform.from_names(bodies, config.body_mirror)
+
+    def test_per_body_contact_material_and_priority(self):
+        from dataclasses import replace
+
+        def import_robot(builder, *args, **kwargs):
+            joints = []
+            for name in ("base", "left_foot", "right_foot"):
+                body = builder.add_link(label=f"robot/{name}", mass=1.0)
+                builder.add_shape_sphere(body, radius=0.05)
+                joints.append(builder.add_joint_free(child=body))
+            builder.add_articulation(joints)
+
+        with tempfile.TemporaryDirectory() as directory:
+            asset = Path(directory) / "robot.usda"
+            asset.touch()
+            base_cfg = RobotConfig(
+                asset=asset, position=(0, 0, 0), joint_position=(),
+                stiffness=(), damping=(), armature=(),
+            )
+            with patch.object(newton.ModelBuilder, "add_usd", import_robot):
+                # Defaults: condim=3, friction=0.75, priority=1 (above terrain's 0).
+                default_robot = base_cfg.build()
+                self.assertEqual(
+                    default_robot.shape_material_friction_mode,
+                    [int(newton.ShapeFrictionMode.SLIDING)] * 3,
+                )
+                self.assertEqual(default_robot.shape_material_mu, [0.75, 0.75, 0.75])
+                self.assertEqual(
+                    default_robot.custom_attributes["mujoco:geom_priority"].values,
+                    {0: 1, 1: 1, 2: 1},
+                )
+
+                # Per-body overrides + replication + terrain + SolverMuJoCo.
+                cfg = replace(
+                    base_cfg,
+                    contact_condim={".*_foot": 6, ".*": 1},
+                    contact_friction={".*_foot": (1.0, 5e-3, 5e-4)},
+                    contact_priority={".*_foot": 2},
+                    contact_solref=(0.01, 1.0),
+                    contact_solimp={".*_foot": (0.9, 0.95, 0.003)},
+                )
+                robot = cfg.build()
+                replicated = newton.ModelBuilder(up_axis=newton.Axis.Z)
+                replicated.replicate(robot, copy_count=2)
+                replicated.add_ground_plane()
+                replicated_model = replicated.finalize(device="cpu")
+                # 2 worlds * 3 robot shapes + 1 terrain plane (priority 0).
+                self.assertEqual(
+                    replicated_model.mujoco.geom_priority.numpy().tolist(),
+                    [1, 2, 2, 1, 2, 2, 0],
+                )
+
+                scene = newton.ModelBuilder(up_axis=newton.Axis.Z)
+                scene.replicate(robot, copy_count=1)
+                scene.add_ground_plane()
+                model = scene.finalize(device="cpu")
+                solver = newton.solvers.SolverMuJoCo(model, use_mujoco_cpu=True)
+                # Worldbody terrain plane is geom 0 (priority 0, condim 3); robot geoms follow.
+                condim = solver.mj_model.geom_condim
+                priority = solver.mj_model.geom_priority
+                friction = solver.mj_model.geom_friction
+                self.assertEqual(condim.tolist(), [3, 1, 6, 6])
+                self.assertEqual(priority.tolist(), [0, 1, 2, 2])
+                self.assertAlmostEqual(friction[1, 0], 0.75, places=5)
+                self.assertAlmostEqual(friction[2, 0], 1.0, places=5)
+                self.assertAlmostEqual(friction[2, 1], 5e-3, places=6)
+                self.assertAlmostEqual(friction[2, 2], 5e-4, places=6)
+                solref = solver.mj_model.geom_solref
+                solimp = solver.mj_model.geom_solimp
+                for geom in (1, 2, 3):
+                    self.assertAlmostEqual(solref[geom, 0], 0.01, places=5)
+                    self.assertAlmostEqual(solref[geom, 1], 1.0, places=5)
+                self.assertAlmostEqual(solimp[1, 2], 0.001, places=5)
+                self.assertAlmostEqual(solimp[2, 0], 0.9, places=5)
+                self.assertAlmostEqual(solimp[2, 1], 0.95, places=5)
+                self.assertAlmostEqual(solimp[2, 2], 0.003, places=5)
+
+                with self.assertRaisesRegex(ValueError, "shadowed"):
+                    replace(base_cfg, contact_condim={".*": 1, ".*_foot": 6}).build()
+
+            with self.assertRaisesRegex(ValueError, "contact_condim"):
+                replace(base_cfg, contact_condim=2)
+            with self.assertRaisesRegex(ValueError, "contact_friction"):
+                replace(base_cfg, contact_friction=-0.1)
+            with self.assertRaisesRegex(ValueError, "contact_priority"):
+                replace(base_cfg, contact_priority=True)
+            with self.assertRaisesRegex(ValueError, "contact_solref"):
+                replace(base_cfg, contact_solref=(0.0, 1.0))
+            with self.assertRaisesRegex(ValueError, "contact_solimp"):
+                replace(base_cfg, contact_solimp=(0.9, 0.95, 0.0))
 
 
 if __name__ == "__main__":

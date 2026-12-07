@@ -54,6 +54,10 @@ Use explicit rebuilds to apply changes to cooking recipes. These commands
 manage registered assetx recipes. Projects manage other asset sources through
 their own acquisition code.
 
+The G1 recipe keeps four foot capsules per side (1, 2, 6, and 7 from mjlab).
+This shortens the original collision sole by 10 mm at the heel and 9 mm at the
+toe. Rebuild an existing G1 bundle with `newrl assets rebuild g1` to apply it.
+
 ## Define a robot factory
 
 Supply a zero-argument function at module scope that returns a fresh

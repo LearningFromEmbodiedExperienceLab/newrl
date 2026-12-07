@@ -5,14 +5,16 @@ import newton
 from dataclasses import dataclass
 from fractions import Fraction
 from math import isfinite, pi, tan
-from typing import Literal, TYPE_CHECKING
+from typing import Literal, TYPE_CHECKING, override
 
 import torch
 import warp as wp
 from tensordict import TensorDict
 
 from newrl.utils.gaussian_scene import resolve_gaussian_scene
-from .camera import camera_refresh_mask
+
+from .base import SensorConfig
+from .camera import FrameCamera, camera_refresh_mask
 
 if TYPE_CHECKING:
     from newrl.scene import Scene
@@ -20,7 +22,7 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
-class GaussianCameraConfig:
+class GaussianCameraConfig(SensorConfig):
     """Configure an optional gsrender camera with the same mount axes as depth.
 
     ``world_from_cloud`` is the cloud-to-simulation rigid transform as XYZ
@@ -73,6 +75,7 @@ class GaussianCameraConfig:
         if abs(sum(x*x for x in self.world_from_cloud[3:]) - 1.0) > 1e-5:
             raise ValueError("Cloud transform must use a unit quaternion")
 
+    @override
     def build(self, scene: "Scene") -> "GaussianCamera":
         return GaussianCamera(self, scene.entities[self.entity], scene.model)
 
@@ -97,7 +100,7 @@ def _view_matrices(
     )
 
 
-class GaussianCamera:
+class GaussianCamera(FrameCamera):
     requires_bvh_refit = False
 
     def __init__(
@@ -107,7 +110,7 @@ class GaussianCamera:
         model: newton.Model,
     ) -> None:
         self.config = config
-        self.fields = {
+        self._fields = {
             "rgb": ("rgb",), "depth": ("depth", "valid"), "rgbd": ("rgb", "depth", "valid")
         }[config.mode]
         self.model = model
@@ -127,6 +130,12 @@ class GaussianCamera:
             wp.transform(wp.vec3(*transform[:3]), wp.quat(*transform[3:]))
         )
 
+    @property
+    @override
+    def fields(self) -> tuple[str, ...]:
+        return self._fields
+
+    @override
     def initialize(self, scene: "Scene") -> None:
         try:
             from gsrender.live import LiveGaussianRenderer
@@ -169,6 +178,7 @@ class GaussianCamera:
             if self._period > 1 else None
         )
 
+    @override
     def sample(
         self,
         state: newton.State,
@@ -189,6 +199,7 @@ class GaussianCamera:
             rgb_out=self._rgb, depth_out=self._depth, min_alpha=config.min_alpha, active=due,
         )
 
+    @override
     def checkpoint_views(self) -> dict[str, torch.Tensor]:
         views = {}
         if self._rgb is not None:
@@ -207,6 +218,7 @@ class GaussianCamera:
         """Return one world's cached camera-axis depth in meters."""
         return self._depth[world]
 
+    @override
     def read(self, state: newton.State, fields: tuple[str, ...]) -> TensorDict:
         values = {}
         if "rgb" in fields:

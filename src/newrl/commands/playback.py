@@ -8,6 +8,7 @@ import torch
 from newrl.algos.interfaces import LearnerConfig
 from newrl.commands import with_used_observations
 from newrl.configs import EnvironmentConfig
+import newrl.tasks  # Register built-in task presets.
 from newrl.env import StatefulEnvironment
 from newrl.mdp.episode_ends import Timeout
 from newrl.mdp.hiking import HikingMDP
@@ -85,8 +86,11 @@ def build_playback(
         contact_fields = tuple(
             (name, field)
             for name, sensor in task.sensors.items()
-            if isinstance(sensor, ContactSensorConfig) and sensor.track_contact_position
-            for field in ("last_contact_pos_w", "last_contact_pos_valid")
+            if isinstance(sensor, ContactSensorConfig) and sensor.track_contact_pose
+            for field in (
+                "current_contact_pose_w", "current_contact_pose_valid",
+                "last_contact_pose_w", "last_contact_pose_valid",
+            )
         )
         task = replace(task, output_physical_fields=tuple(dict.fromkeys(
             (*task.output_physical_fields, *contact_fields)

@@ -93,9 +93,12 @@ robokit uses 0.65.
      the servo (`damping`) and zero the passive damping. Euler integrates
      the actuator velocity term explicitly; NewRL cannot disable Euler
      damping.
-   - Floor contact: Newton turns a shape's `(ke, kd)` into MuJoCo
+   - Floor contact: legged `RobotConfig`s that use `legged_foot_contact` set
+     raw MuJoCo `solref`/`solimp` (priority beats terrain). `ke`/`kd` then do
+     not drive standing contact. Otherwise Newton turns `(ke, kd)` into
      `solref = (2/kd, kd / (2 sqrt(ke)))`. MuJoCo's default `(0.02, 1)` is
      `PlaneTerrainConfig(contact_stiffness=2500, contact_damping=100)`.
+     See `newrl.assets.robots.config` and `docs/simulation.md`.
    - Contact detection like MuJoCo's own: `MujocoCollisionConfig()`.
    - Solver options: `MujocoSimConfig(cone, integrator, iterations,
      ls_iterations, impratio)`.

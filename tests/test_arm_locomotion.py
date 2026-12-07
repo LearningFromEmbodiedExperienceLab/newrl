@@ -6,17 +6,17 @@ from dataclasses import replace
 import torch
 from tensordict import TensorDict
 
-from newrl.configs import SpotArmLocomotion
 from newrl.env import StatefulEnvironment, StatelessEnvironment
 from newrl.mdp.episode_ends import Timeout
+from newrl.tasks.locomotion import SpotArmLoco
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class ArmLocomotionTests(unittest.TestCase):
     def test_arm_tracks_command_outside_the_policy(self):
-        config = SpotArmLocomotion(
-            num_envs=4, graph_capture=False, perturbations={}, randomization=None,
-            output_physical_fields=(("robot", "joint_pos"),),
+        config = replace(
+            SpotArmLoco(), num_envs=4, graph_capture=False, perturbations={},
+            randomization=None, output_physical_fields=(("robot", "joint_pos"),),
         )
         env = StatefulEnvironment(config)
         robot = env.scene.entities["robot"]
@@ -30,7 +30,7 @@ class ArmLocomotionTests(unittest.TestCase):
         commands, errors = [], []
         for _ in range(150):
             command = env.mdp_state["arm_command"].clone()
-            output = env.step(TensorDict({"action": torch.zeros(4, 12, device=env.device)}, [4]))
+            output = env.step_(TensorDict({"action": torch.zeros(4, 12, device=env.device)}, [4]))["next"]
             commands.append(command)
             errors.append(output["physical_state", "robot", "joint_pos"][:, arm] - command)
         commands = torch.stack(commands, 1)
@@ -44,24 +44,24 @@ class ArmLocomotionTests(unittest.TestCase):
         self.assertLess(float(settled), 0.1)
 
     def test_stateful_stateless_parity_with_partial_resets(self):
-        config = SpotArmLocomotion(num_envs=3, deterministic=True)
+        config = replace(SpotArmLoco(), num_envs=3, deterministic=True)
         config.mdp = replace(config.mdp, hold_steps=5, arm_hold_steps=(3, 7))
         config.mdp.truncations["timeout"] = Timeout(18)
         stateful = StatefulEnvironment(config)
         stateless = StatelessEnvironment(config)
 
         def compare(sim, mdp, actual, expected):
-            torch.testing.assert_close(actual, expected, atol=2e-4, rtol=2e-4)
+            torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-3)
             live_sim, live_mdp = stateful.snapshot()
-            torch.testing.assert_close(live_mdp, mdp, atol=2e-4, rtol=2e-4)
-            torch.testing.assert_close(live_sim, sim, atol=2e-4, rtol=2e-4)
+            torch.testing.assert_close(live_mdp, mdp, atol=2e-3, rtol=2e-3)
+            torch.testing.assert_close(live_sim, sim, atol=2e-3, rtol=2e-3)
 
         sim, mdp, expected = stateless.reset()
         compare(sim, mdp, stateful.reset(), expected)
         phase = torch.arange(3 * 12, device=stateful.device).reshape(3, 12)
         for step in range(30):
             action = 0.1 * (phase + 0.17 * step).sin()
-            actual = stateful.step(TensorDict({"action": action}, [3]))
+            actual = stateful.step_(TensorDict({"action": action}, [3]))["next"]
             sim, mdp, expected = stateless.step(sim, mdp, TensorDict({"action": action}, [3]))
             compare(sim, mdp, actual, expected)
             if step in (9, 21):

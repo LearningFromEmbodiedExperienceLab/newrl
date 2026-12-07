@@ -13,7 +13,7 @@ from newrl.algos.common.normalization import EmpiricalNormalization, ReturnNorma
 from newrl.algos.common.optimizer import MuonAdamW
 from newrl.algos.common.policy_evaluation import generalized_advantage
 from newrl.algos.ppo import PPO, PPOConfig
-from newrl.algos.rollout import collect_rollout
+from newrl.algos.rollout import EpisodeStats, collect_rollout
 
 
 class AdvantageTests(unittest.TestCase):
@@ -127,7 +127,10 @@ class NormalizationTests(unittest.TestCase):
 class RolloutTests(unittest.TestCase):
     def test_successor_is_kept_when_a_world_resets(self):
         env = _ScriptedEnvironment()
-        batch, carry = collect_rollout(env, _RecordingPolicy(), 2, env.reset())
+        policy = _RecordingPolicy()
+        policy.rows = []
+        carry, _ = collect_rollout(env, policy, 2, env.reset(), EpisodeStats())
+        batch = torch.stack(policy.rows, dim=1)
         self.assertEqual(tuple(batch.batch_size), (2, 2))
         torch.testing.assert_close(batch["next", "reward", "tracking"], torch.ones(2, 2, 1))
         self.assertTrue(
@@ -161,10 +164,33 @@ class PPOTests(unittest.TestCase):
         )
         policy = PPO(cfg, policy_dim=1, critic_dim=1, action_dim=2)
         env = _ScriptedEnvironment()
-        batch, _ = collect_rollout(env, policy, 3, env.reset())
+        cfg.update_every = 3
+        policy.collect(env, env.reset())
+        batch = policy.rollout.storage.transpose(0, 1)
         with torch.no_grad():
             actual = policy.actor.log_prob(batch["policy_observation"], batch["action"])
         torch.testing.assert_close(actual, batch["action_log_prob"])
+
+    def test_cached_values_follow_resets_and_rollout_boundaries(self):
+        cfg = PPOConfig(policy_obs_keys=("state",), critic_obs_keys=("state",),
+                        actor_hidden=(8,), critic_hidden=(8,))
+        policy = PPO(cfg, policy_dim=1, critic_dim=1, action_dim=2)
+        env = _ScriptedEnvironment()
+        cfg.update_every = 2
+        carry, _ = policy.collect(env, env.reset())
+        batch = policy.rollout.storage.transpose(0, 1).clone()
+        with torch.no_grad():
+            expected = policy.critic(policy.critic_norm.normalize(batch["critic_observation"]))
+            torch.testing.assert_close(batch["value"], expected)
+            torch.testing.assert_close(batch["next", "value"][1, 0], batch["value"][1, 1])
+            previous = carry["value"].clone()
+            for parameter in policy.critic.parameters():
+                parameter.add_(0.5)
+            expected = policy.critic(policy.critic_norm.normalize(carry["observation", "state"]))
+        policy.collect(env, carry)
+        next_batch = policy.rollout.storage.transpose(0, 1)
+        torch.testing.assert_close(next_batch["value"][:, 0], expected)
+        self.assertFalse(torch.equal(previous, expected))
 
     def test_training_checkpoint_restores_model_normalizers_and_optimizer(self):
         for muon in (False, True):
@@ -181,7 +207,7 @@ class PPOTests(unittest.TestCase):
                 policy = PPO(cfg, **dims)
                 batch = _random_batch(num_envs=4, steps=4, policy_dim=3, action_dim=2)
                 policy.policy_norm.update(batch["policy_observation"])
-                policy.train_op(batch)
+                policy._train_batch(batch)
                 checkpoint = io.BytesIO()
                 torch.save(policy.training_state_dict(), checkpoint)
                 checkpoint.seek(0)
@@ -190,9 +216,9 @@ class PPOTests(unittest.TestCase):
                 torch.testing.assert_close(restored.state_dict(), policy.state_dict())
 
                 torch.manual_seed(0)
-                expected = policy.train_op(batch)
+                expected = policy._train_batch(batch)
                 torch.manual_seed(0)
-                actual = restored.train_op(batch)
+                actual = restored._train_batch(batch)
                 self.assertEqual(actual, expected)
                 torch.testing.assert_close(restored.state_dict(), policy.state_dict())
 
@@ -225,7 +251,7 @@ class PPOTests(unittest.TestCase):
         tracked = (*muon_params, policy.actor.mean.weight)
         before = [p.detach().clone() for p in tracked]
         batch = _random_batch(num_envs=4, steps=4, policy_dim=3, action_dim=2)
-        metrics = policy.train_op(batch)
+        metrics = policy._train_batch(batch)
         for previous, parameter in zip(before, tracked, strict=True):
             self.assertFalse(torch.equal(previous, parameter))
         self.assertTrue(torch.isfinite(torch.tensor(metrics["actor/approx_kl"])))
@@ -250,7 +276,7 @@ class PPOTests(unittest.TestCase):
         batch = _random_batch(num_envs=4, steps=4, policy_dim=3, action_dim=2)
         batch["action_log_prob"] = batch["action_log_prob"].squeeze(-1)
         with self.assertRaisesRegex(ValueError, "action_log_prob.*shape"):
-            policy.train_op(batch)
+            policy._train_batch(batch)
 
     def test_reward_scale_and_update(self):
         torch.manual_seed(0)
@@ -282,7 +308,7 @@ class PPOTests(unittest.TestCase):
         with patch(
             "newrl.algos.ppo.generalized_advantage", wraps=generalized_advantage
         ) as gae:
-            metrics = policy.train_op(batch)
+            metrics = policy._train_batch(batch)
         torch.testing.assert_close(gae.call_args.args[0], expected.clamp_min(0) * 0.5)
         self.assertTrue(torch.equal(policy.policy_norm.count, before))
         self.assertGreater(float(policy.critic_norm.count), 0.0)
@@ -337,8 +363,8 @@ class PPOCaptureTests(unittest.TestCase):
         )
         policy = PPO(cfg, policy_dim=3, critic_dim=3, action_dim=2, device="cuda")
         batch = _random_batch(num_envs=4, steps=4, policy_dim=3, action_dim=2).to("cuda")
-        self.assertTrue(all(torch.isfinite(torch.tensor(value)) for value in policy.train_op(batch).values()))
-        self.assertTrue(all(torch.isfinite(torch.tensor(value)) for value in policy.train_op(batch).values()))
+        self.assertTrue(all(torch.isfinite(torch.tensor(value)) for value in policy._train_batch(batch).values()))
+        self.assertTrue(all(torch.isfinite(torch.tensor(value)) for value in policy._train_batch(batch).values()))
         self.assertIsNotNone(policy._update.graph)
 
 
@@ -361,11 +387,13 @@ class _RecordingPolicy:
             [observation["state"], observation["extra"]], dim=-1
         )
 
-        return transition.exclude("observation", ("next", "observation"))
+        self.rows.append(transition.exclude("observation", ("next", "observation")).clone())
 
 
 class _ScriptedEnvironment:
     def __init__(self):
+        from types import SimpleNamespace
+        self.mdp = SimpleNamespace(rewards={"tracking": SimpleNamespace(keys=("tracking",))})
         self.num_envs = 2
         self.device = torch.device("cpu")
         self.nan_guard = True
@@ -384,12 +412,13 @@ class _ScriptedEnvironment:
             torch.zeros(self.num_envs, 1, dtype=torch.bool),
         )
 
-    def step(self, sim_inputs):
+    def step_(self, sim_inputs):
         self._observation = self._observation + 1
         self._episode_step += 1
         done = torch.zeros(self.num_envs, 1, dtype=torch.bool)
         done[0, 0] = bool(self._observation[0, 0] == 1)
-        return self._transition(torch.ones(self.num_envs, 1), done)
+        sim_inputs["next"] = self._transition(torch.ones(self.num_envs, 1), done)
+        return sim_inputs
 
     def _transition(self, reward, done):
         return TensorDict(
@@ -425,6 +454,7 @@ def _update_batch(policy, n=8):
             "action": torch.randn(n, action_dim, device=device),
             "action_log_prob": torch.zeros(n, 1, device=device),
             "adv": torch.randn(n, 1, device=device),
+            "raw_advantage": torch.randn(n, 1, device=device),
             "ret": torch.randn(n, 1, device=device),
         },
         batch_size=[n],
@@ -438,7 +468,8 @@ def _random_batch(num_envs, steps, policy_dim, action_dim):
         {
             "policy_observation": observation,
             "critic_observation": observation.clone(),
-            ("next", "critic_observation"): torch.randn(num_envs, steps, policy_dim),
+            "value": torch.randn(num_envs, steps, 1),
+            ("next", "value"): torch.randn(num_envs, steps, 1),
             "action": torch.randn(num_envs, steps, action_dim),
             "action_log_prob": torch.zeros(num_envs, steps, 1),
             ("next", "reward"): {

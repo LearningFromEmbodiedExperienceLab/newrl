@@ -21,6 +21,17 @@ from .utils.profiling import StageProfiler
 from .utils.symmetry import SymmetryTransform
 
 
+def _describe_values(values, prefix: str = "") -> list[str]:
+    lines = []
+    for key, value in values.items():
+        name = f"{prefix}{key}"
+        if isinstance(value, TensorDict):
+            lines.extend(_describe_values(value, f"{name}."))
+        else:
+            lines.append(f"  {name}: {tuple(value.shape)} {value.dtype}")
+    return lines
+
+
 class SolverCapacityError(RuntimeError):
     """Raised when a physics step dropped constraints because solver capacity ran out."""
 
@@ -53,6 +64,10 @@ class _EnvironmentCore:
                 for name, perturbation in config.perturbations.items()
             }
             self.mdp = self.scene._initialize(mdp if mdp is not None else config.mdp)
+        self._mdp_transition = (
+            torch.compile(self.mdp.step, fullgraph=True, dynamic=False, isolate_recompiles=True)
+            if config.compile_mdp else self.mdp.step
+        )
         self.output_mdp_fields = tuple(
             dict.fromkeys(("episode_step", *config.output_mdp_fields))
         )
@@ -280,15 +295,17 @@ class _EnvironmentCore:
         return next_mdp_state, result
 
     def _step(self, sim_inputs: TensorDict, mdp_state: TensorDict) -> tuple[TensorDict, TensorDict]:
-        action, physical_state = self._physics_step(sim_inputs)
+        action, physical_state = self._physics_step(sim_inputs, mdp_state)
         with self._profile_stage("mdp"):
-            next_mdp_state, result = self.mdp.step(physical_state, mdp_state, action)
+            next_mdp_state, result = self._mdp_transition(physical_state, mdp_state, action)
             transition = self._transition(physical_state, next_mdp_state, result)
         if self.nan_guard:
             self._check_step(action, transition)
         return next_mdp_state, transition
 
-    def _physics_step(self, sim_inputs: TensorDict) -> tuple[torch.Tensor, TensorDict]:
+    def _physics_step(
+        self, sim_inputs: TensorDict, mdp_state: TensorDict
+    ) -> tuple[torch.Tensor, TensorDict]:
         """Apply the action, advance physics one control step and read the successor physical state."""
         action = sim_inputs["action"]
         if action.shape != (self.num_envs, self.action_dim):
@@ -370,12 +387,22 @@ class _EnvironmentCore:
         return views
 
     def describe(self) -> str:
-        """Summarize the fixed simulator checkpoint and the physical read plan."""
+        """Summarize the fixed simulator checkpoint, task state, and physical read plan."""
         lines = [f"{self.config.name}  worlds {self.num_envs}", "sim_state"]
         for name, view in self._checkpoint_views().items():
             lines.append(f"  {name}: {tuple(view.shape)} {view.dtype}")
+        lines.append("mdp_state")
+        lines.extend(_describe_values(self._mdp_schema()))
         lines.append(repr(self.scene.physical_read_plan))
         return "\n".join(lines)
+
+    def _mdp_schema(self) -> TensorDict:
+        """Task state as allocated for every world, including reset-filled fields."""
+        state = self.mdp.initial_state(self.num_envs, self.action_dim, self.device)
+        refresh = getattr(self.mdp, "_refresh_reference", None)
+        if refresh is not None:
+            refresh(state)
+        return state
 
     def _snapshot(self) -> TensorDict:
         return TensorDict(
@@ -435,12 +462,18 @@ class StatefulEnvironment(_EnvironmentCore):
             return transition
 
     @torch.no_grad()
-    def step(self, sim_inputs: TensorDict) -> TensorDict:
+    def step_(self, step_inputs: TensorDict) -> TensorDict:
+        """Advance physics and attach the true successor to the input transition."""
         if self.mdp_state is None:
             raise RuntimeError("Call reset() before the first step")
         with self._stream():
-            self.mdp_state, transition = self._step(sim_inputs, self.mdp_state)
-            return transition
+            self.mdp_state, result = self._step(step_inputs, self.mdp_state)
+            if "next" in step_inputs:
+                successor = step_inputs["next"].copy()
+                successor.update(result)
+                result = successor
+            step_inputs["next"] = result
+            return step_inputs
 
     @torch.no_grad()
     def snapshot(self) -> tuple[TensorDict, TensorDict]:
@@ -630,7 +663,9 @@ class StatelessEnvironment(_EnvironmentCore):
             reward = None
             mdp_step = self._compiled_mdp_step() if compile_mdp else partial(self.mdp.step, observe=False)
             for step in range(steps):
-                action, physical_state = self._physics_step(TensorDict({"action": actions[:, step]}, [self.num_envs]))
+                action, physical_state = self._physics_step(
+                    TensorDict({"action": actions[:, step]}, [self.num_envs]), current_mdp
+                )
                 with self._profile_stage("mdp"):
                     current_mdp, result = mdp_step(physical_state, current_mdp, action)
                 if self.nan_guard:

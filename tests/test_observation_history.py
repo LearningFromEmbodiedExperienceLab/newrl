@@ -1,4 +1,6 @@
 """Explicit observation memory, temporal ordering, replay and reset semantics."""
+
+from dataclasses import replace
 import unittest
 from types import SimpleNamespace
 
@@ -93,9 +95,9 @@ class ObservationHistoryTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_environment_checkpoint_replay_and_partial_reset(self):
-        from newrl.configs import AS2WLocomotion
+        from newrl.tasks.locomotion import AS2WLocoFlat
         from newrl.env import StatefulEnvironment, StatelessEnvironment
-        cfg = AS2WLocomotion(num_envs=2, graph_capture=True, substeps=3, deterministic=True)
+        cfg = replace(AS2WLocoFlat(), num_envs=2, graph_capture=True, substeps=3, deterministic=True)
         cfg.mdp.observations["history"] = ObservationGroup({
             "q": History(JointPosition("robot"), 3),
             "v": History(JointVelocity("robot"), 2)})
@@ -109,7 +111,7 @@ class ObservationHistoryTests(unittest.TestCase):
                                    torch.cat([memory[key].flatten(1) for key in live.mdp._observation_history], -1))
         for _ in range(4):
             inputs = TensorDict({"action": torch.randn(2, live.action_dim, device=live.device) * .1}, [2])
-            expected = live.step(inputs)
+            expected = live.step_(inputs)["next"]
             sim, memory, actual = branch.step(sim, memory, inputs)
             torch.testing.assert_close(actual, expected, atol=2e-4, rtol=2e-4)
         _, replay_memory, replay = branch.step(*original, inputs)

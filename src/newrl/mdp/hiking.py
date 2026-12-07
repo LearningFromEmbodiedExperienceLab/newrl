@@ -40,14 +40,24 @@ def _interpolate(
 
 @dataclass(frozen=True)
 class HikingProgress:
-    """Reward signed distance traveled along the route since the last decision."""
+    """Reward signed distance traveled along the route since the last decision.
+
+    Forward progress is capped at ``max_speed`` times the control period, which
+    gives the reward a finite upper bound.
+    """
 
     entity: str = "robot"
     body: str = "base"
     weight: float = 1.0
+    max_speed: float = 3.0
     _body_index: int = field(default=-1, init=False, repr=False, compare=False)
+    _max_step: float = field(default=float("inf"), init=False, repr=False, compare=False)
     _x: torch.Tensor = field(init=False, repr=False, compare=False)
     _distance: torch.Tensor = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if not isfinite(self.max_speed) or self.max_speed <= 0 or self.weight < 0:
+            raise ValueError("HikingProgress needs a finite positive max_speed and a nonnegative weight")
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
@@ -55,7 +65,7 @@ class HikingProgress:
 
     @property
     def range(self) -> tuple[float, float]:
-        return -float("inf"), float("inf")
+        return -float("inf"), self.weight * self._max_step
 
     def _initialize(self, scene: "Scene") -> Self:
         track = _track(scene)
@@ -64,6 +74,7 @@ class HikingProgress:
         bound = replace(self)
         device = entity.default_position.device
         object.__setattr__(bound, "_body_index", body)
+        object.__setattr__(bound, "_max_step", self.max_speed * float(scene.control_dt))
         object.__setattr__(bound, "_x", torch.tensor(track.x, device=device))
         object.__setattr__(bound, "_distance", torch.tensor(track.route_distance, device=device))
         return bound
@@ -71,7 +82,7 @@ class HikingProgress:
     def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
         x = physical_state[self.entity, "body_pose_w"][:, self._body_index, :1]
         distance = _interpolate(x, self._x, self._distance, branch=mdp_state["track_branch"])
-        return self.weight * (distance - mdp_state["track_progress"])
+        return self.weight * (distance - mdp_state["track_progress"]).clamp_max(self._max_step)
 
 
 @dataclass(frozen=True)

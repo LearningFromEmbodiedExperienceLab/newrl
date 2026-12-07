@@ -8,6 +8,7 @@ from assetx import (
     NormalizeGeomNames,
     NormalizeJointNames,
     RemoveActuators,
+    RemoveGeoms,
     RemoveSceneSettings,
     RemoveSensors,
 )
@@ -15,7 +16,7 @@ from assetx import (
 from newrl.utils.symmetry import mirrored
 
 from ..cooking import cooked_robot, cooked_usd, robot_model_dir
-from .config import ActuatorGroup, RobotConfig
+from .config import ActuatorGroup, RobotConfig, legged_foot_contact
 
 
 MJLAB_G1 = (
@@ -29,6 +30,11 @@ def build_g1(vendor_dir: Path) -> MujocoAsset:
     return Compose([
         NormalizeGeomNames(),
         NormalizeJointNames(),
+        # Keep the two side rails and two outer toe capsules on each foot.
+        RemoveGeoms([
+            f"{side}_foot{index}_collision"
+            for side in ("left", "right") for index in (3, 4, 5)
+        ]),
         RemoveSensors(names=[".*"]),
         RemoveActuators(names=[".*"]),
         RemoveSceneSettings(),
@@ -135,4 +141,6 @@ def assetx_g1() -> RobotConfig:
         actuators=g1_actuators(),
         joint_mirror=g1_joint_mirror(),
         body_mirror=g1_body_mirror(),
+        self_collision_groups=((r"(left|right)_knee_link",),),
+        **legged_foot_contact(r".*_ankle_roll_link"),
     )

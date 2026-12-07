@@ -101,9 +101,11 @@ class SymmetryTests(unittest.TestCase):
                 )
                 policy.act(batch)
                 batch["next", "observation"] = batch["observation"].clone()
-                batch = policy.record(batch)
+                from newrl.algos.common.batch import record_values
+                record_values(batch, lambda obs: policy.critic(policy.critic_norm.normalize(obs["command"])))
+                batch = batch.exclude("observation", ("next", "observation"))
                 norm_count = policy.policy_norm.count.clone()
-                metrics = policy.train_op(batch)
+                metrics = policy._train_batch(batch)
                 self.assertGreater(metrics["actor/symmetry_loss"], 0.0)
                 self.assertLess(abs(metrics["actor/approx_kl"]), 1e-6)
                 torch.testing.assert_close(policy.policy_norm.count, norm_count)
@@ -166,6 +168,7 @@ def _symaug_update_batch(policy, n=8):
             "action": torch.randn(n, action_dim, device=device),
             "action_log_prob": torch.zeros(n, 1, device=device),
             "adv": torch.randn(n, 1, device=device),
+            "raw_advantage": torch.randn(n, 1, device=device),
             "ret": torch.randn(n, 1, device=device),
         },
         batch_size=[n],

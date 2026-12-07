@@ -14,7 +14,7 @@ import warp as wp
 
 from newrl.scene import RobotEntity
 from newrl.algos.supermimic import GeneralizedCoordinatesConfig, SuperMimicConfig
-from newrl.configs import G1MotionTracking
+from newrl.tasks.motion_tracking import G1LAFAN1Tracking
 from newrl.mdp.base import MDP
 
 
@@ -195,10 +195,10 @@ class RepresentationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Objects must be distinct"):
             GeneralizedCoordinatesConfig(objects=('robot',))
         with self.assertRaisesRegex(ValueError, "Unsupported sensor fields"):
-            GeneralizedCoordinatesConfig(sensor_fields=(('hands', 'last_contact_pos_w'),))
+            GeneralizedCoordinatesConfig(sensor_fields=(('hands', 'last_contact_pose_w'),))
 
     def test_task_preparation_independent_of_policy_observations(self):
-        task = G1MotionTracking()
+        task = G1LAFAN1Tracking()
         task.output_physical_fields = (('robot', 'projected_gravity'),)
         task.output_mdp_fields = ('clip_end',)
         config = SuperMimicConfig(policy_obs_keys=('command',), critic_obs_keys=('proprio',))
@@ -248,15 +248,16 @@ class RepresentationTests(unittest.TestCase):
                                  checkpoint_interval=1, compile_policy=False,
                                  memory_profile_iters=0, discard_unused_obs=False)
         carry, batch = TensorDict({}, [2]), TensorDict({}, [2, 2])
-        env = SimpleNamespace(device=torch.device('cpu'), mdp=SimpleNamespace(rewards={}), reset=lambda: carry)
+        env = SimpleNamespace(device=torch.device('cpu'), mdp=SimpleNamespace(rewards={}),
+                              reset=lambda: carry, describe=lambda: 'test environment')
         # EpisodeStats always reports the mean step reward; the status board reads it.
-        stats = Mock(); stats.update.return_value = {'train/reward_mean': 0.0}
+        from newrl.algos.interfaces import CollectionStats
+        stats = CollectionStats(4, {'train/reward_mean': 0.0})
         with ExitStack() as stack:
             construct = stack.enter_context(patch.object(module, 'StatefulEnvironment', return_value=env))
             logger = stack.enter_context(patch.object(module, '_make_logger'))
             save = stack.enter_context(patch.object(module, '_save_checkpoint', return_value=Path('/tmp/test-checkpoint.pt')))
-            stack.enter_context(patch.object(module, 'EpisodeStats', return_value=stats))
-            policy.collect.return_value = (batch, carry)
+            policy.collect.return_value = (carry, stats)
             policy.warmup = None
             stack.enter_context(patch.object(module, 'setproctitle'))
             stack.enter_context(redirect_stdout(StringIO()))

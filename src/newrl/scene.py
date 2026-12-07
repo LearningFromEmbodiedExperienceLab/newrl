@@ -73,6 +73,19 @@ class Entity:
         indices = resolve_scene_names(names, self.body_names, preserve_order)
         return indices, [self.body_names[index] for index in indices]
 
+    def root_body_index(self, model: newton.Model) -> int:
+        """Entity-local index of the free-root child body."""
+        if self.root_q_indices is None:
+            raise ValueError("Entity has no free root joint")
+        root_start = self.root_q_indices[0, 0]
+        starts = wp.to_torch(model.joint_q_start)[:model.joint_count]
+        root_joint = (starts == root_start) & (
+            wp.to_torch(model.joint_type) == int(newton.JointType.FREE)
+        )
+        (base,) = wp.to_torch(model.joint_child)[root_joint].tolist()
+        (slot,) = (self.body_indices[0] == base).nonzero(as_tuple=True)[0].tolist()
+        return slot
+
     def find_joints(
         self, names: str | Sequence[str], preserve_order: bool = False
     ) -> tuple[list[int], list[str]]:
