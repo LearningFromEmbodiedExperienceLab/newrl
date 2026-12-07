@@ -136,6 +136,12 @@ next/
   A learner without the hook keeps the zeroing default. Nothing about a run's
   worlds then lives in the module, so it needs no world count to build and
   the same code path serves collection, play, and evaluation.
+- A learner may publish viewer-only quantities under the reserved
+  `visualization` root key in `act` and declare the markers that read them
+  from `visualizations()`. The playback adapter collects those terms next to
+  the task, sensor, and perturbation markers and receives the latest decision
+  through `set_inputs`. Keep these values out of learner storage and out of
+  the environment, which owns only physics and MDP state.
 - `record(transition)` writes directly into learner-owned storage. The
   collector accumulates episode statistics from each transition. On-policy
   learners reuse persistent rollout storage across updates.

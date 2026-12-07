@@ -128,6 +128,11 @@ class EmpiricalNormalization(nn.Module):
         mean, std = self.mean_std()
         return torch.where(self.count == 0, values, (values - mean) / std)
 
+    def denormalize(self, values: torch.Tensor) -> torch.Tensor:
+        """Map normalized values back to raw units, inverting ``normalize``."""
+        mean, std = self.mean_std()
+        return torch.where(self.count == 0, values, values * std + mean)
+
     @contextmanager
     def freeze(self) -> Iterator[None]:
         previous = self.frozen

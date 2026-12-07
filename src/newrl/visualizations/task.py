@@ -17,6 +17,10 @@ if TYPE_CHECKING:
     from .browser import BrowserViewer
 
 
+# Reserved root key under which a learner publishes marker inputs from ``act``.
+VISUALIZATION_INPUTS = "visualization"
+
+
 class TaskVisualization(Protocol):
     """Sample world-space marker data from read-only task and sensor state."""
 
@@ -27,19 +31,39 @@ class TaskVisualization(Protocol):
     def mdp_fields(self) -> tuple[str, ...]: ...
 
     @property
+    def input_fields(self) -> tuple[str, ...]:
+        """Fields the learner publishes under ``visualization`` in ``act``.
+
+        A term declaring these draws policy-side quantities, such as a state
+        estimate, which no environment read can supply. It is skipped until the
+        first decision has been published.
+        """
+        ...
+
+    @property
     def markers(self) -> tuple[Marker | RobotGhost, ...]: ...
 
     def _initialize(self, scene: Scene) -> Self: ...
 
-    def sample(self, physical_state: TensorDict, mdp_state: TensorDict) -> Mapping[str, Tensor | tuple[Tensor, Tensor]]:
+    def sample(
+        self, physical_state: TensorDict, mdp_state: TensorDict, inputs: TensorDict | None
+    ) -> Mapping[str, Tensor | tuple[Tensor, Tensor]]:
         """Return arrow rows, point positions and validity, or ghost body poses."""
         ...
 
 
 class TaskVisualizationPlayback:
-    """Read task marker inputs only when publishing a viewport frame."""
+    """Read task marker inputs only when publishing a viewport frame.
 
-    def __init__(self, env: StatefulEnvironment, viewer: BrowserViewer) -> None:
+    Markers come from the task, its sensors, its perturbations, and the policy.
+    Policy-side terms read the fields the learner published under
+    ``visualization`` in its latest ``act``, which the play loop hands over with
+    ``set_inputs``; the environment never stores them.
+    """
+
+    def __init__(
+        self, env: StatefulEnvironment, viewer: BrowserViewer, policy: object | None = None
+    ) -> None:
         self.env = env
         self.viewer = viewer
         self.perturbation_markers = tuple(
@@ -63,7 +87,14 @@ class TaskVisualizationPlayback:
                     sensor.initialize(env.scene)
                     active_sensors.add(name)
                 components.extend(sensor_components)
+            visualize_policy = getattr(policy, "visualizations", None)
+            if visualize_policy is not None:
+                components.extend(visualize_policy())
             self.components = tuple(term._initialize(env.scene) for term in components)
+        self.input_keys = tuple(dict.fromkeys(
+            key for term in self.components for key in term.input_fields
+        ))
+        self.inputs: TensorDict | None = None
         self.field_plan = env.scene.resolve_physical_fields(
             set().union(*(term.physical_fields for term in self.components))
         )
@@ -84,6 +115,21 @@ class TaskVisualizationPlayback:
         for marker, _ in self.perturbation_markers:
             self.viewer.add_marker(marker)
 
+    def set_inputs(self, decision: TensorDict) -> None:
+        """Keep the marker inputs a learner published in the latest decision."""
+        if not self.input_keys:
+            return
+        published = decision.get(VISUALIZATION_INPUTS, None)
+        if published is None:
+            raise KeyError(
+                f"Policy markers need {list(self.input_keys)} under "
+                f"{VISUALIZATION_INPUTS!r} in the output of act"
+            )
+        missing = [key for key in self.input_keys if key not in published.keys()]
+        if missing:
+            raise KeyError(f"Published visualization inputs are missing {missing}")
+        self.inputs = published.select(*self.input_keys)
+
     def update(self) -> None:
         if not self.components and not self.perturbation_markers:
             return
@@ -92,7 +138,11 @@ class TaskVisualizationPlayback:
             if self.components:
                 physical = env.scene.read(env.state, env.observables, field_plan=self.field_plan)
                 for term in self.components:
-                    for name, sample in term.sample(physical, env.mdp_state.select(*term.mdp_fields)).items():
+                    if term.input_fields and self.inputs is None:
+                        continue
+                    for name, sample in term.sample(
+                        physical, env.mdp_state.select(*term.mdp_fields), self.inputs
+                    ).items():
                         if isinstance(sample, tuple):
                             self.viewer.set_marker_points(name, *sample)
                         elif name in self.ghosts:

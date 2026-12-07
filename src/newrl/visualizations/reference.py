@@ -16,6 +16,7 @@ class ReferenceGhost:
     entity: str
     physical_fields = frozenset()
     mdp_fields = ("reference",)
+    input_fields = ()
 
     @property
     def markers(self) -> tuple[RobotGhost, ...]:
@@ -24,5 +25,7 @@ class ReferenceGhost:
     def _initialize(self, scene: "Scene") -> "ReferenceGhost":
         return self
 
-    def sample(self, physical_state: "TensorDict", mdp_state: "TensorDict") -> dict[str, "Tensor"]:
+    def sample(
+        self, physical_state: "TensorDict", mdp_state: "TensorDict", inputs: "TensorDict | None" = None
+    ) -> dict[str, "Tensor"]:
         return {"Reference motion": mdp_state["reference", "body_pose_w"]}

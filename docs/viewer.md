@@ -105,6 +105,16 @@ that foot is loaded) and pink dots at the last completed stance
 Timeline frames keep the marker values
 that were drawn when the frame was published.
 
+A learner can draw its own quantities, such as a state estimate, which no
+environment read can supply. It declares markers from a `visualizations()`
+method and publishes their inputs from `act` under the reserved
+`visualization` key of the transition; the play loops hand the latest decision
+to the playback adapter with `set_inputs`. The environment never stores these
+values, so a timeline rewind does not restore them. Such markers stay hidden
+until the first decision is published, and they pair a decision-time value
+with the pose read when the frame is published, which lags it by one control
+step, as the velocity arrows do.
+
 `G1LAFAN1Tracking` shows a translucent G1 ghost at each world's current
 reference pose. Toggle **Reference motion** under **Scene**. Each ghost
 follows its own clip and frame, including when scrubbing the timeline.

@@ -67,7 +67,7 @@ def play(cfg: PlayConfig) -> None:
 
                 viser_playback = ViserPlayback(viewer, env.scene)
             elif isinstance(cfg.viewer, BrowserViewerConfig) and cfg.viewer.task_visualizations:
-                task_playback = TaskVisualizationPlayback(env, viewer)
+                task_playback = TaskVisualizationPlayback(env, viewer, policy)
 
         if cfg.trajectory_log:
             path = Path(cfg.trajectory_log)
@@ -137,6 +137,8 @@ def play(cfg: PlayConfig) -> None:
                     decision = policy.act(decision, deterministic=cfg.deterministic)
                 else:
                     decision["action"] = actions
+                if task_playback is not None:
+                    task_playback.set_inputs(decision)
                 step = env.step_(decision)
                 episode_stats.record(step)
                 transition = step["next"]

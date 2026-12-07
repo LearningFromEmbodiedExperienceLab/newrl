@@ -56,7 +56,7 @@ def play_timeline(cfg: TimelinePlayConfig) -> None:
         )
 
     try:
-        task_playback = TaskVisualizationPlayback(env, viewer) if cfg.viewer.task_visualizations else None
+        task_playback = TaskVisualizationPlayback(env, viewer, policy) if cfg.viewer.task_visualizations else None
         viewer.set_model(env.model)
         viewer.set_world_offsets((0.0, 0.0, 0.0))
         carry = learner_reset(policy, env.reset())
@@ -115,6 +115,8 @@ def play_timeline(cfg: TimelinePlayConfig) -> None:
                 decision["action"] = actions
             else:
                 decision = policy.act(decision, deterministic=cfg.deterministic)
+            if task_playback is not None:
+                task_playback.set_inputs(decision)
             transition = env.step_(decision)["next"]
             tick += 1
             if compiling:

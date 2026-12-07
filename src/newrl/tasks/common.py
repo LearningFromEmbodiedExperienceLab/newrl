@@ -11,9 +11,9 @@ from newrl.mdp.observations import (
 )
 
 
-def g1_actions() -> dict[str, ActionConfig]:
+def g1_actions(factor: float = 0.25) -> dict[str, ActionConfig]:
     scales = {
-        pattern: 0.25 * group.effort_limit / group.stiffness
+        pattern: factor * group.effort_limit / group.stiffness
         for group in g1_actuators()
         for pattern in group.joint_names
     }

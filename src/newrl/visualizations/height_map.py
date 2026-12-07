@@ -26,6 +26,10 @@ class HeightScan:
         return ()
 
     @property
+    def input_fields(self) -> tuple[str, ...]:
+        return ()
+
+    @property
     def markers(self) -> tuple[Marker, ...]:
         return (Marker(
             name=f"{self.sensor}/hits", kind="points", size=self.size,
@@ -35,7 +39,9 @@ class HeightScan:
     def _initialize(self, scene: "Scene") -> Self:
         return self
 
-    def sample(self, physical_state: TensorDict, mdp_state: TensorDict) -> dict[str, tuple[Tensor, Tensor]]:
+    def sample(
+        self, physical_state: TensorDict, mdp_state: TensorDict, inputs: TensorDict | None = None
+    ) -> dict[str, tuple[Tensor, Tensor]]:
         sensor = physical_state[self.sensor]
         return {
             f"{self.sensor}/hits": (

@@ -25,6 +25,10 @@ class VelocityVectors:
         return ("velocity_command",)
 
     @property
+    def input_fields(self) -> tuple[str, ...]:
+        return ()
+
+    @property
     def markers(self) -> tuple[Marker, ...]:
         return tuple(
             Marker(name, "arrow", (0, 0, 0, 0, 0, 0, 1), size=0.65, color=color, group=label)
@@ -37,7 +41,9 @@ class VelocityVectors:
     def _initialize(self, scene: Scene) -> "VelocityVectors":
         return replace(self, _base=scene.entities[self.entity].root_body_index(scene.model))
 
-    def sample(self, physical_state: TensorDict, mdp_state: TensorDict) -> dict[str, torch.Tensor]:
+    def sample(
+        self, physical_state: TensorDict, mdp_state: TensorDict, inputs: TensorDict | None = None
+    ) -> dict[str, torch.Tensor]:
         pose = physical_state[self.entity, "body_pose_w"][:, self._base]
         twist = physical_state[self.entity, "body_twist_w"][:, self._base]
         command = mdp_state["velocity_command"][:, :2]

@@ -30,6 +30,10 @@ class ContactPositions:
         return ()
 
     @property
+    def input_fields(self) -> tuple[str, ...]:
+        return ()
+
+    @property
     def markers(self) -> tuple[Marker, ...]:
         return (
             Marker(
@@ -47,7 +51,9 @@ class ContactPositions:
     def _initialize(self, scene: "Scene") -> Self:
         return self
 
-    def sample(self, physical_state: TensorDict, mdp_state: TensorDict) -> dict[str, tuple[Tensor, Tensor]]:
+    def sample(
+        self, physical_state: TensorDict, mdp_state: TensorDict, inputs: TensorDict | None = None
+    ) -> dict[str, tuple[Tensor, Tensor]]:
         sensor = physical_state[self.sensor]
         return {
             f"{self.sensor}/current_contact": (
