@@ -63,6 +63,20 @@ constraints for lack of capacity (Steel's `articulation_constraint_max`).
 Set `nan_guard=false` to disable the checks. Each guarded boundary costs one
 host synchronization.
 
+A learner may implement `reset(carry)`, which fills its own carry fields on an
+environment reset observation. The trainer calls it once after `env.reset()`,
+the collector and the play loops call it for every partial reset, and each
+copies only the worlds it reset. This is how a recurrent module keeps its
+state in the carry instead of inside the module: `act` reads the state from
+the root and writes the successor under `next`, which `step_` preserves.
+Fields a learner does not claim are zeroed for reset worlds instead.
+
+`discard_unused_obs` (on by default) builds the task with only the observation
+groups the learner declares: its actor and critic keys, its spatial keys, and
+any group named by an optional `extra_obs_keys` on the learner config. A
+learner with an auxiliary module, such as a supervised state estimator, lists
+that module's inputs and targets there so they survive the pruning.
+
 ### Spatial observations in PPO
 
 PPO and PPO SymAug route vector groups (`algo.policy_obs_keys`,

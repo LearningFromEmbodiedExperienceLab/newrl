@@ -7,18 +7,27 @@ from newrl.mdp.actions import JointPosition
 from newrl.mdp.base import ObservationGroup, RewardGroup
 from newrl.mdp.episode_ends import TiltTermination, Timeout
 from newrl.mdp.hiking import HikingFailure, HikingFinish, HikingGoal, HikingMDP, HikingProgress
-from newrl.mdp.observations import HeightMapObservation, ProjectedGravity
+from newrl.mdp.observations import BodyHeight, BodyLinearVelocity, HeightMapObservation
 from newrl.mdp.rewards import ActionRate, UndesiredContact
 from newrl.sensors import ContactSensorConfig, HeightMapConfig
 from newrl.solver_adapters import MujocoSimConfig
 from newrl.terrains import HikingTrackTerrainConfig
 from newrl.utils.config import cs
-from .common import base_privileged, proprioception
+from .common import proprioception
 
 
 def AnymalHikingTrack(*, history: int = 1) -> EnvironmentConfig:
     """Follow a narrow trail with a forward terrain scan and a lookahead goal."""
-    mdp = HikingMDP(observations={"proprio": proprioception("base", history, position_noise=0.05, velocity_noise=0.2), "privileged": ObservationGroup(base_privileged("base"))}, truncations={"timeout": Timeout(2000)})
+    mdp = HikingMDP(
+        observations={
+            "proprio": proprioception("base", history, position_noise=0.05, velocity_noise=0.2),
+            "privileged": ObservationGroup({
+                "root_lin_vel_b": BodyLinearVelocity("robot", "base", frame="body"),
+                "root_height": BodyHeight("robot", "base"),
+            }),
+        },
+        truncations={"timeout": Timeout(2000)},
+    )
     mdp.actions = {"position": JointPosition(scale=0.5)}
     mdp.observations["command"] = ObservationGroup({"goal": HikingGoal()})
     # Spatial [C, H, W] scan for CNN encoders (see PPO's extero keys).
@@ -30,7 +39,7 @@ def AnymalHikingTrack(*, history: int = 1) -> EnvironmentConfig:
     })}
     mdp.terminations = {
         "fall_or_off_trail": HikingFailure(),
-        "tilt": TiltTermination(ProjectedGravity("robot", "base")),
+        "tilt": TiltTermination("robot", "base"),
         "finish": HikingFinish(),
     }
     return EnvironmentConfig(

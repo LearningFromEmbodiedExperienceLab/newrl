@@ -126,6 +126,16 @@ next/
   any reset. Reset observations replace only the selected worlds in the
   carry for the following decision. Learner-owned successor fields carry
   forward and are zeroed for reset worlds.
+- A learner that carries its own state across decisions, such as a recurrent
+  module, keeps that state in the carry rather than inside the module. `act`
+  reads the decision-time state from the root and writes the successor state
+  under `next`, which `step_` merges with the environment's own outputs. The
+  learner implements `reset(carry)` to fill that state for every world of an
+  environment reset observation; the collector, the trainer, and the play
+  loops apply it through `learner_reset` and copy only the worlds they reset.
+  A learner without the hook keeps the zeroing default. Nothing about a run's
+  worlds then lives in the module, so it needs no world count to build and
+  the same code path serves collection, play, and evaluation.
 - `record(transition)` writes directly into learner-owned storage. The
   collector accumulates episode statistics from each transition. On-policy
   learners reuse persistent rollout storage across updates.
@@ -288,6 +298,9 @@ The bound MDP unions these requirements across observation, reward, and episode-
 terms. Terms without a declaration retain a full scene snapshot.
 `Scene._initialize` combines the MDP requirements with
 `output_physical_fields` and initializes the sensors needed for those reads.
+Training discards observation groups the learner does not declare. A learner
+with an auxiliary module, such as a supervised estimator, declares that
+module's input and target groups in `extra_obs_keys` on its config.
 `output_physical_fields` controls which physical fields appear in outputs;
 `output_mdp_fields` requests additional MDP fields. Outputs always include
 `mdp_state.episode_step`, with shape `[num_envs, 1]`, describing the returned

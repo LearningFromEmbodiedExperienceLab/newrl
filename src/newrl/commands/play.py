@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 
 import torch
 
-from newrl.algos.rollout import EpisodeStats
+from newrl.algos.rollout import EpisodeStats, learner_reset
 from newrl.commands.playback import PlaybackConfig, build_playback
 from newrl.projects import load_projects
 from newrl.utils.config import main as config_main
@@ -73,7 +73,7 @@ def play(cfg: PlayConfig) -> None:
             path = Path(cfg.trajectory_log)
             path.parent.mkdir(parents=True, exist_ok=True)
             log = path.open("x", buffering=1)
-        carry = env.reset()
+        carry = learner_reset(policy, env.reset())
         episode_stats = EpisodeStats()
         episode_stats.begin()
         metrics: dict[str, float | int] = {"train/episodes": 0}
@@ -176,7 +176,7 @@ def play(cfg: PlayConfig) -> None:
                     last = _end_reason(transition, finished)
                 elif requested is not None:
                     last = "viewer"
-                reset = env.reset(ids)
+                reset = learner_reset(policy, env.reset(ids))
                 carry[ids] = reset.select(*carry.keys())[ids]
                 episode_stats.reset(ids)
                 resets += ids.numel()

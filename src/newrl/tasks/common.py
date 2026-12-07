@@ -4,7 +4,7 @@ from newrl.assets.robots.g1 import g1_actuators
 from newrl.mdp.actions import ActionConfig, JointPosition
 from newrl.mdp.base import ObservationGroup
 from newrl.mdp.observations import (
-    BodyAngularVelocity, BodyHeight, BodyLinearVelocity, History,
+    BodyAngularVelocity, History,
     JointPosition as JointPositionObservation,
     JointVelocity as JointVelocityObservation,
     ProjectedGravity, previous_action,
@@ -36,10 +36,3 @@ def proprioception(base: str, history: int, *, position_noise: float = 0.0, velo
         "previous_action": previous_action,
         "root_ang_vel_b": BodyAngularVelocity("robot", base, frame="body"),
     })
-
-
-def base_privileged(base: str) -> dict:
-    return {
-        "root_lin_vel_b": BodyLinearVelocity("robot", base, frame="body"),
-        "root_height": BodyHeight("robot", base),
-    }

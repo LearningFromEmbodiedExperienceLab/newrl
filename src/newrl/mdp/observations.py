@@ -348,7 +348,15 @@ class _BodyObservation:
 
 @dataclass(frozen=True)
 class _BodyVelocity(_BodyObservation):
+    """``body_twist_w`` components in ``frame``.
+
+    ``world`` leaves the stored twist unchanged. ``body`` and ``yaw`` rotate
+    every selected body by the entity's free-root orientation, so foot
+    velocities share the base frame. The mirror signs then match the sagittal plane.
+    """
+
     frame: Literal["world", "body", "yaw"] = "world"
+    _root: int | None = runtime_field()
 
     def __post_init__(self) -> None:
         if self.frame not in ("world", "body", "yaw"):
@@ -361,16 +369,26 @@ class _BodyVelocity(_BodyObservation):
             fields.add((self.entity, "body_pose_w"))
         return frozenset(fields)
 
+    @override
+    def _initialize(self, scene: "Scene") -> Self:
+        bound = super()._initialize(scene)
+        if self.frame == "world":
+            return bound
+        root = scene.entities[self.entity].root_body_index(scene.model)
+        return replace(bound, _root=root)
+
     def _velocity(self, physical_state: TensorDict, components: slice) -> torch.Tensor:
         vector = self._read(physical_state, "body_twist_w")[..., components]
         if self.frame == "world":
             return vector
-        quat = self._read(physical_state, "body_pose_w")[..., 3:7]
+        if self._root is None:
+            raise RuntimeError("Initialize body velocity against a scene before evaluation")
+        quat = physical_state[self.entity, "body_pose_w"][..., self._root, 3:7].unsqueeze(-2)
         if self.frame == "body":
             return quat_rotate_inverse(quat, vector)
         x, y, z, w = quat.unbind(dim=-1)
         yaw = torch.atan2(2 * (w * z + x * y), 1 - 2 * (y.square() + z.square()))
-        return yaw_rotate(-yaw, vector)
+        return yaw_rotate(-yaw.expand(vector.shape[:-1]), vector)
 
 
 class BodyLinearVelocity(_BodyVelocity):

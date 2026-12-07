@@ -14,6 +14,7 @@ import torch.distributed as dist
 from tensordict import TensorDict
 
 from newrl.algos.interfaces import TrainingConfig, Learner
+from newrl.algos.rollout import learner_reset
 from newrl.commands import with_used_observations
 from newrl.configs import EnvironmentConfig
 import newrl.tasks  # Register built-in task presets.
@@ -225,7 +226,7 @@ def _train(cfg: TrainConfig) -> None:
     torch.manual_seed(worker_seed)
     if cfg.compile_policy:
         policy.act = torch.compile(policy.act, fullgraph=True)
-    carry = env.reset()
+    carry = learner_reset(policy, env.reset())
     logger = _make_logger(cfg, run_id=run_id) if primary else None
     if logger is not None and logger.name is not None:
         title = f"{logger.name}-ETA:"

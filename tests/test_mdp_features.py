@@ -253,6 +253,7 @@ class MDPTests(unittest.TestCase):
 
     def test_fall_and_observations_share_only_current_physical_features(self):
         scene = SimpleNamespace(
+            resolve_physical_fields=lambda _: None,
             entities={
                 "robot": RobotEntity(
                     joint_names=(), joint_q_indices=None, joint_qd_indices=None, joint_target_indices=None, root_q_indices=None,
@@ -273,7 +274,7 @@ class MDPTests(unittest.TestCase):
             },
             terminations={
                 "height": HeightTermination(BodyHeight("robot", "robot/base")),
-                "tilt": TiltTermination(ProjectedGravity("robot", "robot/base")),
+                "tilt": TiltTermination("robot", "robot/base"),
             },
         )._initialize(scene)
         mdp_state = mdp.initial_state(1, 1, torch.device("cpu"))
@@ -329,16 +330,14 @@ class MDPTests(unittest.TestCase):
 class RewardRangeTests(unittest.TestCase):
     def test_body_velocity_penalties_select_bodies_and_frame_components(self):
         batch_size = (2, 3)
-        scene = SimpleNamespace(
-            entities={
-                "robot": RobotEntity(
-                    joint_names=(), joint_q_indices=None, joint_qd_indices=None, joint_target_indices=None, root_q_indices=None,
-                    default_position=None,
-                    body_names=("robot/base", "robot/ignored", "robot/foot"),
-                    body_indices=torch.zeros(2, 3, dtype=torch.long),
-                )
-            }
+        robot = RobotEntity(
+            joint_names=(), joint_q_indices=None, joint_qd_indices=None, joint_target_indices=None, root_q_indices=None,
+            default_position=None,
+            body_names=("robot/base", "robot/ignored", "robot/foot"),
+            body_indices=torch.zeros(2, 3, dtype=torch.long),
         )
+        robot.root_body_index = lambda model: 0
+        scene = SimpleNamespace(model=None, entities={"robot": robot})
         linear = BodyLinearVelocity2(
             "robot", ("base", "foot"), weight=2.0, axis=(0.0, 0.0, 1.0), frame="body"
         )._initialize(scene)
@@ -380,6 +379,28 @@ class RewardRangeTests(unittest.TestCase):
             BodyAngularVelocity2("robot", "base", 1.0, axis=(0.0, 0.0, 0.0)).range,
             (0.0, 0.0),
         )
+
+    def test_yaw_velocity_uses_the_entity_root(self):
+        robot = RobotEntity(
+            joint_names=(), joint_q_indices=None, joint_qd_indices=None, joint_target_indices=None, root_q_indices=None,
+            default_position=None,
+            body_names=("robot/base", "robot/foot"),
+            body_indices=torch.zeros(1, 2, dtype=torch.long),
+        )
+        robot.root_body_index = lambda model: 0
+        scene = SimpleNamespace(model=None, entities={"robot": robot})
+        term = BodyLinearVelocity("robot", "foot", frame="yaw")._initialize(scene)
+        twist = torch.zeros(1, 2, 6)
+        twist[:, 1, :3] = torch.tensor([1.0, 0.0, 0.5])
+        pose = torch.zeros(1, 2, 7)
+        pose[..., 6] = 1.0
+        half = 2 ** -0.5
+        pose[:, 0, 5] = half
+        pose[:, 0, 6] = half
+        pose[:, 1, 3] = 1.0
+        pose[:, 1, 6] = 0.0
+        physical = TensorDict({"robot": {"body_twist_w": twist, "body_pose_w": pose}}, [1])
+        torch.testing.assert_close(term(physical, None), torch.tensor([[[0.0, -1.0, 0.5]]]))
 
     def test_penalty_ranges_follow_weight_sign(self):
         for penalty in (ActionRate, JointAcc2, JointEnergy1, JointVel2, JointDeviation2):

@@ -25,6 +25,18 @@ if TYPE_CHECKING:
 _ENDING_FIELDS = ("reward", "terminated", "truncated", "done", "termination_terms", "truncation_terms")
 
 
+def learner_reset(policy: "TrainingLearner | None", carry: TensorDict) -> TensorDict:
+    """Initialize learner-owned carry fields on an environment reset observation.
+
+    A learner that carries its own state across steps, such as a recurrent
+    module, implements ``reset(carry)`` and fills that state for every world.
+    Callers apply the result to the worlds they reset. Fields a learner does not
+    claim are zeroed for reset worlds instead.
+    """
+    hook = getattr(policy, "reset", None)
+    return carry if hook is None else hook(carry)
+
+
 def collect_rollout(
     env: "StatefulEnvironment",
     policy: TrainingLearner,
@@ -57,7 +69,7 @@ def collect_rollout(
         carry = successor.exclude(*_ENDING_FIELDS)
         finished = successor["done"].squeeze(-1).nonzero(as_tuple=True)[0]
         if finished.numel():
-            reset = env.reset(finished)
+            reset = learner_reset(policy, env.reset(finished))
             carry = carry.clone()
             for key in carry.keys():
                 if key in reset:

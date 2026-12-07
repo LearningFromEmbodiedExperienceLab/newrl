@@ -5,6 +5,7 @@ from time import monotonic, perf_counter, sleep
 
 import torch
 
+from newrl.algos.rollout import learner_reset
 from newrl.commands.playback import PlaybackConfig, build_playback
 from newrl.projects import load_projects
 from newrl.utils.status import StatusBoard, playback_rows, quiet_simulator_logs, viewer_url
@@ -58,7 +59,7 @@ def play_timeline(cfg: TimelinePlayConfig) -> None:
         task_playback = TaskVisualizationPlayback(env, viewer) if cfg.viewer.task_visualizations else None
         viewer.set_model(env.model)
         viewer.set_world_offsets((0.0, 0.0, 0.0))
-        carry = env.reset()
+        carry = learner_reset(policy, env.reset())
         tick = 0
         resets = 0
         last = None
@@ -101,7 +102,7 @@ def play_timeline(cfg: TimelinePlayConfig) -> None:
                 if requested is not None:
                     last = "viewer"
                     resets += requested.numel()
-                    carry = env.reset(requested)
+                    carry = learner_reset(policy, env.reset(requested))
                     publish(tick, carry, jump=True, episode_split=True)
                     show(force=True)
                 viewer.camera_previews.sample()
@@ -134,7 +135,7 @@ def play_timeline(cfg: TimelinePlayConfig) -> None:
                     last = f"{last}, viewer" if reasons else "viewer"
                 resets += finished.numel()
                 publish(tick, None)
-                carry = env.reset(finished)
+                carry = learner_reset(policy, env.reset(finished))
                 publish(tick, carry, jump=True, episode_split=True)
                 show(force=True)
             else:

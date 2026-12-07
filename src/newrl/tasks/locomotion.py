@@ -11,7 +11,7 @@ from newrl.configs import EnvironmentConfig
 from newrl.mdp.actions import ActionConfig, JointPosition, JointVelocity
 from newrl.mdp.base import ObservationGroup, RewardGroup
 from newrl.mdp.episode_ends import HeightTermination, IllegalContact, TiltTermination, Timeout
-from newrl.mdp.observations import BodyAngularVelocity, BodyHeight, BodyLinearVelocity, ContactObservation, HeightMapObservation, ProjectedGravity, velocity_command
+from newrl.mdp.observations import BodyAngularVelocity, BodyHeight, BodyLinearVelocity, ContactObservation, HeightMapObservation, velocity_command
 from newrl.mdp.rewards import (
     ActionRate,
     BodyAngularVelocity2,
@@ -35,7 +35,7 @@ from newrl.solver_adapters import MujocoSimConfig
 from newrl.terrains import PlaneTerrainConfig
 from newrl.terrains.presets import rough_hard
 from newrl.utils.config import cs
-from .common import base_privileged, g1_actions, proprioception
+from .common import g1_actions, proprioception
 
 
 def _velocity_task(
@@ -43,8 +43,11 @@ def _velocity_task(
     base: str, feet: str, calves: str | None, history: int,
     contact_observation: bool, foot_slip_weight: float | None,
 ) -> EnvironmentConfig:
-    privileged = base_privileged(base)
-    privileged["feet_lin_vel_w"] = BodyLinearVelocity("robot", feet)
+    privileged = {
+        "root_lin_vel_b": BodyLinearVelocity("robot", base, frame="body"),
+        "root_height": BodyHeight("robot", base),
+        "feet_lin_vel_yaw": BodyLinearVelocity("robot", feet, frame="yaw"),
+    }
     if contact_observation:
         privileged["feet_loaded"] = ContactObservation("feet_ground")
     regularization = {
@@ -77,7 +80,7 @@ def _velocity_task(
             }),
             "regularization": RewardGroup(regularization),
         },
-        terminations={"tilt": TiltTermination(ProjectedGravity("robot", base))},
+        terminations={"tilt": TiltTermination("robot", base)},
         truncations={"timeout": Timeout(1000)},
     )
     return EnvironmentConfig(

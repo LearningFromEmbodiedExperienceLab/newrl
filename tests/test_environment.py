@@ -629,6 +629,7 @@ class EnvironmentTests(unittest.TestCase):
                           output_physical_fields=(
                         ("feet_ground", "force_w"),
                         ("feet_ground", "loaded"),
+                        ("robot", "body_twist_w"),
                     ))
                 env = StatelessEnvironment(cfg)
                 sim, mdp, first = env.reset()
@@ -644,7 +645,11 @@ class EnvironmentTests(unittest.TestCase):
                 self.assertTrue((force[..., 2][loaded] > 0).all())
                 privileged = transition["observation", "privileged"]
                 torch.testing.assert_close(privileged[:, -4:], loaded.float())
-                feet_xy = privileged[:, -16:-4].reshape(2, 4, 3)[..., :2]
+                slip = dict(env.mdp.rewards["regularization"].terms)["foot_slip"]
+                twist = transition["physical_state", "robot", "body_twist_w"].index_select(
+                    -2, slip._velocity._indices
+                )
+                feet_xy = twist[..., :2]
                 torch.testing.assert_close(
                     _reward_term(env, transition, "regularization", "foot_slip"),
                     -0.5 * (feet_xy.square().sum(-1) * loaded).sum(-1, keepdim=True),
