@@ -1,5 +1,6 @@
 """CPU regression tests for MDP terms."""
 
+import math
 import unittest
 from types import SimpleNamespace
 
@@ -576,6 +577,27 @@ class RewardRangeTests(unittest.TestCase):
         world = pose[:, None, :3] + yaw_rotate(pose[:, None, 3].expand(2, 3), local)
         torch.testing.assert_close(points_to_anchor(world, state), local, atol=1e-5, rtol=1e-5)
 
+    def test_track_velocity_auto_scale_peaks_at_standstill(self):
+        robot = RobotEntity(
+            joint_names=(), joint_q_indices=None, joint_qd_indices=None, joint_target_indices=None,
+            root_q_indices=None, default_position=None,
+            body_names=("robot/base",),
+            body_indices=torch.zeros(1, 1, dtype=torch.long),
+        )
+        scene = SimpleNamespace(model=None, entities={"robot": robot})
+        term = TrackVelocity(
+            BodyLinearVelocity("robot", "base"), slice(0, 2), weight=2.0, sigma=0.5, auto_scale=True,
+        )._initialize(scene)
+        physical = TensorDict({"robot": {"body_twist_w": torch.zeros(2, 1, 6)}}, [2])
+        command = TensorDict(
+            {"velocity_command": torch.tensor([[1.0, 0.0, 0.0], [0.1, 0.0, 0.0]])}, [2],
+        )
+        # cmd=1: √2 > 0.5, σ²=2, e²=1 → 2 exp(-1/2). cmd=0.1: floor σ=0.5, e²=0.01 → 2 exp(-0.04).
+        torch.testing.assert_close(
+            term(physical, command),
+            torch.tensor([[2.0 * math.exp(-0.5)], [2.0 * math.exp(-0.04)]]),
+        )
+
     def test_penalty_ranges_follow_weight_sign(self):
         for penalty in (ActionRate, JointAcc2, JointEnergy1, JointVel2, JointDeviation2):
             self.assertEqual(penalty(weight=2.0).range, (-float("inf"), 0.0))
@@ -588,6 +610,7 @@ class RewardRangeTests(unittest.TestCase):
         velocity = BodyLinearVelocity("robot", "base")
         self.assertEqual(TrackVelocity(velocity, slice(2), 0.5, 1.0).range, (0.0, 0.5))
         self.assertEqual(TrackVelocity(velocity, slice(2), -0.5, 1.0).range, (-0.5, 0.0))
+        self.assertEqual(TrackVelocity(velocity, slice(2), 0.5, 1.0, auto_scale=True).range, (0.0, 0.5))
         scene = SimpleNamespace(
             resolve_physical_fields=lambda _: None,
             sensors={"feet": SimpleNamespace(body_ids=torch.zeros(2, 4))},

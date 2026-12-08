@@ -20,12 +20,22 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class TrackVelocity:
-    """Exponentially reward matching a command component in the yaw frame."""
+    """Exponentially reward matching a command component in the yaw frame.
+
+    ``exp(-‖v - cmd‖² / σ²)`` saturates for large error, so a standing robot
+    can get almost no gradient. ``auto_scale`` raises σ to √2 ‖cmd‖ so the
+    steepest slope sits at the standstill error, never below the configured σ.
+    """
 
     velocity: BodyLinearVelocity | BodyAngularVelocity
     components: slice
     weight: float
     sigma: float
+    auto_scale: bool = False
+
+    def __post_init__(self) -> None:
+        if not isfinite(self.sigma) or self.sigma <= 0:
+            raise ValueError("TrackVelocity sigma must be finite and positive")
 
     @property
     def range(self) -> tuple[float, float]:
@@ -42,7 +52,10 @@ class TrackVelocity:
         measured = self.velocity(physical_state, mdp_state)[:, 0, self.components]
         target = mdp_state["velocity_command"][:, self.components]
         squared_error = (measured - target).square().sum(dim=-1, keepdim=True)
-        return self.weight * (-squared_error / self.sigma**2).exp()
+        sigma2 = self.sigma**2
+        if self.auto_scale:
+            sigma2 = (2.0 * target.square().sum(dim=-1, keepdim=True)).clamp_min(sigma2)
+        return self.weight * (-squared_error / sigma2).exp()
 
 
 @dataclass(frozen=True)
