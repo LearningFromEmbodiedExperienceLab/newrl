@@ -113,6 +113,8 @@ class EpisodeStats:
         for index, (name, group) in enumerate(groups.items()):
             values[f"return/{name}"] = completed_returns[:, index].sum()
             values[f"terms/{name}"] = group.sum(0)
+        for name, value in successor.get("metrics", {}).items():
+            values[f"metrics/{name}"] = value.sum()
         for kind in ("termination", "truncation"):
             for name, flag in successor.get(f"{kind}_terms", {}).items():
                 values[f"{kind}/{name}"] = (flag & done).sum()
@@ -140,6 +142,9 @@ class EpisodeStats:
             for key, value in totals.items():
                 if key.startswith(("termination/", "truncation/")):
                     metrics[f"train/{key}"] = value / completed
+        for key, value in totals.items():
+            if key.startswith("metrics/"):
+                metrics[f"train/{key}"] = value / frames
         for name, group in reward_groups.items():
             for term, value in zip(group.keys, totals[f"terms/{name}"], strict=True):
                 metrics[f"train/reward_terms/{name}/{term}"] = value / frames

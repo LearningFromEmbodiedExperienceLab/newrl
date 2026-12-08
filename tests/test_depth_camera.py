@@ -13,6 +13,7 @@ from newrl.mdp.base import ObservationGroup
 from newrl.mdp.observations import DepthCameraObservation
 from newrl.sensors import DepthCameraConfig
 from newrl.sensors.camera import camera_refresh_mask
+from tests.helpers import assert_sensor_refresh_cycle, zero_action
 
 
 class CameraClockTests(unittest.TestCase):
@@ -47,29 +48,11 @@ class DepthCameraTests(unittest.TestCase):
             {"front": DepthCameraObservation("front")}
         )
         env = StatelessEnvironment(config)
-        action = torch.zeros((2, env.action_dim), device=env.device)
-        inputs = TensorDict({"action": action}, batch_size=[2])
-        sim, mdp, initial = env.reset()
         depth_key = ("physical_state", "front", "depth")
-        self.assertEqual(sim["front:depth"].dtype, torch.float16)
+        initial = assert_sensor_refresh_cycle(self, env, depth_key, zero_action(env))
         self.assertEqual(initial[depth_key].dtype, torch.float16)
         self.assertEqual(initial["observation", "depth"].dtype, torch.float16)
         self.assertTrue(initial["physical_state", "front", "valid"].all().item())
+        # The short-range camera sees nothing within its depth limit.
         self.assertFalse(initial["physical_state", "short_range", "valid"].any().item())
         self.assertFalse(initial["physical_state", "short_range", "depth"].any().item())
-
-        for _ in range(2):
-            sim, mdp, held = env.step(sim, mdp, inputs)
-            torch.testing.assert_close(held[depth_key], initial[depth_key], atol=0, rtol=0)
-
-        indices = torch.tensor([0], device=env.device)
-        sim, mdp, partial = env.reset(sim, mdp, env_ids=indices)
-        torch.testing.assert_close(partial[depth_key][1], held[depth_key][1], atol=0, rtol=0)
-
-        later_sim, later_mdp, refreshed = env.step(sim, mdp, inputs)
-        torch.testing.assert_close(refreshed[depth_key][0], partial[depth_key][0], atol=0, rtol=0)
-        self.assertFalse(torch.equal(refreshed[depth_key][1], held[depth_key][1]))
-
-        env.step(later_sim, later_mdp, inputs)
-        _, _, replayed = env.step(sim, mdp, inputs)
-        torch.testing.assert_close(replayed[depth_key], refreshed[depth_key], atol=0, rtol=0)

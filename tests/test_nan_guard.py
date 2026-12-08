@@ -104,14 +104,15 @@ class NaNGuardTests(unittest.TestCase):
 
         env = StatefulEnvironment(replace(AS2WLocoFlat(), num_envs=2, graph_capture=False))
         env.reset()
-        mdp_step = env.mdp.step
+        # The environment binds the MDP step once, so patch what it actually calls.
+        mdp_step = env._mdp_transition
 
         def corrupt(*args):
             state, result = mdp_step(*args)
             result["observation", "proprio"][0, 0] = math.inf
             return state, result
 
-        object.__setattr__(env.mdp, "step", corrupt)
+        env._mdp_transition = corrupt
         with self.assertRaisesRegex(NonFiniteError, r"next/observation/proprio: 1 rows \[0\][\s\S]*max \|action\|"):
             env.step_(TensorDict({"action": torch.zeros(2, env.action_dim, device=env.device)}, [2]))["next"]
 

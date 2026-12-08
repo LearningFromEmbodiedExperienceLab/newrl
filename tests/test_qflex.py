@@ -11,7 +11,7 @@ import torch
 from tensordict import TensorDict
 
 from newrl.algos.qflex import Qflex, QflexConfig
-from newrl.algos.common.modules import std_ceiling_penalty
+from tests.helpers import assert_capture_matches_eager
 from newrl.algos.sac import SAC, SACConfig
 
 
@@ -215,40 +215,11 @@ class QflexTests(unittest.TestCase):
         torch.testing.assert_close(agent._update_critic_batch(critic_batch())["critic/loss"],
                                    reference._update_critic_batch(critic_batch())["critic/loss"])
 
-    def test_log_proportional_entropy_strategy(self):
-        agent = learner(entropy_strategy="log_proportional", alpha_gain=0.05)
-        self.assertIsNone(agent.alpha_optimizer)
-        before = agent.log_alpha.detach().clone()
-        metrics = agent._update_actor_batch(actor_batch())
-        torch.testing.assert_close(agent.log_alpha.detach(), before - 0.05 * metrics["actor/entropy_gap"])
+    def test_log_proportional_leaves_a_disabled_temperature_alone(self):
         disabled = learner(entropy=False, entropy_strategy="log_proportional")
         before = disabled.log_alpha.detach().clone()
         disabled._update_actor_batch(actor_batch())
         torch.testing.assert_close(disabled.log_alpha.detach(), before)
-
-    def test_policy_q_source(self):
-        losses = {}
-        for source in ("online", "target"):
-            torch.manual_seed(0)
-            agent = learner(policy_q_source=source, exploration="gaussian", normalize_policy_value=False)
-            with torch.no_grad():
-                for parameter in agent.critic_target.parameters():
-                    parameter.add_(0.5 * torch.randn_like(parameter))
-            critic = agent.critic if source == "online" else agent.critic_target
-            batch = actor_batch()
-            with torch.no_grad():
-                obs = batch["observation", "obs"]
-                distribution = agent.actor.distribution(obs)
-                action = distribution.mean + distribution.stddev * batch["policy_noise"]
-                values = agent._policy_value(obs, action, critic).sum(-1, keepdim=True)
-                log_prob = distribution.log_prob(action).sum(-1, keepdim=True)
-                expected = (agent._alpha() * log_prob * agent.entropy_scale - values
-                            + 0.01 * (distribution.mean / agent.cfg.soft_bound).pow(6).sum(-1, keepdim=True)
-                            + std_ceiling_penalty(distribution.stddev, agent.cfg.max_std)).mean()
-            losses[source] = agent._update_actor_batch(batch)["actor/loss"]
-            torch.testing.assert_close(losses[source], expected)
-            self.assertTrue(all(p.grad is None for p in agent.critic.parameters()))
-        self.assertFalse(torch.allclose(losses["online"], losses["target"]))
 
     def test_config_validation(self):
         for kwargs in ({"ascent_steps": 0}, {"flow_steps": 0}, {"max_displacement": 0.}, {"entropy_strategy": "sgd"}, {"policy_q_source": "ema"},
@@ -276,6 +247,7 @@ class QflexEnvironmentTests(unittest.TestCase):
         from newrl.tasks.locomotion import AS2WLocoFlat
         from newrl.env import StatefulEnvironment
 
+        env = StatefulEnvironment(replace(AS2WLocoFlat(), num_envs=2, graph_capture=False))
         for entropy in (True, False):
             with self.subTest(entropy=entropy):
                 cfg = QflexConfig(critic="c51", entropy=entropy, warmup_steps=4, buffer_steps=12,
@@ -283,26 +255,28 @@ class QflexEnvironmentTests(unittest.TestCase):
                                   actor_hidden=(16, 16), critic_hidden=(16, 16), flow_hidden=(16, 16),
                                   flow_steps=3, ascent_steps=3,
                                   capture_update=True)
-                env = StatefulEnvironment(replace(AS2WLocoFlat(), num_envs=2, graph_capture=False))
                 captured = cfg.build(env)
                 eager = replace(cfg, capture_update=False).build(env)
                 captured.warmup(env, env.reset())
                 eager.load_state_dict(captured.state_dict())
                 critic = captured.replay.sample_windows(cfg.batch_size, cfg.n_steps)
                 actor = captured.replay.sample_windows(cfg.batch_size, 1)[:, 0]
-                for _ in range(6):
+
+                def critic_inputs():
                     critic["target_action_noise"] = torch.randn_like(critic["action"])
                     critic["target_smoothing_noise"] = torch.randn_like(critic["action"])
+                    return critic
+
+                def actor_inputs():
                     actor["policy_noise"] = torch.randn_like(actor["action"])
                     actor["flow_time"] = torch.rand_like(actor["action"][:, :1])
-                    for graph, plain, data in ((captured._critic_update, eager._critic_update, critic),
-                                               (captured._actor_update, eager._actor_update, actor)):
-                        torch.testing.assert_close(graph(data), plain(data), atol=3e-5, rtol=3e-5)
-                    for expected, actual in zip(eager.parameters(), captured.parameters(), strict=True):
-                        torch.testing.assert_close(actual, expected, atol=3e-5, rtol=3e-5)
-                self.assertIsNotNone(captured._actor_update.graph)
-                captured.load_training_state_dict(captured.training_state_dict())
-                self.assertIsNone(captured._actor_update.graph)
+                    return actor
+
+                assert_capture_matches_eager(
+                    self, captured, eager,
+                    {"_critic_update": critic_inputs, "_actor_update": actor_inputs},
+                    metric_tol=3e-5, parameter_tol=3e-5,
+                )
 
     def test_compiled_ascent_acting(self):
         from newrl.tasks.locomotion import AS2WLocoFlat

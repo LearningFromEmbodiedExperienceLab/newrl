@@ -12,12 +12,14 @@ from newrl.configs import EnvironmentConfig
 from newrl.mdp.actions import ActionConfig, JointPosition, JointVelocity
 from newrl.mdp.base import ObservationGroup, RewardGroup
 from newrl.mdp.episode_ends import HeightTermination, IllegalContact, TiltTermination, Timeout
+from newrl.mdp.metrics import BodyContactCount
 from newrl.mdp.observations import BodyAngularVelocity, BodyHeight, BodyLinearVelocity, ContactObservation, HeightMapObservation, velocity_command
 from newrl.mdp.rewards import (
     ActionRate,
     BodyAngularVelocity2,
     BodyLinearVelocity2,
     BodyUpright,
+    FeetAirTimeInRange,
     FeetAirTimeOnContact,
     FootSlip,
     JointDeviation2,
@@ -65,7 +67,8 @@ def _velocity_task(
         regularization["undesired_contact"] = UndesiredContact("calves_ground", weight=1.0)
         sensors["calves_ground"] = ContactSensorConfig("robot", calves)
     if foot_slip_weight is not None:
-        regularization["feet_air_time"] = FeetAirTimeOnContact(sensor="feet_ground", weight=0.2)
+        # regularization["feet_air_time"] = FeetAirTimeOnContact(sensor="feet_ground", weight=0.05)
+        regularization["feet_air_time"] = FeetAirTimeInRange(sensor="feet_ground", weight=0.05, threshold_min=0.2, threshold_max=0.5)
         regularization["foot_slip"] = FootSlip(sensor="feet_ground", weight=foot_slip_weight)
     regularization["survival"] = Survival(weight=1.0)
     mdp = VelocityMDP(
@@ -83,6 +86,7 @@ def _velocity_task(
             }),
             "regularization": RewardGroup(regularization),
         },
+        metrics={"feet_contact": BodyContactCount("feet_ground")},
         terminations={"tilt": TiltTermination("robot", base)},
         truncations={"timeout": Timeout(1000)},
     )
@@ -128,8 +132,8 @@ def SpotLocoFlat(*, history: int = 1, contact_observation: bool = False, foot_sl
     )
     # Spot is a large quadruped, so the period should be long enough.
     terms = dict(task.mdp.rewards["regularization"].terms)
-    terms["feet_air_time"] = replace(terms["feet_air_time"], threshold=0.9, threshold_max=1.0)
-    terms["soft_landing"] = SoftLanding("feet_ground", weight=0.01, threshold=50.0)
+    # terms["feet_air_time"] = replace(terms["feet_air_time"], weight=0.0, threshold=0.9, threshold_max=1.0)
+    terms["feet_air_time"] = FeetAirTimeInRange(sensor="feet_ground", weight=0.1, threshold_min=0.2, threshold_max=0.8)
     task.mdp.rewards["regularization"] = RewardGroup(terms)
     task.mdp.terminations["illegal_contact"] = IllegalContact("illegal_ground")
     return task
