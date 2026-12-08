@@ -187,9 +187,12 @@ first-contact event (`first_contact`) records any unloaded-to-loaded
 transition during the control step, including contact on the first substep
 after reset. `impact_force_w` is the unweighted sum of substep forces on
 those transitions, so stance load is omitted. `SoftLanding` penalizes the
-excess of that magnitude over a newton deadband. Air time
-accumulates while unloaded; the last completed duration is retained at
-touchdown. Contact pose follows Isaac Lab's current/last split.
+excess of that magnitude over a newton deadband. `track_air_time` follows Isaac
+Lab and times both phases: `current_air_time` accumulates while unloaded and
+`current_contact_time` while loaded, each resetting to zero in the other phase,
+so only one of the pair is ever running. `last_air_time` is committed at
+touchdown and `last_contact_time` at lift-off, holding the most recent
+completed swing and stance. Contact pose follows Isaac Lab's current/last split.
 `current_contact_pose_w` is the force-weighted midpoint of the stance in
 progress (updated every loaded substep). `last_contact_pose_w` is that pose
 committed on lift-off, so it is the previous stance point while the foot is
@@ -197,12 +200,32 @@ down. `*_valid` is false until that sample exists. These histories are
 checkpointed and cleared for selected worlds on reset. `LastContactPosition`
 reads the last (completed) translation in world, root-body, or yaw coordinates.
 
+### Gait rewards
+
+The locomotion presets keep every term that shapes the gait in a separate
+`gait` reward group, so its weights can be tuned without touching tracking or
+regularization. PPO sums the groups, so the split costs nothing.
+
 `FeetAirTimeInRange` (mjlab) rewards each foot whose current air time lies
 strictly between its configured thresholds. `FeetAirTimeOnContact` (Isaac Lab)
-credits ``min(last_air_time, threshold_max) - threshold`` on first contact.
+credits `min(last_air_time, threshold_max) - threshold` on first contact.
 The upper clamp stops a hovering foot from accumulating unbounded credit.
-Neither gates on the velocity command. The locomotion preset enables the
-Isaac Lab term with air-time and first-contact tracking.
+Neither gates on the velocity command. The locomotion preset enables the mjlab
+term with air-time and first-contact tracking.
+
+`FeetDutyCycle` pays each foot the time spent in its current phase and nothing
+once that time passes half of `cycle_time`, so swings and stances converge on
+the same duration without a prescribed phase offset between feet. While no
+motion is commanded and the base is slower than `velocity_threshold`, it
+rewards stance time minus swing time instead, clipped to the same half cycle,
+which holds a stand rather than a march in place. `FeetTimingVariance`
+penalizes the spread of the last completed swing and stance across feet,
+clipped at `cap`, which is what makes the duty cycle agree between legs.
+`FootClearance` rewards each foot for reaching `target_height`, weighting the
+squared height error by `tanh(speed_scale * horizontal speed)` so a planted
+foot is excused. It reads absolute height, so it assumes level ground.
+
+`SpotLocoFlat` enables all three on a 0.6 s cycle.
 
 ## Randomization and wheeled robots
 

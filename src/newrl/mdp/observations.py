@@ -519,6 +519,8 @@ class ContactObservation:
         "impact_force_w",
         "current_air_time",
         "last_air_time",
+        "current_contact_time",
+        "last_contact_time",
         "current_contact_pose_w",
         "current_contact_pose_valid",
         "last_contact_pose_w",

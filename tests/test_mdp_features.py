@@ -17,6 +17,7 @@ from newrl.mdp.rewards import (
     BodyAngularVelocity2,
     BodyLinearVelocity2,
     BodyUpright,
+    RaibertHeuristic,
     SoftLanding,
     FeetAirTimeInRange,
     FeetAirTimeOnContact,
@@ -464,6 +465,40 @@ class RewardRangeTests(unittest.TestCase):
         pose[:, 1, 6] = 0.0
         physical = TensorDict({"robot": {"body_twist_w": twist, "body_pose_w": pose}}, [1])
         torch.testing.assert_close(term(physical, None), torch.tensor([[[0.0, -1.0, 0.5]]]))
+
+    def test_raibert_target_leads_the_neutral_point_by_half_a_stance(self):
+        neutral = torch.tensor([[0.4, 0.2], [-0.4, -0.2]])
+        term = RaibertHeuristic(
+            "feet", weight=2.0, stance_time=0.5, _root=0, _indices=torch.tensor([1, 2]),
+            _nominal=neutral,
+        )
+        self.assertEqual(term.range, (-float("inf"), 0.0))
+        # Root yaw is +90°, so a yaw-frame offset (x, y) is world (-y, x).
+        half = 2 ** -0.5
+        pose = torch.zeros(1, 3, 7)
+        pose[:, 0, 5] = half
+        pose[:, 0, 6] = half
+        # Commanded vx = 1 shifts both feet forward by stance_time/2 * vx = 0.25.
+        target = neutral + torch.tensor([0.25, 0.0])
+        world = torch.stack((-target[:, 1], target[:, 0], torch.zeros(2)), dim=-1)
+        pose[:, 1:, :3] = world
+        physical = TensorDict({"robot": {"body_pose_w": pose}}, [1])
+        command = TensorDict({"velocity_command": torch.tensor([[1.0, 0.0, 0.0]])}, [1])
+        torch.testing.assert_close(term(physical, command), torch.zeros(1, 1), atol=1e-5, rtol=1e-5)
+        # Feet left at the neutral point pay the squared lead, twice, times the weight.
+        neutral_world = torch.stack((-neutral[:, 1], neutral[:, 0], torch.zeros(2)), dim=-1)
+        pose[:, 1:, :3] = neutral_world
+        torch.testing.assert_close(term(physical, command), torch.tensor([[-0.25]]))
+        # A positive yaw rate swings the target by ω × p_nom over half a stance.
+        yaw_rate = torch.tensor([[0.0, 0.0, 2.0]])
+        lead = 0.25 * torch.stack((-2.0 * neutral[:, 1], 2.0 * neutral[:, 0]), dim=-1)
+        turned = neutral + lead
+        turned_world = torch.stack((-turned[:, 1], turned[:, 0], torch.zeros(2)), dim=-1)
+        pose[:, 1:, :3] = turned_world
+        command = TensorDict({"velocity_command": yaw_rate}, [1])
+        torch.testing.assert_close(term(physical, command), torch.zeros(1, 1), atol=1e-5, rtol=1e-5)
+        with self.assertRaisesRegex(ValueError, "stance_time"):
+            RaibertHeuristic("feet", weight=1.0, stance_time=0.0)
 
     def test_anchor_velocity_uses_the_anchor_heading(self):
         robot = RobotEntity(

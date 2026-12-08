@@ -75,6 +75,8 @@ def _update_contact_history(
     impact_force: wp.array[wp.vec3],
     current_air: wp.array[wp.float32],
     last_air: wp.array[wp.float32],
+    current_contact: wp.array[wp.float32],
+    last_contact: wp.array[wp.float32],
     current_pose: wp.array[wp.transform],
     current_valid: wp.array[wp.bool],
     last_pose: wp.array[wp.transform],
@@ -89,6 +91,8 @@ def _update_contact_history(
         impact_force[i] += force[i]
         if track_air:
             last_air[i] = current_air[i]
+    if liftoff and track_air:
+        last_contact[i] = current_contact[i]
     if track_pose:
         if loaded:
             weighted = wp.vec3(0.0)
@@ -108,8 +112,10 @@ def _update_contact_history(
     if track_air:
         if loaded:
             current_air[i] = 0.0
+            current_contact[i] += dt
         else:
             current_air[i] += dt
+            current_contact[i] = 0.0
     previous[i] = loaded
 
 
@@ -131,6 +137,12 @@ class ContactSensor(Sensor):
       transitions only. Stance substeps are omitted, so this is the landing
       impulse rather than ``force_w`` gated by ``first_contact``.
 
+    ``track_air_time`` publishes ``current_air_time`` and
+    ``current_contact_time``, the time since the last transition, plus
+    ``last_air_time`` and ``last_contact_time``, the duration of the most
+    recently completed swing and stance. Each pair holds a single phase: the
+    current time of the phase a foot is not in stays at zero.
+
     Contact pose (when ``track_contact_pose``): Isaac-style current vs last.
     ``current_contact_pose_w`` is the force-weighted midpoint of this stance
     (refreshed every loaded substep). ``last_contact_pose_w`` is that pose
@@ -147,7 +159,10 @@ class ContactSensor(Sensor):
         if self.track_history:
             result.extend(("first_contact", "impact_force_w"))
         if self.config.track_air_time:
-            result.extend(("current_air_time", "last_air_time"))
+            result.extend((
+                "current_air_time", "last_air_time",
+                "current_contact_time", "last_contact_time",
+            ))
         if self.config.track_contact_pose:
             result.extend((
                 "current_contact_pose_w", "current_contact_pose_valid",
@@ -215,6 +230,8 @@ class ContactSensor(Sensor):
                 ("impact_force_w", wp.vec3),
                 ("current_air_time", wp.float32),
                 ("last_air_time", wp.float32),
+                ("current_contact_time", wp.float32),
+                ("last_contact_time", wp.float32),
                 ("current_contact_pose_w", wp.transform),
                 ("current_contact_pose_valid", wp.bool),
                 ("last_contact_pose_w", wp.transform),

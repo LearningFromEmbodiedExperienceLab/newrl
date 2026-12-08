@@ -285,8 +285,8 @@ next/
   `impact_force_w` is the unweighted force on those transition substeps only.
   Reset clears selected sensor rows. Stateless checkpoints preserve reduced
   forces for unselected worlds without storing raw contact rows.
-  Optional first-contact, air-time, and touchdown-pose tracking samples
-  every physics substep. Sensor history and control-step events are part of
+  Optional first-contact, air-and-contact-time, and touchdown-pose tracking
+  samples every physics substep. Sensor history and control-step events are part of
   the simulator checkpoint and are reset only for selected worlds.
 
 ## Validation and benchmarking

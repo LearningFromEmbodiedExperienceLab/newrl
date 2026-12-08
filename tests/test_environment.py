@@ -497,7 +497,7 @@ class EnvironmentTests(unittest.TestCase):
                     batch_size=[2],
                 )
                 seen = torch.zeros((2, 4), dtype=torch.bool, device=env.device)
-                term = dict(env.mdp.rewards["regularization"].terms)["feet_air_time"]
+                term = dict(env.mdp.rewards["gait"].terms)["feet_air_time"]
                 for _ in range(30):
                     sim, mdp, transition = env.step(sim, mdp, inputs)
                     actual = stateful.step_(inputs)["next"]
@@ -508,7 +508,7 @@ class EnvironmentTests(unittest.TestCase):
                     expected_reward = term.weight * in_range.sum(-1, keepdim=True)
                     torch.testing.assert_close(
                         _reward_term(
-                            env, transition, "regularization", "feet_air_time"
+                            env, transition, "gait", "feet_air_time"
                         ),
                         expected_reward.float(),
                     )
@@ -650,13 +650,13 @@ class EnvironmentTests(unittest.TestCase):
                 self.assertTrue((force[..., 2][loaded] > 0).all())
                 privileged = transition["observation", "privileged"]
                 torch.testing.assert_close(privileged[:, -4:], loaded.float())
-                slip = dict(env.mdp.rewards["regularization"].terms)["foot_slip"]
+                slip = dict(env.mdp.rewards["gait"].terms)["foot_slip"]
                 twist = transition["physical_state", "robot", "body_twist_w"].index_select(
                     -2, slip._velocity._indices
                 )
                 feet_xy = twist[..., :2]
                 torch.testing.assert_close(
-                    _reward_term(env, transition, "regularization", "foot_slip"),
+                    _reward_term(env, transition, "gait", "foot_slip"),
                     -0.5 * (feet_xy.square().sum(-1) * loaded).sum(-1, keepdim=True),
                 )
                 next_sim, next_mdp, expected = env.step(sim, mdp, inputs)
