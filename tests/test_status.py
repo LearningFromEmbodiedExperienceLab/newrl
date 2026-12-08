@@ -69,6 +69,13 @@ class StatusBoardTests(unittest.TestCase):
         )
         self.assertIn("episodes 2   reward/step 1.250", rows)
         self.assertIn("return 12.50   length 10.0 steps   terminated 50%", rows)
+        rows = playback_rows(
+            name="Anymal", worlds=4, step=12, time_s=0.24,
+            paused=False, resets=2, last=None, url=None,
+            episode_metrics={"train/episodes": 2, "train/return": 12.5, "train/episode_len": 10,
+                             "train/termination_rate": 0.5, "train/falls_per_1000_steps": 0.25},
+        )
+        self.assertIn("falls 0.25 per 1000 steps", rows)
         self.assertEqual(
             viewer_url(SimpleNamespace(server=SimpleNamespace(server_port=9))),
             "http://127.0.0.1:9",

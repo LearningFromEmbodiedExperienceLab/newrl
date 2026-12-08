@@ -23,7 +23,6 @@ class TimelinePlayConfig(PlaybackConfig):
     history_mib: int = 256
 
     def __post_init__(self) -> None:
-        super().__post_init__()
         if not isinstance(self.viewer, BrowserViewerConfig):
             raise ValueError("Timeline playback requires viewer=browser")
         if self.history_frames < 2 or self.history_mib < 1:

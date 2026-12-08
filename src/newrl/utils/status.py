@@ -107,6 +107,8 @@ def playback_rows(
                 f"   length {episode_metrics['train/episode_len']:.1f} steps"
                 f"   terminated {episode_metrics['train/termination_rate']:.0%}"
             )
+        if "train/falls_per_1000_steps" in episode_metrics:
+            rows.append(f"falls {episode_metrics['train/falls_per_1000_steps']:.2f} per 1000 steps")
     if url:
         rows.append(f"viewer  {url}")
     return rows
