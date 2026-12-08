@@ -1,6 +1,7 @@
 """Uniform categorical value supports with anchored or adaptive ends."""
 
 import math
+from typing import override
 from collections.abc import Sequence
 
 import torch
@@ -66,6 +67,7 @@ class ValueSupport(nn.Module):
         width = self.core[:, 1:] - self.core[:, :1]
         return self.core + self.margin * width * self.outward
 
+    @override
     def forward(self) -> torch.Tensor:
         """Atom locations ``[heads, atoms]``."""
         edges = self.edges()

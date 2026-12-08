@@ -17,6 +17,7 @@ from newrl.tasks.hiking import AnymalHikingTrack
 from newrl.env import StatefulEnvironment, StatelessEnvironment
 from newrl.terrains import HikingTrackTerrainConfig, merge_meshes
 from newrl.utils.config import dump, load, resolve
+from tests.helpers import assert_sensor_refresh_cycle, zero_action
 
 
 class HikingTrackTests(unittest.TestCase):
@@ -347,23 +348,6 @@ class HikingTrackTests(unittest.TestCase):
         cfg.sensors["trail_scan"] = replace(cfg.sensors["trail_scan"], update_every=3, rows=3, cols=3)
         cfg.mdp = replace(cfg.mdp, spawn_index=0)
         env = StatelessEnvironment(cfg)
-        action = TensorDict({"action": torch.zeros((2, env.action_dim), device=env.device)}, [2])
-        sim, mdp, initial = env.reset()
         height_key = ("physical_state", "trail_scan", "height")
+        initial = assert_sensor_refresh_cycle(self, env, height_key, zero_action(env))
         self.assertTrue(initial[height_key].isfinite().all())
-
-        for _ in range(2):
-            sim, mdp, held = env.step(sim, mdp, action)
-            torch.testing.assert_close(held[height_key], initial[height_key], atol=0, rtol=0)
-
-        indices = torch.tensor([0], device=env.device)
-        sim, mdp, partial = env.reset(sim, mdp, env_ids=indices)
-        torch.testing.assert_close(partial[height_key][1], held[height_key][1], atol=0, rtol=0)
-
-        later_sim, later_mdp, refreshed = env.step(sim, mdp, action)
-        torch.testing.assert_close(refreshed[height_key][0], partial[height_key][0], atol=0, rtol=0)
-        self.assertFalse(torch.equal(refreshed[height_key][1], held[height_key][1]))
-
-        env.step(later_sim, later_mdp, action)
-        _, _, replayed = env.step(sim, mdp, action)
-        torch.testing.assert_close(replayed[height_key], refreshed[height_key], atol=0, rtol=0)

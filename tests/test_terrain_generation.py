@@ -185,28 +185,23 @@ class GeneratedTerrainTests(unittest.TestCase):
         self.assertAlmostEqual(lerp_param((0.05, 0.15), 1.0), 0.15)
         self.assertAlmostEqual(lerp_param((0.05, 0.15), 0.5), 0.10)
 
-    def test_curriculum_stairs_heights_increase_along_rows(self):
-        terrain = GeneratedTerrainConfig(
-            tiles={"stairs": BoxStairs(step_height=(0.05, 0.15), step_width=0.4)},
-            rows=4,
-            border_width=0.0,
-        )
-        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
-        heights = [anchor[2] for anchor in terrain.build(builder).spawn_locations]
+    def test_stairs_step_height_follows_difficulty_only_when_it_is_a_range(self):
+        def spawn_heights(step_height, rows):
+            terrain = GeneratedTerrainConfig(
+                tiles={"stairs": BoxStairs(step_height=step_height, step_width=0.4)},
+                rows=rows,
+                border_width=0.0,
+            )
+            builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+            return [anchor[2] for anchor in terrain.build(builder).spawn_locations]
+
+        heights = spawn_heights((0.05, 0.15), 4)
         self.assertEqual(heights, sorted(heights))
         self.assertLess(heights[0], heights[-1])
         self.assertAlmostEqual(heights[0] / 0.05, heights[-1] / 0.15)
-
-    def test_scalar_step_height_ignores_difficulty(self):
-        terrain = GeneratedTerrainConfig(
-            tiles={"stairs": BoxStairs(step_height=0.1, step_width=0.4)},
-            rows=3,
-            border_width=0.0,
-        )
-        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
-        heights = [anchor[2] for anchor in terrain.build(builder).spawn_locations]
-        self.assertTrue(all(height == heights[0] for height in heights))
-        self.assertGreater(heights[0], 0.0)
+        scalar = spawn_heights(0.1, 3)
+        self.assertTrue(all(height == scalar[0] for height in scalar))
+        self.assertGreater(scalar[0], 0.0)
 
     def test_random_difficulty_varies_within_column_and_respects_seed(self):
         terrain = GeneratedTerrainConfig(

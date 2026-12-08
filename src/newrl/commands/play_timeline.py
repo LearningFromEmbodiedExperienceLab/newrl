@@ -48,7 +48,7 @@ def play_timeline(cfg: TimelinePlayConfig) -> None:
             checkpoint = (sim_state.cpu(), mdp_state.cpu(), carry.cpu())
         viewer.begin_frame(tick * env.control_dt, jump=jump)
         if task_playback is not None:
-            task_playback.update()
+            task_playback.update(jump=jump)
         viewer.log_state(env.state)
         viewer.end_frame(pace=False)
         timeline.append(

@@ -112,7 +112,7 @@ def play(cfg: PlayConfig) -> None:
                 return
             viewer.begin_frame(steps * env.control_dt, jump=jump)
             if task_playback is not None and (marker_step != steps or jump):
-                task_playback.update()
+                task_playback.update(jump=jump)
                 marker_step = steps
             viewer.log_state(env.state)
             if viser_playback is not None:

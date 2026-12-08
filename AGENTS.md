@@ -113,6 +113,7 @@ next/
     physical_state/<entity>/<field>
                                 optional true successor physical snapshot
     reward/<group>               reward for the action
+    metrics/<name>              diagnostic scalars, never trained on
     terminated                  terminal flag
     truncated                   truncation flag
     done                        terminated | truncated
@@ -212,6 +213,12 @@ next/
   per control step before observations. Reads never mutate history. Preserve
   partial-reset isolation and imagination gradients. Wrapping MDP-dependent,
   nested, or spatial history readers is unsupported.
+- Metric terms (`MDP.metrics`, [metrics.py](src/newrl/mdp/metrics.py)) are
+  diagnostics scored exactly where rewards are, so any reward term is also a
+  metric term and reports the same value. Nothing trains on them: learners keep
+  `("next", "metrics")` out of their storage, and the collector averages each
+  one per frame into `train/metrics/<name>`. `MDP.step(observe=False)` omits
+  them, so sampling planners do not pay for them.
 - Evaluate rewards against the command used to choose the action. Apply
   command changes after scoring and before building the next observation.
   The scene supplies projected gravity when requested by the physical read plan.

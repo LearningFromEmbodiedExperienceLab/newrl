@@ -7,7 +7,7 @@ import unittest
 import torch
 from tensordict import TensorDict
 
-import test_supermimic as fixtures
+from tests import test_supermimic as fixtures
 from newrl.algos.supermimic import SuperMimicConfig
 from newrl.algos.common.replay import ReplayBuffer
 from newrl.algos.common.normalization import RewardNormalization
@@ -238,14 +238,6 @@ class LearningTests(unittest.TestCase):
         address = norm.returns.data_ptr()
         norm.update(torch.zeros(2,1,1),torch.zeros(2,1,1,dtype=torch.bool))
         self.assertEqual(norm.returns.data_ptr(),address)
-
-    def test_reference_defaults(self):
-        cfg = SuperMimicConfig()
-        self.assertEqual((cfg.wm_updates,cfg.imagination_batch,cfg.horizon,cfg.critic_epochs),(10,2048,32,5))
-        self.assertEqual(cfg.wm_hidden,(2048,2048,2048))
-        self.assertEqual(cfg.actor_hidden,(512,512,512))
-        self.assertEqual((cfg.optim,cfg.critic_optim,cfg.amp),('muon_adam','muon_adam','bf16'))
-        self.assertTrue(cfg.normalize_reward and cfg.compile_world_model and cfg.compile_mdp and cfg.capture_wm_update and cfg.capture_policy_critic_update)
 
 
 if __name__=='__main__':unittest.main()

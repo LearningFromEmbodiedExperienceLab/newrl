@@ -261,7 +261,7 @@ class PPO(nn.Module):
             return self.critic(self.critic_extero.fuse(vector, observation))
 
         record_values(transition, evaluate)
-        self.rollout.add(transition.exclude("observation", "physical_state", ("next", "observation"), ("next", "physical_state"), ("next", "mdp_state")))
+        self.rollout.add(transition.exclude("observation", "physical_state", ("next", "observation"), ("next", "physical_state"), ("next", "mdp_state"), ("next", "metrics")))
 
     def train_op(self) -> dict[str, float]:
         if self.rollout is None or self.rollout.filled != self.rollout.capacity:

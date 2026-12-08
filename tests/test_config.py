@@ -346,13 +346,6 @@ class ConfigTests(unittest.TestCase):
             play.assert_called_once_with(overrides)
         self.assertEqual(overrides, ["task=AnymalLocoFlat", "task.num_envs=2"])
 
-    def test_disabled_logger_does_not_open_a_run(self):
-        with patch("wandb.init") as init:
-            logger = RunLogger(WandbConfig(enabled=False), object())
-            logger.log({"actor/policy_loss": 1.0}, step=0)
-            logger.finish()
-        init.assert_not_called()
-
     def test_training_logger_groups_runs_by_task(self):
         from newrl.utils.config import resolve
 

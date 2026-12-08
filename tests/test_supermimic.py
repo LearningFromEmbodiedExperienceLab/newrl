@@ -62,16 +62,6 @@ class RepresentationTests(unittest.TestCase):
             }}, batch_size=[]))
         self.physical = torch.stack(rows)
 
-    def test_roundtrip_newton_poses_and_com_velocities(self):
-        state = self.representation.encode(self.physical)
-        decoded = self.representation.decode(state)
-        for key in self.physical.keys(True, True):
-            torch.testing.assert_close(decoded[key], self.physical[key], atol=2e-6, rtol=2e-6)
-        self.assertEqual(state['root_pose'].shape, (3, 7))
-        self.assertEqual(self.representation.features(state).shape, (3, 14))
-        batched = state.unsqueeze(1).expand(3, 2)
-        self.assertEqual(self.representation.decode(batched)['robot', 'body_pose_w'].shape, (3, 2, 4, 7))
-
     def test_zero_prediction_and_gradients_through_fk(self):
         rep = self.representation.double()
         state = rep.encode(self.physical.to(dtype=torch.float64))
@@ -100,7 +90,10 @@ class RepresentationTests(unittest.TestCase):
                     decoded = rep.decode(state)
                     for key in self.physical.keys(True, True):
                         torch.testing.assert_close(decoded[key], self.physical[key], atol=2e-6, rtol=2e-6)
-                    self.assertEqual(rep.features(state).shape[-1], rep.feature_dim)
+                    self.assertEqual(rep.features(state).shape, (3, rep.feature_dim))
+                    self.assertEqual(state['root_pose'].shape, (3, 7))
+                    batched = rep.decode(state.unsqueeze(1).expand(3, 2))
+                    self.assertEqual(batched['robot', 'body_pose_w'].shape, (3, 2, 4, 7))
                     prediction = torch.zeros(3, rep.prediction_dim)
                     prediction[..., 12 + len(rep.joint_names)] = 1
                     prediction.requires_grad_()

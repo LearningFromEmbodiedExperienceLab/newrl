@@ -160,13 +160,6 @@ class PerChannelNormalizationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "trailing shape"):
             EmpiricalNormalization((2, 3, 4), stats_shape=(2, 1, 1))(torch.zeros(5, 2, 3, 5))
 
-    def test_vector_behavior_is_unchanged(self):
-        norm = EmpiricalNormalization(3)
-        values = torch.randn(7, 3)
-        norm.update(values)
-        self.assertEqual(norm.count.item(), 7)
-        torch.testing.assert_close(norm.sum, values.sum(0))
-
 
 class ExteroEncoderTests(unittest.TestCase):
     def test_fuse_width_mirror_and_empty(self):

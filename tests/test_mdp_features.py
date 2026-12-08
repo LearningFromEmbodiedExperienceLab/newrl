@@ -8,10 +8,12 @@ from tensordict import TensorDict
 
 from newrl.scene import RobotEntity
 from newrl.mdp.base import MDP, ObservationGroup, RewardGroup
+from newrl.mdp.metrics import BodyContactCount
 from newrl.mdp.episode_ends import HeightTermination, TiltTermination, Timeout
 from newrl.mdp.observations import BodyHeight, BodyLinearVelocity, ProjectedGravity
 from newrl.mdp.rewards import (
     ActionRate,
+    UndesiredContact,
     BodyAngularVelocity2,
     BodyLinearVelocity2,
     BodyUpright,
@@ -326,6 +328,66 @@ class MDPTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             ObservationGroup({})
+
+
+class MetricTests(unittest.TestCase):
+    def mdp(self, **overrides):
+        return MDP(
+            rewards={"tracking": RewardGroup({"contact": UndesiredContact("feet", weight=0.5)})},
+            metrics={
+                "feet_contact": BodyContactCount("feet"),
+                # A reward term is a metric term, so the same term can do both.
+                "contact_penalty": UndesiredContact("feet", weight=0.5),
+            },
+            truncations={"timeout": Timeout(4)},
+            **overrides,
+        )
+
+    def bind(self, mdp):
+        scene = SimpleNamespace(
+            resolve_physical_fields=lambda _: None,
+            sensors={"feet": SimpleNamespace(body_ids=torch.zeros(2, 4))},
+        )
+        return mdp._initialize(scene)
+
+    def physical(self):
+        loaded = torch.tensor([
+            [True, True, False, False], [True, False, True, True],
+        ])
+        # Touchdowns are the new contacts, not every foot that is still loaded.
+        first_contact = torch.tensor([
+            [True, False, False, True], [False, False, True, False],
+        ])
+        return TensorDict({"feet": {"loaded": loaded, "first_contact": first_contact}}, [2])
+
+    def test_metrics_are_scored_like_rewards_and_reported_per_name(self):
+        mdp = self.bind(self.mdp())
+        state = mdp.initial_state(2, 1, torch.device("cpu"))
+        _, transition = mdp.step(self.physical(), state, torch.zeros(2, 1))
+        metrics = transition["metrics"]
+        self.assertEqual(set(metrics.keys()), {"feet_contact", "contact_penalty"})
+        torch.testing.assert_close(metrics["feet_contact"], torch.tensor([[2.0], [1.0]]))
+        # The shared term reports exactly what it scored as a reward.
+        torch.testing.assert_close(metrics["contact_penalty"], transition["reward", "tracking"])
+
+    def test_metric_requirements_join_the_read_plan(self):
+        mdp = self.bind(MDP(metrics={"feet_contact": BodyContactCount("feet")}))
+        self.assertIn(("feet", "first_contact"), mdp.physical_fields)
+
+    def test_scoring_without_observations_omits_metrics(self):
+        mdp = self.bind(self.mdp())
+        state = mdp.initial_state(2, 1, torch.device("cpu"))
+        # The planner path (rollout_rewards) scores rewards and endings only.
+        _, transition = mdp.step(self.physical(), state, torch.zeros(2, 1), observe=False)
+        self.assertNotIn("metrics", transition.keys())
+        self.assertIn("reward", transition.keys())
+
+    def test_an_unbound_metric_and_a_mis_shaped_one_raise(self):
+        with self.assertRaisesRegex(RuntimeError, "Bind the contact count metric"):
+            BodyContactCount("feet")(self.physical(), TensorDict({}, [2]))
+        mdp = self.bind(MDP(metrics={"wide": lambda physical, state: torch.zeros(2, 3)}))
+        with self.assertRaisesRegex(ValueError, "wide"):
+            mdp.compute_metrics(self.physical(), TensorDict({}, [2]))
 
 
 class RewardRangeTests(unittest.TestCase):
