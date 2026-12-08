@@ -20,12 +20,18 @@ from .terrains import (
     TERRAIN_CONTACT_DAMPING, TERRAIN_CONTACT_STIFFNESS, PlaneTerrainConfig, Terrain, TerrainConfig,
     static_terrain_warp_mesh, warp_mesh,
 )
+from .mechanisms import Mechanism, apply_mechanisms
 from .utils.symmetry import SymmetryTransform
 from .utils.string import resolve_scene_names
 
 if TYPE_CHECKING:
     from newrl.configs import EnvironmentConfig
     from newrl.mdp.base import MDP
+
+# Physical fields every entity supports, besides its model parameters.
+_ENTITY_FIELDS = frozenset({
+    "joint_pos", "joint_vel", "body_pose_w", "body_twist_w", "projected_gravity",
+})
 
 
 @dataclass(kw_only=True)
@@ -340,6 +346,21 @@ class Scene:
             else:
                 self.entities[name] = Entity(**fields)
 
+        self.mechanisms: dict[str, Mechanism] = {}
+        self._mechanism_fields: dict[tuple[str, str], Mechanism] = {}
+        owned_dofs = [torch.empty(0, dtype=torch.long, device=device)]
+        for name, robot in robots.items():
+            for mechanism_config in robot.mechanisms:
+                mechanism = mechanism_config.bind(self, name)
+                for field_name in mechanism.fields:
+                    if field_name in _ENTITY_FIELDS or (name, field_name) in self._mechanism_fields:
+                        raise ValueError(f"Mechanism field {name}/{field_name} is already defined")
+                    self._mechanism_fields[name, field_name] = mechanism
+                self.mechanisms[f"{name}.{mechanism_config.name}"] = mechanism
+                owned_dofs.append(mechanism.dofs.flatten())
+        # Mechanisms on a shared joint add their forces to one cleared entry.
+        self._mechanism_dofs = wp.from_torch(torch.cat(owned_dofs).unique().int())
+
         self.actions._initialize(self)
         self.randomization: DomainRandomization | None = None
         self.sensors: dict[str, Sensor] = {}
@@ -387,6 +408,10 @@ class Scene:
         self.camera_bvh_refit = any(camera.requires_bvh_refit for camera in self.cameras.values())
         return mdp
 
+    def apply_mechanisms(self, state: newton.State, control: newton.Control) -> None:
+        """Write this substep's mechanism joint forces. Graph safe."""
+        apply_mechanisms(tuple(self.mechanisms.values()), self._mechanism_dofs, state, control)
+
     def enable_camera_previews(self) -> None:
         """Activate configured frame cameras for playback before the first reset."""
         for name, sensor in self.sensors.items():
@@ -405,6 +430,9 @@ class Scene:
         ):
             for field, view in sensor.checkpoint_views().items():
                 views[f"{name}:{field}"] = view
+        for name, mechanism in self.mechanisms.items():
+            for field, view in mechanism.checkpoint_views().items():
+                views[f"mechanism:{name}:{field}"] = view
         return views
 
     def action_symmetry_transform(self) -> SymmetryTransform:
@@ -423,15 +451,15 @@ class Scene:
         ``consumers`` maps a field to the MDP terms that read it. Only fields
         that remain in the plan keep those labels.
         """
-        supported = {
-            "joint_pos",
-            "joint_vel",
-            "body_pose_w",
-            "body_twist_w",
-            "projected_gravity",
-        }
+        mechanism_fields: dict[str, set[str]] = {}
+        for name, field_name in self._mechanism_fields:
+            mechanism_fields.setdefault(name, set()).add(field_name)
         fields_by_name = {
-            name: tuple(sorted(supported | entity.model_parameters.keys() | ({"joint_torque"} if name in self.robots else set())))
+            name: tuple(sorted(
+                _ENTITY_FIELDS | entity.model_parameters.keys()
+                | ({"joint_torque"} if name in self.robots else set())
+                | mechanism_fields.get(name, set())
+            ))
             for name, entity in self.entities.items()
         }
         fields_by_name.update(
@@ -469,7 +497,17 @@ class Scene:
         plan = self.physical_read_plan if field_plan is None else field_plan
         for name, fields in plan.items():
             if name in self.entities:
-                values[name] = self.entities[name].read(state, fields, observables)
+                mechanisms = {
+                    field_name: self._mechanism_fields[name, field_name]
+                    for field_name in fields
+                    if (name, field_name) in self._mechanism_fields
+                }
+                reading = self.entities[name].read(
+                    state, tuple(f for f in fields if f not in mechanisms), observables
+                )
+                for field_name, mechanism in mechanisms.items():
+                    reading[field_name] = mechanism.read(field_name).clone()
+                values[name] = reading
             else:
                 values[name] = self.sensors[name].read(state, fields)
         return TensorDict(

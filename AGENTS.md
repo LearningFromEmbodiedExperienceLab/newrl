@@ -315,6 +315,14 @@ module's input and target groups in `extra_obs_keys` on its config.
 observation: zero on reset and the successor count on step. Output snapshots
 own their storage and remain valid after later steps and partial resets.
 
+Articulated fixtures such as the procedural `door` and `drawer` are robots
+without action channels. Joint-space behavior beyond drives (latches, snaps)
+is a mechanism declared in `RobotConfig.mechanisms` (see
+[mechanisms.py](src/newrl/mechanisms.py)): its per-world state is in the
+simulator checkpoint, it adds forces to `Control.joint_f` in the captured
+substep loop (mechanisms on one joint sum), and it publishes readings as its
+robot's physical fields.
+
 Passive objects use `EnvironmentConfig.objects`. Bind physical fields and
 contact sensors through named scene entities. Use `scene.actions` for the
 bound policy action layout. Object variants preserve

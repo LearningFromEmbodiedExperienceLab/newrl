@@ -632,14 +632,14 @@ newrl play task=G1Tabletop
 ```
 
 Add named configs to `EnvironmentConfig.objects`. A box, sphere, cylinder,
-or chair has one rigid body. A door exposes a revolute `hinge` and a drawer
-exposes a prismatic `slide`. Both fixtures default to a fixed base.
-Positions are in meters and orientations are XYZW quaternions.
+chair, or table has one rigid body. Positions are in meters and orientations
+are XYZW quaternions. Articulated fixtures, such as the door and the drawer
+cabinet, are robots; see [Articulated fixtures and mechanisms](#articulated-fixtures-and-mechanisms).
 
 ```python
 from dataclasses import replace
 from newrl.tasks.locomotion import G1LocoFlat
-from newrl.assets.objects import BoxConfig, DoorConfig, ObjectVariants
+from newrl.assets.objects import BoxConfig, ObjectVariants, TableConfig
 from newrl.sensors import ContactSensorConfig
 
 task = replace(G1LocoFlat(),
@@ -649,10 +649,10 @@ task = replace(G1LocoFlat(),
             BoxConfig(position=(1, 0, 0.2)),
             BoxConfig(position=(1, 0, 0.2), half_extents=(0.2, 0.1, 0.15)),
         ), weights=(3, 1)),
-        "door": DoorConfig(position=(2, 0, 0)),
+        "table": TableConfig(position=(2, 0, 0)),
     },
     object_seed=17,
-    output_physical_fields=(("door", "joint_pos"), ("parcel_touch", "loaded")),
+    output_physical_fields=(("parcel", "body_pose_w"), ("parcel_touch", "loaded")),
 )
 task.sensors["parcel_touch"] = ContactSensorConfig("robot", ".*wrist.*", counterpart="parcel")
 ```
@@ -693,6 +693,75 @@ For topology heterogeneity, a future design would need per-world entity
 bindings with validity masks or separate batches per topology, along with
 corresponding observation, action and checkpoint layouts. Backend geometry
 support alone does not supply those task-level contracts.
+
+## Articulated fixtures and mechanisms
+
+Every articulated entity with drives is a robot. A fixture is a robot
+without action channels: its drives hold their nominal targets, and a task
+may still add action components for it. `RobotConfig.asset` accepts a USD
+path or a procedural asset whose `build(builder, xform)` adds the
+articulation. Procedural assets inherit the robot's contact and joint
+defaults and, like USD imports, disable self-collision unless
+`self_collision_groups` allows it.
+
+The `door` robot factory builds a fixed frame, a `hinge` about +Z on the
+panel's -X edge, and a lever `handle` about +Y. Positive hinge angles swing
+the panel toward +Y; pressing the lever down gives a negative handle angle.
+The handle's drive is a return spring and the hinge has viscous damping.
+Customize the geometry with `door(DoorAsset(width=1.0), position=...)`
+inside your own importable factory.
+
+The `drawer` robot factory builds a fixed carcass with `DrawerAsset.num_drawers`
+stacked drawers (two by default, `drawer_0` at the bottom). Each
+`slide_<i>` is prismatic along +X, out of the cabinet front, from shut (0) to
+`DrawerAsset.travel`. Each drawer has an overlay face with a bar handle
+along Y. Slides have viscous damping and no lock. By default a `Snap` holds
+shut drawers; pass `drawer(snap=None)` for free slides.
+
+```python
+from dataclasses import replace
+from newrl.assets.robots import door
+from newrl.tasks.locomotion import G1LocoFlat
+
+def front_door():
+    return door(position=(2.0, 0.0, 0.0))
+
+task = G1LocoFlat()
+task = replace(task, robots={**task.robots, "door": front_door},
+               output_physical_fields=(("door", "joint_pos"), ("door", "latch_locked")))
+```
+
+Mechanisms add stateful behavior that drives cannot express. A robot
+declares them in `RobotConfig.mechanisms`; the scene binds each one to its
+robot as `scene.mechanisms["<robot>.<name>"]`. A mechanism
+
+- keeps per-world state in the simulator checkpoint
+  (`mechanism:<robot>.<name>:<field>`), so stateless steps, branching, and
+  partial resets are exact;
+- advances inside the captured physics loop on every substep and adds
+  generalized forces to `Control.joint_f`, which MuJoCo Warp and Steel both
+  apply, without host synchronization or model changes. The scene clears
+  every mechanism-owned DOF first, so mechanisms on the same joint sum;
+- resets selected worlds without sampling randomness (a task that varies
+  mechanisms per episode owns that in `mdp_state`);
+- publishes readings as physical fields of its robot.
+
+`Latch(held, trigger, release)` holds the `held` joints at their nominal
+(shut) positions with a clamped PD force while locked. It releases once the
+`trigger` joint is displaced at least `release` from nominal in either
+direction, and locks again when every held joint is within `relock` of shut
+and the trigger is back below `release`. Its state is the boolean field
+`<name>_locked`, `("door", "latch_locked")` for the door. The holding force
+is explicit, so keep `stiffness * sim_dt**2` small relative to the held
+joint's inertia.
+
+`Snap(joints, engage, force)` is adhesion without memory. Within `engage` of
+shut, each joint is pulled toward shut with `force * (1 - distance / engage)`
+plus viscous `damping`. Opening a shut joint takes about `force` (newtons for
+slides, newton-meters for hinges), and a joint released inside `engage`
+snaps shut. Place shut at a joint limit so the limit absorbs the pull. The
+drawer default is `engage=0.01`, `force=20.0`, `damping=20.0`. A snap adds no
+checkpoint fields and no physical fields.
 
 ## Spatial observations
 

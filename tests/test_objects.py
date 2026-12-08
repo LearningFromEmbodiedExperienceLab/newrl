@@ -2,10 +2,11 @@
 
 from newrl.collision import NewtonCollisionConfig
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import unittest
 
+import newton
 import torch
 import warp as wp
 from tensordict import TensorDict
@@ -14,32 +15,50 @@ from newrl.tasks.locomotion import AS2LocoFlat
 from newrl.configs import EnvironmentConfig
 from newrl.env import StatefulEnvironment, StatelessEnvironment
 from newrl.utils.config import cs
-from newrl.assets.objects import BoxConfig, ChairConfig, DoorConfig, DrawerConfig, ObjectVariants, SphereConfig
+from newrl.assets.objects import BoxConfig, ChairConfig, ObjectVariants, SphereConfig
+from newrl.assets.objects.config import _Procedural
 from newrl.randomization import DomainRandomization, DomainRandomizationConfig, ShapeFriction
 from newrl.scene import Scene
 from newrl.sensors import ContactSensorConfig
 from newrl.solver_adapters import MujocoSimConfig, SteelSimConfig
 
 
+@dataclass(frozen=True)
+class _Flap(_Procedural):
+    """Passive articulated object: a fixed post with a hinged leaf."""
+
+    fixed: bool = True
+
+    def build(self) -> newton.ModelBuilder:
+        builder, post, root = self._root()
+        builder.add_shape_box(post, hx=0.03, hy=0.03, hz=0.3, xform=wp.transform((0, 0, 0.3), wp.quat_identity()))
+        leaf = builder.add_link(label="leaf")
+        builder.add_shape_box(leaf, hx=0.2, hy=0.01, hz=0.25, xform=wp.transform((0.2, 0, 0.3), wp.quat_identity()))
+        hinge = builder.add_joint_revolute(post, leaf, axis=newton.Axis.Z, limit_lower=0, limit_upper=1.5,
+                                           label="hinge")
+        builder.add_articulation([root, hinge])
+        return builder
+
+
 class ObjectTests(unittest.TestCase):
     def test_incompatible_topology(self):
         with self.assertRaisesRegex(ValueError, "fixture.*variant 1.*body_label"):
             Scene(EnvironmentConfig(device="cpu", objects={
-                "fixture": ObjectVariants((BoxConfig(), DoorConfig())),
+                "fixture": ObjectVariants((BoxConfig(), _Flap())),
             }))
 
     def test_heterogeneous_layout(self):
         config = EnvironmentConfig(
             num_envs=4, device="cpu",
-            objects={"prop": ObjectVariants((SphereConfig(), ChairConfig())), "drawer": DrawerConfig()},
+            objects={"prop": ObjectVariants((SphereConfig(), ChairConfig())), "flap": _Flap()},
         )
         scene = Scene(config)
         self.assertEqual(scene.object_variant_ids, Scene(config).object_variant_ids)
         self.assertEqual(set(scene.object_variant_ids["prop"]), {0, 1})
-        drawer = scene.entities["drawer"]
-        self.assertEqual(drawer.find_joints("slide")[0], [0])
-        self.assertEqual(drawer.find_bodies("tray")[0], [1])
-        self.assertEqual(drawer.joint_q_indices.shape, (4, 1))
+        flap = scene.entities["flap"]
+        self.assertEqual(flap.find_joints("hinge")[0], [0])
+        self.assertEqual(flap.find_bodies("leaf")[0], [1])
+        self.assertEqual(flap.joint_q_indices.shape, (4, 1))
         self.assertFalse(scene.robots)
 
     def test_friction_follows_ragged_shape_ownership(self):
@@ -92,9 +111,9 @@ class ObjectTests(unittest.TestCase):
                      graph_capture=False,
                      objects={
                 "prop": ObjectVariants((BoxConfig(position=(2, 0, 1)), variant)),
-                "door": DoorConfig(position=(3, 0, 0)),
+                "flap": _Flap(position=(3, 0, 0)),
             },
-                     output_physical_fields=(("prop", "body_pose_w"), ("door", "joint_pos"),
+                     output_physical_fields=(("prop", "body_pose_w"), ("flap", "joint_pos"),
                                     ("touch", "force_w")))
         config.sensors["touch"] = ContactSensorConfig("robot", ".*_foot", counterpart="prop")
         env = StatelessEnvironment(config)

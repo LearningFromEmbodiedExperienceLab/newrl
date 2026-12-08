@@ -170,6 +170,7 @@ class _EnvironmentCore:
             with self._profile_stage("solver") if profile else nullcontext():
                 for perturbation in self.perturbations.values():
                     perturbation.apply_substep(state)
+                self.scene.apply_mechanisms(state, self.control)
                 self._solver.step(
                     state,
                     state_next,
@@ -252,6 +253,8 @@ class _EnvironmentCore:
         next_mdp_state, poses = self.mdp.prepare_reset(mdp_state, ids)
         for perturbation in self.perturbations.values():
             perturbation.reset(ids, restart=restart_perturbations)
+        for mechanism in self.scene.mechanisms.values():
+            mechanism.reset(ids)
         mask = torch.zeros(self.num_envs + 1, dtype=torch.bool, device=self.device)
         mask[:-1][ids] = True
         self._solver.reset(self.state, ids, mask)
