@@ -115,6 +115,7 @@ next/
     physical_state/<entity>/<field>
                                 optional true successor physical snapshot
     reward/<group>               reward for the action
+    metrics/<name>              diagnostic scalars, never trained on
     terminated                  terminal flag
     truncated                   truncation flag
     done                        terminated | truncated
@@ -214,6 +215,12 @@ next/
   per control step before observations. Reads never mutate history. Preserve
   partial-reset isolation and imagination gradients. Wrapping MDP-dependent,
   nested, or spatial history readers is unsupported.
+- Metric terms (`MDP.metrics`, [metrics.py](src/newrl/mdp/metrics.py)) are
+  diagnostics scored exactly where rewards are, so any reward term is also a
+  metric term and reports the same value. Nothing trains on them: learners keep
+  `("next", "metrics")` out of their storage, and the collector averages each
+  one per frame into `train/metrics/<name>`. `MDP.step(observe=False)` omits
+  them, so sampling planners do not pay for them.
 - Evaluate rewards against the command used to choose the action. Apply
   command changes after scoring and before building the next observation.
   The scene supplies projected gravity when requested by the physical read plan.
@@ -228,7 +235,9 @@ next/
   initializes and selectively resets that history, updates it after scoring,
   and includes it in replay state. Preserve gradients through imagined history.
 - Term interfaces live in [terms.py](src/newrl/mdp/terms.py). Resolve scene
-  indices once in `_initialize(scene)`. Observation `shape` excludes the world dimension
+  indices once in `_initialize(scene)`. Terms with `frame="anchor"` read the gravity-aligned
+  anchor an anchoring MDP keeps in `mdp_state["anchor_pose"]` (x, y, z, yaw; see
+  [anchor.py](src/newrl/mdp/anchor.py)). Observation `shape` excludes the world dimension
   and is available after scene binding for scene-dependent terms. All batched
   scalar tensor fields have shape `[*batch, 1]`, including episode steps,
   individual rewards, episode-end flags, and task state such as RNG counters.
@@ -278,8 +287,8 @@ next/
   `impact_force_w` is the unweighted force on those transition substeps only.
   Reset clears selected sensor rows. Stateless checkpoints preserve reduced
   forces for unselected worlds without storing raw contact rows.
-  Optional first-contact, air-time, and touchdown-pose tracking samples
-  every physics substep. Sensor history and control-step events are part of
+  Optional first-contact, air-and-contact-time, and touchdown-pose tracking
+  samples every physics substep. Sensor history and control-step events are part of
   the simulator checkpoint and are reset only for selected worlds.
 
 ## Validation and benchmarking
@@ -314,6 +323,14 @@ module's input and target groups in `extra_obs_keys` on its config.
 `mdp_state.episode_step`, with shape `[num_envs, 1]`, describing the returned
 observation: zero on reset and the successor count on step. Output snapshots
 own their storage and remain valid after later steps and partial resets.
+
+Articulated fixtures such as the procedural `door` and `drawer` are robots
+without action channels. Joint-space behavior beyond drives (latches, snaps)
+is a mechanism declared in `RobotConfig.mechanisms` (see
+[mechanisms.py](src/newrl/mechanisms.py)): its per-world state is in the
+simulator checkpoint, it adds forces to `Control.joint_f` in the captured
+substep loop (mechanisms on one joint sum), and it publishes readings as its
+robot's physical fields.
 
 Passive objects use `EnvironmentConfig.objects`. Bind physical fields and
 contact sensors through named scene entities. Use `scene.actions` for the

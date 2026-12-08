@@ -14,7 +14,7 @@ from newrl.utils.symmetry import SymmetryTransform
 
 from .actions import ActionConfig
 from .observations import History
-from .terms import EpisodeEndTerm, ObservationTerm, RewardTerm
+from .terms import EpisodeEndTerm, MetricTerm, ObservationTerm, RewardTerm
 
 if TYPE_CHECKING:
     from newrl.scene import Scene
@@ -236,17 +236,20 @@ class RewardGroup:
 
 @dataclass
 class MDP:
-    """Task terms. Observations and rewards are groups; episode ends are flat.
+    """Task terms. Observations and rewards are groups; the rest are flat.
 
     An observation group evaluates to one concatenated vector at
     ``observation[group]``. Each reward group concatenates its terms at
     ``reward[group]``. Its columns follow the group's ``keys`` order.
     Named episode-end flags appear in ``termination_terms`` and
-    ``truncation_terms`` alongside their aggregate flags.
+    ``truncation_terms`` alongside their aggregate flags. Metrics are
+    diagnostics scored like rewards and reported per name at ``metrics[name]``;
+    nothing trains on them, so learners keep them out of their storage.
     """
 
     observations: dict[str, ObservationGroup] = field(default_factory=dict)
     rewards: dict[str, RewardGroup] = field(default_factory=dict)
+    metrics: dict[str, MetricTerm] = field(default_factory=dict)
     terminations: dict[str, EpisodeEndTerm] = field(default_factory=dict)
     truncations: dict[str, EpisodeEndTerm] = field(default_factory=dict)
     actions: dict[str, ActionConfig] = field(default_factory=dict)
@@ -268,6 +271,7 @@ class MDP:
                 name: _bind(group, scene) for name, group in self.observations.items()
             },
             rewards={name: _bind(group, scene) for name, group in self.rewards.items()},
+            metrics={name: _bind(term, scene) for name, term in self.metrics.items()},
             terminations={
                 name: _bind(term, scene) for name, term in self.terminations.items()
             },
@@ -285,7 +289,7 @@ class MDP:
                 terms.append((term_name, term))
             bound.observations[group_name] = replace(group, terms=tuple(terms))
         terms = [term for group in (*bound.observations.values(), *bound.rewards.values()) for _, term in group.terms]
-        terms.extend((*bound.terminations.values(), *bound.truncations.values()))
+        terms.extend((*bound.metrics.values(), *bound.terminations.values(), *bound.truncations.values()))
         bound._action_steps = max((1, *(getattr(term, "action_history_steps", 0) for term in terms)))
         for term in terms:
             for name, reader in getattr(term, "state_history", {}).items():
@@ -305,6 +309,7 @@ class MDP:
                     (f"{kind}/{group_name}/{term_name}", term)
                     for term_name, term in group.terms
                 )
+        labeled.extend((f"metric/{name}", term) for name, term in self.metrics.items())
         labeled.extend((f"termination/{name}", term) for name, term in self.terminations.items())
         labeled.extend((f"truncation/{name}", term) for name, term in self.truncations.items())
         labeled.extend((f"history/{name}", term) for name, term in self._history.items())
@@ -370,7 +375,7 @@ class MDP:
         # unavailable but every history key must already be discoverable.
         history = dict.fromkeys(self._history)
         terms = [term for group in (*self.observations.values(), *self.rewards.values()) for _, term in group.terms]
-        terms.extend((*self.terminations.values(), *self.truncations.values()))
+        terms.extend((*self.metrics.values(), *self.terminations.values(), *self.truncations.values()))
         for term in terms:
             history.update(dict.fromkeys(getattr(term, "state_history", {})))
         observation_history = tuple(
@@ -439,6 +444,9 @@ class MDP:
         state = mdp_state.clone()
         state["action"] = action
         reward = self.compute_reward(physical_state, state)
+        # Metrics see exactly what rewards see, so a reward term reused as a
+        # metric reports the number the reward scored.
+        metrics = self.compute_metrics(physical_state, state) if observe else None
         del state["action"]
         state["episode_step"] += 1
         # Oldest first: drop the oldest action, append the one just applied.
@@ -460,6 +468,7 @@ class MDP:
             {
                 **extra,
                 "reward": reward,
+                **({} if metrics is None else {"metrics": metrics}),
                 "termination_terms": termination_terms,
                 "truncation_terms": truncation_terms,
                 "terminated": terminated,
@@ -489,6 +498,12 @@ class MDP:
             {name: group(physical_state, mdp_state) for name, group in self.rewards.items()},
             batch_size=mdp_state.batch_size, device=mdp_state.device,
         )
+
+    def compute_metrics(self, physical_state: TensorDict, mdp_state: TensorDict) -> TensorDict:
+        """Evaluate named diagnostic scalars without changing either input."""
+        values = {name: term(physical_state, mdp_state) for name, term in self.metrics.items()}
+        _check_column_shape(values, (*mdp_state.batch_size, 1))
+        return TensorDict(values, batch_size=mdp_state.batch_size, device=mdp_state.device)
 
     def compute_termination(self, physical_state: TensorDict, mdp_state: TensorDict) -> TensorDict:
         """Evaluate named boolean termination terms without advancing state."""

@@ -16,23 +16,43 @@ def check_pose(pose: Pose) -> None:
 
 @dataclass(frozen=True)
 class Marker:
-    """Draw a frame, a +X arrow, or a point in world or body coordinates."""
+    """Draw a frame, a +X arrow, a point, a trajectory, or Bézier curves.
+
+    ``size`` is in metres: the axis length of a frame, the length of a unit
+    arrow, the radius of a point, and the line width of a trajectory or curve.
+    A trajectory is a polyline per world through the latest ``length``
+    positions its producer reported, kept by the playback and drawn in world
+    coordinates. A ``bezier`` marker draws any number of curves per world from
+    their world-space control points, each as ``segments`` straight pieces.
+    """
 
     name: str
-    kind: Literal["frame", "arrow", "point", "points"]
+    kind: Literal["frame", "arrow", "point", "points", "trajectory", "bezier"]
     pose: Pose = (0, 0, 0, 0, 0, 0, 1)
     size: float = 0.25
     color: int = 0xFFBA68
     group: str | None = None
+    section: str | None = None
+    """Markers panel subsection, such as Sensors, Task, Estimators, or Scene."""
     body: int | None = None
     visible: bool = True
+    length: int = 256
+    """Positions a trajectory keeps per world; older ones are dropped."""
+    segments: int = 16
+    """Straight pieces each Bézier curve is drawn with."""
 
     def __post_init__(self) -> None:
         check_pose(self.pose)
-        if self.kind not in ("frame", "arrow", "point", "points"):
+        if self.kind not in ("frame", "arrow", "point", "points", "trajectory", "bezier"):
             raise ValueError("Unknown marker kind")
-        if self.kind == "points" and self.body is not None:
-            raise ValueError("Batched point markers use world coordinates")
+        if self.section is not None and not self.section.strip():
+            raise ValueError("Marker section must be a non-empty name")
+        if self.kind in ("points", "trajectory", "bezier") and self.body is not None:
+            raise ValueError("Batched point, trajectory and curve markers use world coordinates")
+        if self.kind == "bezier" and (type(self.segments) is not int or self.segments < 1):
+            raise ValueError("A Bézier marker draws each curve with at least one segment")
+        if self.kind == "trajectory" and (type(self.length) is not int or self.length < 2):
+            raise ValueError("A trajectory keeps at least two positions")
         if not isfinite(self.size) or self.size <= 0 or not 0 <= self.color <= 0xFFFFFF:
             raise ValueError("Markers require a positive size and an RGB color")
 
@@ -45,3 +65,4 @@ class RobotGhost:
     entity: str
     color: int = 0x55DDEE
     opacity: float = 0.34
+    section: str | None = None

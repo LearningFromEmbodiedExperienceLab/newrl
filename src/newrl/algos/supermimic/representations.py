@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 # Per-body width of each predictable contact sensor field.
 SENSOR_FIELD_WIDTHS = {
     "force_w": 3, "loaded": 1, "first_contact": 1, "impact_force_w": 3, "current_air_time": 1, "last_air_time": 1,
+    "current_contact_time": 1, "last_contact_time": 1,
 }
 
 

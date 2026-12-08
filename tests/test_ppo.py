@@ -13,6 +13,7 @@ from newrl.algos.common.normalization import EmpiricalNormalization, ReturnNorma
 from newrl.algos.common.optimizer import MuonAdamW
 from newrl.algos.common.policy_evaluation import generalized_advantage
 from newrl.algos.ppo import PPO, PPOConfig
+from tests.helpers import assert_capture_matches_eager
 from newrl.algos.rollout import EpisodeStats, collect_rollout
 
 
@@ -154,6 +155,21 @@ class RolloutTests(unittest.TestCase):
             batch["mdp_state", "episode_step"].tolist(), [[[0], [0]], [[0], [1]]]
         )
         self.assertEqual(carry["mdp_state", "episode_step"].tolist(), [[1], [2]])
+
+
+class MetricCollectionTests(unittest.TestCase):
+    def test_metrics_are_reported_per_frame_and_kept_out_of_the_rollout(self):
+        cfg = PPOConfig(
+            policy_obs_keys=("state",), critic_obs_keys=("state",),
+            actor_hidden=(8,), critic_hidden=(8,), update_every=3,
+        )
+        policy = PPO(cfg, policy_dim=1, critic_dim=1, action_dim=2)
+        env = _ScriptedEnvironment()
+        _, stats = policy.collect(env, env.reset())
+        # Every collected frame scores 2.0, and the mean is per frame, not per episode.
+        self.assertEqual(stats.frames, 6)
+        self.assertAlmostEqual(stats.metrics["train/metrics/feet_contact"], 2.0, places=6)
+        self.assertNotIn("metrics", policy.rollout.storage["next"].keys())
 
 
 class PPOTests(unittest.TestCase):
@@ -342,19 +358,7 @@ class PPOCaptureTests(unittest.TestCase):
                 eager = PPO(replace(cfg, capture_update=False), **dims)
                 eager.load_state_dict(captured.state_dict())
                 batch = _update_batch(captured)
-                for _ in range(6):
-                    torch.testing.assert_close(
-                        captured._update(batch), eager._update(batch), atol=1e-5, rtol=1e-5,
-                    )
-                    for expected, actual in zip(eager.parameters(), captured.parameters(), strict=True):
-                        torch.testing.assert_close(expected, actual, atol=2e-5, rtol=2e-5)
-                self.assertIsNotNone(captured._update.graph)
-                captured.load_training_state_dict(captured.training_state_dict())
-                self.assertIsNone(captured._update.graph)
-                self.assertEqual(captured._update.warmup, 3)
-                for _ in range(4):
-                    captured._update(batch)
-                self.assertIsNotNone(captured._update.graph)
+                assert_capture_matches_eager(self, captured, eager, {"_update": batch})
 
     def test_capture_survives_reward_normalization(self):
         cfg = PPOConfig(
@@ -435,6 +439,7 @@ class _ScriptedEnvironment:
                     batch_size=[self.num_envs],
                 ),
                 "reward": {"tracking": reward},
+                "metrics": {"feet_contact": 2 * reward},
                 "terminated": torch.zeros_like(done),
                 "done": done,
             },

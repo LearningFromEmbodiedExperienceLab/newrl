@@ -23,7 +23,6 @@ class TimelinePlayConfig(PlaybackConfig):
     history_mib: int = 256
 
     def __post_init__(self) -> None:
-        super().__post_init__()
         if not isinstance(self.viewer, BrowserViewerConfig):
             raise ValueError("Timeline playback requires viewer=browser")
         if self.history_frames < 2 or self.history_mib < 1:
@@ -48,7 +47,7 @@ def play_timeline(cfg: TimelinePlayConfig) -> None:
             checkpoint = (sim_state.cpu(), mdp_state.cpu(), carry.cpu())
         viewer.begin_frame(tick * env.control_dt, jump=jump)
         if task_playback is not None:
-            task_playback.update()
+            task_playback.update(jump=jump)
         viewer.log_state(env.state)
         viewer.end_frame(pace=False)
         timeline.append(

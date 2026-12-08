@@ -15,15 +15,22 @@ from newrl.mdp.arm_locomotion import (
     ArmCommandObservation, ArmLocomotionMDP, BodyCommandObservation, TrackBodyHeight, TrackBodyPitch,
 )
 from newrl.mdp.base import ObservationGroup, RewardGroup
+from newrl.mdp.terms import RewardTerm
 from newrl.mdp.episode_ends import HeightTermination, IllegalContact, TiltTermination, Timeout
+from newrl.mdp.metrics import BodyContactCount
 from newrl.mdp.observations import BodyAngularVelocity, BodyHeight, BodyLinearVelocity, ContactObservation, HeightMapObservation, ProjectedGravity, velocity_command
 from newrl.mdp.rewards import (
     ActionRate,
     BodyAngularVelocity2,
     BodyLinearVelocity2,
     BodyUpright,
-    FeetAirTime,
+    FeetAirTimeInRange,
+    FeetAirTimeOnContact,
+    FeetDutyCycle,
+    FeetTimingVariance,
+    FootClearance,
     FootSlip,
+    JointAcc2,
     JointDeviation2,
     JointEnergy1,
     JointLimit,
@@ -31,7 +38,8 @@ from newrl.mdp.rewards import (
     Survival,
     TrackVelocity,
     UndesiredContact,
-    SoftLanding,
+    SoftLandingForce,
+    SoftLandingSpeed,
 )
 from newrl.mdp.velocity import VelocityMDP
 from newrl.perturbations import RandomForcePulse
@@ -62,16 +70,28 @@ def _velocity_task(
         "root_linvel_z": BodyLinearVelocity2("robot", base, axis=(0.0, 0.0, 1.0), frame="body", weight=2.0),
         "action_rate": ActionRate(weight=0.01),
         "joint_energy1": JointEnergy1(weight=0.0002),
-        "joint_vel2": JointVel2(weight=0.0002),
+        "joint_vel2": JointVel2(weight=2.0e-4),
+        "joint_acc2": JointAcc2(weight=1.0e-7),
     }
-    sensors = {"feet_ground": ContactSensorConfig("robot", feet, track_air_time=True, track_contact_pose=True)}
+    sensors = {"feet_ground": ContactSensorConfig(
+        "robot", feet, track_air_time=True, track_first_contact=True, track_contact_pose=True,
+    )}
     if calves is not None:
         regularization["undesired_contact"] = UndesiredContact("calves_ground", weight=1.0)
         sensors["calves_ground"] = ContactSensorConfig("robot", calves)
+    gait: dict[str, RewardTerm] = {}
     if foot_slip_weight is not None:
-        regularization["feet_air_time"] = FeetAirTime(sensor="feet_ground", weight=0.2)
-        regularization["foot_slip"] = FootSlip(sensor="feet_ground", weight=foot_slip_weight)
+        gait["foot_slip"] = FootSlip(sensor="feet_ground", weight=foot_slip_weight)
     regularization["survival"] = Survival(weight=1.0)
+    rewards = {
+        "tracking": RewardGroup({
+            "track_xy_velocity": TrackVelocity(BodyLinearVelocity("robot", base, frame="yaw"), slice(0, 2), weight=1.5, sigma=0.5),
+            "track_yaw_rate": TrackVelocity(BodyAngularVelocity("robot", base, frame="yaw"), slice(2, 3), weight=1.0, sigma=0.5),
+        }),
+        "regularization": RewardGroup(regularization),
+    }
+    if gait:
+        rewards["gait"] = RewardGroup(gait)
     mdp = mdp_type(
         root_body=base,
         actions=actions,
@@ -80,12 +100,11 @@ def _velocity_task(
             "privileged": ObservationGroup(privileged),
             "command": ObservationGroup({"velocity_command": velocity_command}),
         },
-        rewards={
-            "tracking": RewardGroup({
-                "track_xy_velocity": TrackVelocity(BodyLinearVelocity("robot", base, frame="yaw"), slice(0, 2), weight=1.5, sigma=0.5),
-                "track_yaw_rate": TrackVelocity(BodyAngularVelocity("robot", base, frame="yaw"), slice(2, 3), weight=1.0, sigma=0.5),
-            }),
-            "regularization": RewardGroup(regularization),
+        rewards=rewards,
+        metrics={
+            "feet_contact_count": BodyContactCount("feet_ground"),
+            "feet_impact_speed": SoftLandingSpeed("feet_ground", weight=1.0),
+            "feet_impact_force": SoftLandingForce("feet_ground", weight=1.0, threshold=0.0),
         },
         terminations={"tilt": TiltTermination("robot", base)},
         truncations={"timeout": Timeout(1000)},
@@ -123,13 +142,35 @@ def AnymalLocoRough(*, history: int = 1, contact_observation: bool = False, foot
 
 def SpotLocoFlat(*, history: int = 1, contact_observation: bool = False, foot_slip_weight: float = 0.1) -> EnvironmentConfig:
     task = _velocity_task(
-        "SpotLocoFlat", assetx_spot, actions={"position": JointPosition(scale=0.5)},
+        "SpotLocoFlat", assetx_spot,
+        actions={"position": JointPosition(scale=0.5, alpha=0.9)},
         base="base_link", feet=".*_foot", calves=r"(fl|fr|hl|hr)_lleg",
         history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight,
     )
+    tracking = dict(task.mdp.rewards["tracking"].terms)
+    task.mdp.rewards["tracking"] = RewardGroup(tracking)
     task.sensors["illegal_ground"] = ContactSensorConfig(
         "robot", ("base_link", r"(fl|fr|hl|hr)_uleg"),
     )
+    regularization = task.mdp.rewards["regularization"].terms
+    task.mdp.rewards["regularization"] = RewardGroup((
+        *regularization,
+        ("hip_deviation", JointDeviation2(entity="robot", joint_names=r".*_hx", weight=0.1)),
+        ("thigh_deviation", JointDeviation2(entity="robot", joint_names=r".*_hy", weight=0.05)),
+    ))
+    # Spot is a large quadruped, so the period should be long enough. The duty
+    # cycle, timing variance and clearance weights are relic's Spot values,
+    # rescaled by this task's tracking weight.
+    terms = dict(task.mdp.rewards["gait"].terms)
+    terms["feet_air_time"] = FeetAirTimeOnContact(sensor="feet_ground", weight=0.1, threshold=0.5)
+    terms["duty_cycle"] = FeetDutyCycle(
+        sensor="feet_ground", base=BodyLinearVelocity("robot", "base_link", frame="body"),
+        weight=0.2, cycle_time=0.8,
+    )
+    terms["timing_variance"] = FeetTimingVariance(sensor="feet_ground", weight=2.0)
+    terms["foot_clearance"] = FootClearance(sensor="feet_ground", weight=0.2, target_height=0.1)
+    terms["soft_landing_speed"] = SoftLandingSpeed("feet_ground", weight=1.0, threshold=0.1)
+    task.mdp.rewards["gait"] = RewardGroup(terms)
     task.mdp.terminations["illegal_contact"] = IllegalContact("illegal_ground")
     return task
 
@@ -185,10 +226,28 @@ def SpotArmLoco(*, history: int = 1, contact_observation: bool = False, foot_sli
         ("track_pitch", TrackBodyPitch(ProjectedGravity("robot", "base_link"), weight=1.0, sigma=0.2)),
     ))
     # Effort penalties cover the policy's legs; the arm follows its command.
-    mdp.rewards["regularization"] = RewardGroup(tuple(
-        (name, replace(term, joint_names=_SPOT_LEG_JOINTS) if name in ("joint_energy1", "joint_vel2") else term)
-        for name, term in mdp.rewards["regularization"].terms
+    mdp.rewards["regularization"] = RewardGroup((
+        *(
+            (name, replace(term, joint_names=_SPOT_LEG_JOINTS) if name in ("joint_energy1", "joint_vel2") else term)
+            for name, term in mdp.rewards["regularization"].terms
+        ),
+        ("hip_deviation", JointDeviation2(entity="robot", joint_names=r".*_hx", weight=0.1)),
+        ("thigh_deviation", JointDeviation2(entity="robot", joint_names=r".*_hy", weight=0.05)),
     ))
+    gait = dict(mdp.rewards["gait"].terms)
+    gait["feet_air_time"] = FeetAirTimeOnContact(sensor="feet_ground", weight=0.1, threshold=0.5)
+    gait["duty_cycle"] = FeetDutyCycle(
+        sensor="feet_ground", base=BodyLinearVelocity("robot", "base_link", frame="body"),
+        weight=0.2, cycle_time=0.8,
+    )
+    gait["timing_variance"] = FeetTimingVariance(sensor="feet_ground", weight=2.0)
+    gait["foot_clearance"] = FootClearance(sensor="feet_ground", weight=0.2, target_height=0.1)
+    gait["soft_landing_speed"] = SoftLandingSpeed("feet_ground", weight=1.0, threshold=0.1)
+    mdp.rewards["gait"] = RewardGroup(gait)
+    task.sensors["illegal_ground"] = ContactSensorConfig(
+        "robot", ("base_link", r"(fl|fr|hl|hr)_uleg"),
+    )
+    mdp.terminations["illegal_contact"] = IllegalContact("illegal_ground")
     task.perturbations = {
         "push": RandomForcePulse(body="base_link"),
         # Horizontal pulls at the gripper, about 10-40 N on the 39 kg robot.
@@ -232,10 +291,14 @@ def G1LocoFlat(*, history: int = 1, contact_observation: bool = False, foot_slip
     task.mdp.rewards["regularization"] = RewardGroup((
         *regularization,
         ("joint_limit", JointLimit(weight=2.0)),
+        ("waist_jvel", JointVel2(weight=0.02, entity="robot", joint_names="waist_.*_joint")),
         ("hip_deviation", JointDeviation2(entity="robot", joint_names=".*_hip_roll_joint", weight=0.1)),
         ("arm_deviation", JointDeviation2(entity="robot", joint_names=".*_shoulder_.*_joint", weight=0.1)),
-        ("soft_landing", SoftLanding("feet_ground", weight=0.02, threshold=50.0)),
         ("body_upright", BodyUpright("robot", "torso_link", weight=1.0)),
+    ))
+    task.mdp.rewards["gait"] = RewardGroup((
+        *task.mdp.rewards["gait"].terms,
+        ("soft_landing", SoftLandingForce("feet_ground", weight=0.02, threshold=50.0)),
     ))
     return task
 

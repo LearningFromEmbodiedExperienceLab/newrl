@@ -107,6 +107,7 @@ class ForcePulseTests(unittest.TestCase):
         playback = TaskVisualizationPlayback(env, viewer)
         marker = viewer.add_marker.call_args.args[0]
         self.assertEqual(marker.group, "Applied force (push)")
+        self.assertEqual(viewer.add_marker.call_args.kwargs["section"], "Scene")
         playback.update()
         name, rows = viewer.set_marker_vectors.call_args.args
         self.assertEqual(name, marker.name)

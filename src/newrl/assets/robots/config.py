@@ -35,12 +35,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from itertools import combinations
 from pathlib import Path
+from typing import Protocol
 
 import newton
 import warp as wp
 from newton._src.core.types import vec5
 from newton._src.solvers.mujoco.constants import SOLREF_MODE_RAW
 
+from newrl.mechanisms import MechanismConfig
 from newrl.utils.string import resolve_scene_names
 
 
@@ -151,9 +153,21 @@ class RoundedWheel:
             builder.shape_collision_radius[shape] = self.radius
 
 
+class ProceduralAsset(Protocol):
+    """Articulation generated in code rather than imported from USD."""
+
+    def build(self, builder: newton.ModelBuilder, xform: wp.transform) -> None:
+        """Add the bodies, shapes, and joints to ``builder`` at ``xform``.
+
+        Shapes and joints inherit the robot's contact and joint defaults
+        from ``builder``. A fixed fixture welds its root to the world.
+        """
+
+
 @dataclass(frozen=True)
 class RobotConfig:
-    asset: Path
+    asset: Path | ProceduralAsset
+    """USD file, or a procedural asset such as an articulated fixture."""
     position: tuple[float, float, float]
     joint_position: tuple[float, ...] | dict[str, float]
     stiffness: tuple[float, ...] | dict[str, float] | None = None
@@ -195,8 +209,15 @@ class RobotConfig:
     wheels: tuple[RoundedWheel, ...] = ()
     self_collision_groups: tuple[tuple[str, ...], ...] = ()
     """Body-name patterns whose matched bodies may collide with one another."""
+    no_collision_bodies: str | Sequence[str] = ()
+    """Bodies whose collision shapes are dropped; visuals stay."""
+    mechanisms: tuple[MechanismConfig, ...] = ()
+    """Stateful joint-space behavior bound to this robot, such as a door latch."""
 
     def __post_init__(self) -> None:
+        names = [mechanism.name for mechanism in self.mechanisms]
+        if len(set(names)) != len(names):
+            raise ValueError(f"Mechanism names must be unique, got {names}")
         if self.actuators and any(
             value is not None for value in (self.stiffness, self.damping, self.armature)
         ):
@@ -225,15 +246,25 @@ class RobotConfig:
         builder.default_shape_cfg.kd = self.contact_damping
         builder.default_shape_cfg.kf = self.contact_friction_stiffness
         builder.default_shape_cfg.mu = _DEFAULT_CONTACT_FRICTION
-        if not self.asset.is_file():
-            raise FileNotFoundError(f"Missing robot asset {self.asset}")
-        builder.add_usd(
-            str(self.asset),
-            xform=wp.transform(wp.vec3(*self.position), wp.quat_identity()),
-            joint_ordering="dfs",
-            collapse_fixed_joints=False,
-            enable_self_collisions=False,
-        )
+        xform = wp.transform(wp.vec3(*self.position), wp.quat_identity())
+        procedural = not isinstance(self.asset, Path)
+        if procedural:
+            self.asset.build(builder, xform)
+        else:
+            if not self.asset.is_file():
+                raise FileNotFoundError(f"Missing robot asset {self.asset}")
+            builder.add_usd(
+                str(self.asset),
+                xform=xform,
+                joint_ordering="dfs",
+                collapse_fixed_joints=False,
+                enable_self_collisions=False,
+            )
+        if self.no_collision_bodies:
+            collide = newton.ShapeFlags.COLLIDE_SHAPES
+            for body in resolve_scene_names(self.no_collision_bodies, builder.body_label):
+                for shape in builder.body_shapes[body]:
+                    builder.shape_flags[shape] = builder.shape_flags[shape] & ~collide
         friction_modes = _resolve_body_values(
             self.contact_condim, builder.body_label, _DEFAULT_CONTACT_CONDIM, _parse_condim, "contact_condim",
         )
@@ -271,7 +302,8 @@ class RobotConfig:
                     solref_modes[shape] = SOLREF_MODE_RAW
                 if solimps is not None and solimps[body] is not None:
                     solimp_values[shape] = vec5(*solimps[body])
-        if self.self_collision_groups:
+        # USD import disables self-collision itself; a procedural asset gets the same default.
+        if self.self_collision_groups or procedural:
             allowed = set()
             for patterns in self.self_collision_groups:
                 bodies = resolve_scene_names(patterns, builder.body_label)

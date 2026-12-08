@@ -250,11 +250,13 @@ def assetx_spot() -> RobotConfig:
     )
 
 
-def assetx_spot_arm() -> RobotConfig:
+def assetx_spot_arm(*, arm_collision: bool = False) -> RobotConfig:
+    """Spot with arm. Locomotion drops arm/EEF collision; manipulation keeps it."""
     bundle = cooked_robot("spot_arm", robot_model_dir())
     return RobotConfig(
         asset=cooked_usd(bundle),
         self_collision_groups=((r"(fl|fr|hl|hr)_lleg",),),
+        no_collision_bodies=() if arm_collision else r"arm_.*",
         position=(0.0, 0.0, 0.60),
         joint_position={**_SPOT_LEG_POSITION, **_SPOT_ARM_POSITION},
         actuators=(*_spot_leg_actuators(), *_spot_arm_actuators()),
@@ -268,3 +270,7 @@ def assetx_spot_arm() -> RobotConfig:
         }),
         **legged_foot_contact(r".*_foot"),
     )
+
+
+def assetx_spot_arm_collision() -> RobotConfig:
+    return assetx_spot_arm(arm_collision=True)

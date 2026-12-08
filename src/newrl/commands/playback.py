@@ -10,7 +10,6 @@ from newrl.commands import with_used_observations
 from newrl.configs import EnvironmentConfig
 import newrl.tasks  # Register built-in task presets.
 from newrl.env import StatefulEnvironment
-from newrl.mdp.episode_ends import Timeout
 from newrl.mdp.hiking import HikingMDP
 from newrl.sensors.contact import ContactSensorConfig
 from newrl.utils.config import load
@@ -23,17 +22,15 @@ CHECKPOINT_CACHE_DIR = Path(".cache/wandb-checkpoints")
 @dataclass
 class PlaybackConfig:
     task: EnvironmentConfig | None = None
-    episode_steps: int = 1000
+    # Keep the task's timeout, which ends and resets episodes after its own
+    # step count. False removes it, so only terminations end an episode.
+    timeout: bool = True
     checkpoint: str | None = None
     deterministic: bool = True
     algo: LearnerConfig | None = field(default=None, metadata={"preset_group": "algo"})
     discard_unused_obs: bool = False
     randomize_hiking_spawns: bool = False
     status: bool = True
-
-    def __post_init__(self) -> None:
-        if self.episode_steps < 1:
-            raise ValueError("episode_steps must be positive")
 
 
 def build_playback(
@@ -96,7 +93,8 @@ def build_playback(
             (*task.output_physical_fields, *contact_fields)
         )))
 
-    task.mdp.truncations["timeout"] = Timeout(cfg.episode_steps)
+    if not cfg.timeout:
+        task.mdp.truncations.pop("timeout", None)
     env = StatefulEnvironment(task)
     policy = None
     if algo is not None:

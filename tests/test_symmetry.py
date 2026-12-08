@@ -7,6 +7,7 @@ from tensordict import TensorDict
 
 from newrl.algos.genpo import GenPOConfig
 from newrl.algos.ppo_symaug import PPOSymAugConfig
+from tests.helpers import assert_capture_matches_eager
 from newrl.mdp.base import ObservationGroup
 from newrl.mdp.observations import velocity_command
 from newrl.utils.symmetry import SymmetryTransform, mirrored
@@ -127,19 +128,7 @@ class PPOSymAugCaptureTests(unittest.TestCase):
         eager = replace(cfg, capture_update=False).build(env)
         eager.load_state_dict(captured.state_dict())
         batch = _symaug_update_batch(captured)
-        for _ in range(6):
-            torch.testing.assert_close(
-                captured._update(batch), eager._update(batch), atol=1e-5, rtol=1e-5,
-            )
-            for expected, actual in zip(eager.parameters(), captured.parameters(), strict=True):
-                torch.testing.assert_close(expected, actual, atol=2e-5, rtol=2e-5)
-        self.assertIsNotNone(captured._update.graph)
-        captured.load_training_state_dict(captured.training_state_dict())
-        self.assertIsNone(captured._update.graph)
-        self.assertEqual(captured._update.warmup, 3)
-        for _ in range(4):
-            captured._update(batch)
-        self.assertIsNotNone(captured._update.graph)
+        assert_capture_matches_eager(self, captured, eager, {"_update": batch})
 
 
 def _symmetry_env(device=torch.device("cpu")):

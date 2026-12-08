@@ -69,11 +69,15 @@ def quat_from_yaw(yaw: torch.Tensor) -> torch.Tensor:
     )
 
 
+def quat_yaw(quat: torch.Tensor) -> torch.Tensor:
+    """Heading of ``quat`` about world Z in radians, the Z of a ZYX decomposition."""
+    x, y, z, w = quat.unbind(dim=-1)
+    return torch.atan2(2 * (w * z + x * y), 1 - 2 * (y.square() + z.square()))
+
+
 def yaw_quat(quat: torch.Tensor) -> torch.Tensor:
     """Drop roll and pitch, keeping the yaw of ``quat``."""
-    x, y, z, w = quat.unbind(dim=-1)
-    yaw = torch.atan2(2 * (w * z + x * y), 1 - 2 * (y.square() + z.square()))
-    return quat_from_yaw(yaw)
+    return quat_from_yaw(quat_yaw(quat))
 
 
 def quat_mul(q1: torch.Tensor, q2: torch.Tensor) -> torch.Tensor:

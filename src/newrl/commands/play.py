@@ -26,7 +26,6 @@ class PlayConfig(PlaybackConfig):
     trajectory_log: str | None = None
 
     def __post_init__(self) -> None:
-        super().__post_init__()
         if self.steps is not None and self.steps < 1:
             raise ValueError("steps must be positive")
         if self.num_envs is not None and self.num_envs < 1:
@@ -78,6 +77,8 @@ def play(cfg: PlayConfig) -> None:
         episode_stats.begin()
         metrics: dict[str, float | int] = {"train/episodes": 0}
         steps = resets = 0
+        # Falls are counted per world-step, so the rate does not depend on the episode length.
+        falls = torch.zeros((), device=env.device)
         marker_step = None
         last = None
         shown = 0.0
@@ -85,6 +86,9 @@ def play(cfg: PlayConfig) -> None:
         take_reset = getattr(viewer, "take_reset_ids", None)
 
         compiling = board is not None
+
+        def fall_rate() -> float:
+            return 1000.0 * float(falls) / max(steps * env.num_envs, 1)
 
         def show(force: bool = False) -> None:
             nonlocal shown
@@ -96,6 +100,7 @@ def play(cfg: PlayConfig) -> None:
             if episode_stats.frames:
                 metrics.update(episode_stats.finish(env.mdp.rewards).metrics)
                 episode_stats.begin()
+            metrics["train/falls_per_1000_steps"] = fall_rate()
             paused = viewer.is_paused() if viewer is not None and hasattr(viewer, "is_paused") else None
             board.update(playback_rows(
                 name=env.config.name, worlds=env.num_envs, step=steps,
@@ -112,7 +117,7 @@ def play(cfg: PlayConfig) -> None:
                 return
             viewer.begin_frame(steps * env.control_dt, jump=jump)
             if task_playback is not None and (marker_step != steps or jump):
-                task_playback.update()
+                task_playback.update(jump=jump)
                 marker_step = steps
             viewer.log_state(env.state)
             if viser_playback is not None:
@@ -142,6 +147,7 @@ def play(cfg: PlayConfig) -> None:
                 step = env.step_(decision)
                 episode_stats.record(step)
                 transition = step["next"]
+                falls += transition["terminated"].sum()
                 carry = transition.select(*carry.keys())
                 steps += 1
                 if compiling:
@@ -190,6 +196,7 @@ def play(cfg: PlayConfig) -> None:
         if board is None:
             if episode_stats.frames:
                 metrics.update(episode_stats.finish(env.mdp.rewards).metrics)
+            metrics["train/falls_per_1000_steps"] = fall_rate()
             summary += " " + " ".join(
                 f"{name.removeprefix('train/')}={value:.4f}"
                 for name, value in metrics.items()

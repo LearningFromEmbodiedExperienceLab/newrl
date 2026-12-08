@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 import shutil
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -99,7 +99,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
                 "Build the browser viewer with npm --prefix viewer ci and npm --prefix viewer run build"
             )
         protocol = assets / "protocol.txt"
-        if not protocol.is_file() or protocol.read_text().strip() != "6":
+        if not protocol.is_file() or protocol.read_text().strip() != "8":
             raise RuntimeError(
                 "Browser viewer assets are out of date. "
                 "Run npm --prefix viewer run build in the NewRL checkout."
@@ -135,13 +135,16 @@ class BrowserViewer(newton.viewer.ViewerNull):
         self._marker_poses = {}
         self._marker_vectors = {}
         self._marker_points = {}
+        self._marker_trajectories = {}
+        self._marker_curves = {}
         self._marker_bodies = {}
         self._body_world = scene.model.body_world.numpy()
         self.camera_previews = CameraPreviews(scene.cameras, scene.model.world_count)
         for i, (x, y, z) in enumerate(scene.terrain.tile_origins):
             self.add_marker(Marker(
                 name=f"Tile {i + 1}", kind="frame", pose=(x, y, z, 0, 0, 0, 1),
-                size=0.4, group="Terrain origins", visible=terrain_origin_frames,
+                size=0.4, group="Terrain origins", section="Scene",
+                visible=terrain_origin_frames,
             ))
         self.gpu_stats = b"null"
         self._stop_stats = Event()
@@ -463,16 +466,20 @@ class BrowserViewer(newton.viewer.ViewerNull):
             "opacities": [0.45],
         }
 
-    def add_marker(self, marker: Marker) -> None:
+    def add_marker(self, marker: Marker, *, section: str | None = None) -> None:
         """Register a marker before publishing the first viewport frame."""
+        if section is not None:
+            marker = replace(marker, section=section)
         if self.manifest is not None or marker.name in self._markers or marker.name in self._ghosts:
             raise ValueError("Register each marker once before the first frame")
         if marker.body is not None and not 0 <= marker.body < len(self._body_world):
             raise ValueError("Marker body index is out of range")
         self._markers[marker.name] = marker
 
-    def add_ghost(self, ghost: RobotGhost, body_ids: list[int]) -> None:
+    def add_ghost(self, ghost: RobotGhost, body_ids: list[int], *, section: str | None = None) -> None:
         """Reuse world zero's visual meshes as a template for each world's reference."""
+        if section is not None:
+            ghost = replace(ghost, section=section)
         if self.manifest is not None or ghost.name in self._ghosts or ghost.name in self._markers:
             raise ValueError("Register each marker once before the first frame")
         self._ghosts[ghost.name] = ghost, dict(zip(body_ids, range(len(body_ids)), strict=True))
@@ -542,6 +549,49 @@ class BrowserViewer(newton.viewer.ViewerNull):
         self._marker_points[name] = [
             points[keep].tolist() for points, keep in zip(values, mask, strict=True)
         ]
+
+    def set_marker_trajectory(self, name: str, positions: "Tensor", counts: "Tensor") -> None:
+        """Supply each world's trajectory: the first ``counts`` rows of ``positions``, oldest first.
+
+        ``positions`` is ``[num_worlds, length, 3]`` in world coordinates. Each
+        world's points travel as packed float32, so the frame size grows with
+        the points actually kept rather than with the marker's capacity.
+        """
+        marker = self._markers[name]
+        if marker.kind != "trajectory":
+            raise ValueError("Trajectories require a trajectory marker")
+        if positions.shape != (self.num_worlds, marker.length, 3) or counts.shape != (self.num_worlds,):
+            raise ValueError("Trajectories require positions [num_worlds, length, 3] and counts [num_worlds]")
+        values = positions.detach().cpu().numpy()
+        self._marker_trajectories[name] = [
+            _pack(points[:count], np.float32)
+            for points, count in zip(values, counts.tolist(), strict=True)
+        ]
+
+    def set_marker_curves(self, name: str, control_points: "Tensor", valid: "Tensor") -> None:
+        """Supply each world's Bézier curves as world-space control points.
+
+        ``control_points`` is ``[num_worlds, curves, degree + 1, 3]`` and
+        ``valid`` ``[num_worlds, curves]``. Only the valid curves travel, as
+        packed float32 control points; the client evaluates them.
+        """
+        marker = self._markers[name]
+        if marker.kind != "bezier":
+            raise ValueError("Curves require a Bézier marker")
+        if (
+            control_points.ndim != 4 or control_points.shape[0] != self.num_worlds
+            or control_points.shape[2] < 2 or control_points.shape[3] != 3
+            or valid.shape != control_points.shape[:2]
+        ):
+            raise ValueError(
+                "Curves require control points [num_worlds, curves, degree + 1, 3] and validity [num_worlds, curves]"
+            )
+        values = control_points.detach().cpu().numpy()
+        keep = valid.detach().cpu().numpy().astype(bool) & np.isfinite(values).all(axis=(-2, -1))
+        self._marker_curves[name] = {
+            "degree": int(values.shape[2]) - 1,
+            "worlds": [_pack(curves[mask], np.float32) for curves, mask in zip(values, keep, strict=True)],
+        }
 
     def _should_show_shape(self, flags, is_static, geo_type=None, *, layer=None):
         # Publish collision poses for client-side visibility without enabling
@@ -666,7 +716,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
         if self.manifest is None:
             manifest = json.dumps(
                 {
-                    "protocol": 6,
+                    "protocol": 8,
                     "meshes": self.meshes,
                     "instances": self.instances,
                     "clouds": self.clouds,
@@ -713,6 +763,8 @@ class BrowserViewer(newton.viewer.ViewerNull):
                 "markerPoses": self._marker_poses,
                 "markerVectors": self._marker_vectors,
                 "markerPoints": self._marker_points,
+                "markerTrajectories": self._marker_trajectories,
+                "markerCurves": self._marker_curves,
                 "markerBodies": self._marker_bodies,
                 "ghostPoses": self._ghost_poses,
             },

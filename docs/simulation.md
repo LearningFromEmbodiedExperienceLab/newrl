@@ -186,10 +186,13 @@ Immediately after reset, selected worlds report zero force until they step.
 first-contact event (`first_contact`) records any unloaded-to-loaded
 transition during the control step, including contact on the first substep
 after reset. `impact_force_w` is the unweighted sum of substep forces on
-those transitions, so stance load is omitted. `SoftLanding` penalizes the
-excess of that magnitude over a newton deadband. Air time
-accumulates while unloaded; the last completed duration is retained at
-touchdown. Contact pose follows Isaac Lab's current/last split.
+those transitions, so stance load is omitted. `SoftLandingForce` penalizes the
+excess of that magnitude over a newton deadband. `track_air_time` follows Isaac
+Lab and times both phases: `current_air_time` accumulates while unloaded and
+`current_contact_time` while loaded, each resetting to zero in the other phase,
+so only one of the pair is ever running. `last_air_time` is committed at
+touchdown and `last_contact_time` at lift-off, holding the most recent
+completed swing and stance. Contact pose follows Isaac Lab's current/last split.
 `current_contact_pose_w` is the force-weighted midpoint of the stance in
 progress (updated every loaded substep). `last_contact_pose_w` is that pose
 committed on lift-off, so it is the previous stance point while the foot is
@@ -197,10 +200,32 @@ down. `*_valid` is false until that sample exists. These histories are
 checkpointed and cleared for selected worlds on reset. `LastContactPosition`
 reads the last (completed) translation in world, root-body, or yaw coordinates.
 
-`FeetAirTime` rewards each foot whose current air time lies strictly between
-its configured thresholds, following mjlab's velocity task without command
-gating. The locomotion preset enables the term and
-air-time tracking.
+### Gait rewards
+
+The locomotion presets keep every term that shapes the gait in a separate
+`gait` reward group, so its weights can be tuned without touching tracking or
+regularization. PPO sums the groups, so the split costs nothing.
+
+`FeetAirTimeInRange` (mjlab) rewards each foot whose current air time lies
+strictly between its configured thresholds. `FeetAirTimeOnContact` (Isaac Lab)
+credits `min(last_air_time, threshold_max) - threshold` on first contact.
+The upper clamp stops a hovering foot from accumulating unbounded credit.
+Neither gates on the velocity command. The locomotion preset enables the mjlab
+term with air-time and first-contact tracking.
+
+`FeetDutyCycle` pays each foot the time spent in its current phase and nothing
+once that time passes half of `cycle_time`, so swings and stances converge on
+the same duration without a prescribed phase offset between feet. While no
+motion is commanded and the base is slower than `velocity_threshold`, it
+rewards stance time minus swing time instead, clipped to the same half cycle,
+which holds a stand rather than a march in place. `FeetTimingVariance`
+penalizes the spread of the last completed swing and stance across feet,
+clipped at `cap`, which is what makes the duty cycle agree between legs.
+`FootClearance` rewards each foot for reaching `target_height`, weighting the
+squared height error by `tanh(speed_scale * horizontal speed)` so a planted
+foot is excused. It reads absolute height, so it assumes level ground.
+
+`SpotLocoFlat` enables all three on a 0.6 s cycle.
 
 ## Randomization and wheeled robots
 
@@ -655,14 +680,14 @@ newrl play task=G1Tabletop
 ```
 
 Add named configs to `EnvironmentConfig.objects`. A box, sphere, cylinder,
-or chair has one rigid body. A door exposes a revolute `hinge` and a drawer
-exposes a prismatic `slide`. Both fixtures default to a fixed base.
-Positions are in meters and orientations are XYZW quaternions.
+chair, or table has one rigid body. Positions are in meters and orientations
+are XYZW quaternions. Articulated fixtures, such as the door and the drawer
+cabinet, are robots; see [Articulated fixtures and mechanisms](#articulated-fixtures-and-mechanisms).
 
 ```python
 from dataclasses import replace
 from newrl.tasks.locomotion import G1LocoFlat
-from newrl.assets.objects import BoxConfig, DoorConfig, ObjectVariants
+from newrl.assets.objects import BoxConfig, ObjectVariants, TableConfig
 from newrl.sensors import ContactSensorConfig
 
 task = replace(G1LocoFlat(),
@@ -672,10 +697,10 @@ task = replace(G1LocoFlat(),
             BoxConfig(position=(1, 0, 0.2)),
             BoxConfig(position=(1, 0, 0.2), half_extents=(0.2, 0.1, 0.15)),
         ), weights=(3, 1)),
-        "door": DoorConfig(position=(2, 0, 0)),
+        "table": TableConfig(position=(2, 0, 0)),
     },
     object_seed=17,
-    output_physical_fields=(("door", "joint_pos"), ("parcel_touch", "loaded")),
+    output_physical_fields=(("parcel", "body_pose_w"), ("parcel_touch", "loaded")),
 )
 task.sensors["parcel_touch"] = ContactSensorConfig("robot", ".*wrist.*", counterpart="parcel")
 ```
@@ -716,6 +741,75 @@ For topology heterogeneity, a future design would need per-world entity
 bindings with validity masks or separate batches per topology, along with
 corresponding observation, action and checkpoint layouts. Backend geometry
 support alone does not supply those task-level contracts.
+
+## Articulated fixtures and mechanisms
+
+Every articulated entity with drives is a robot. A fixture is a robot
+without action channels: its drives hold their nominal targets, and a task
+may still add action components for it. `RobotConfig.asset` accepts a USD
+path or a procedural asset whose `build(builder, xform)` adds the
+articulation. Procedural assets inherit the robot's contact and joint
+defaults and, like USD imports, disable self-collision unless
+`self_collision_groups` allows it.
+
+The `door` robot factory builds a fixed frame, a `hinge` about +Z on the
+panel's -X edge, and a lever `handle` about +Y. Positive hinge angles swing
+the panel toward +Y; pressing the lever down gives a negative handle angle.
+The handle's drive is a return spring and the hinge has viscous damping.
+Customize the geometry with `door(DoorAsset(width=1.0), position=...)`
+inside your own importable factory.
+
+The `drawer` robot factory builds a fixed carcass with `DrawerAsset.num_drawers`
+stacked drawers (two by default, `drawer_0` at the bottom). Each
+`slide_<i>` is prismatic along +X, out of the cabinet front, from shut (0) to
+`DrawerAsset.travel`. Each drawer has an overlay face with a bar handle
+along Y. Slides have viscous damping and no lock. By default a `Snap` holds
+shut drawers; pass `drawer(snap=None)` for free slides.
+
+```python
+from dataclasses import replace
+from newrl.assets.robots import door
+from newrl.tasks.locomotion import G1LocoFlat
+
+def front_door():
+    return door(position=(2.0, 0.0, 0.0))
+
+task = G1LocoFlat()
+task = replace(task, robots={**task.robots, "door": front_door},
+               output_physical_fields=(("door", "joint_pos"), ("door", "latch_locked")))
+```
+
+Mechanisms add stateful behavior that drives cannot express. A robot
+declares them in `RobotConfig.mechanisms`; the scene binds each one to its
+robot as `scene.mechanisms["<robot>.<name>"]`. A mechanism
+
+- keeps per-world state in the simulator checkpoint
+  (`mechanism:<robot>.<name>:<field>`), so stateless steps, branching, and
+  partial resets are exact;
+- advances inside the captured physics loop on every substep and adds
+  generalized forces to `Control.joint_f`, which MuJoCo Warp and Steel both
+  apply, without host synchronization or model changes. The scene clears
+  every mechanism-owned DOF first, so mechanisms on the same joint sum;
+- resets selected worlds without sampling randomness (a task that varies
+  mechanisms per episode owns that in `mdp_state`);
+- publishes readings as physical fields of its robot.
+
+`Latch(held, trigger, release)` holds the `held` joints at their nominal
+(shut) positions with a clamped PD force while locked. It releases once the
+`trigger` joint is displaced at least `release` from nominal in either
+direction, and locks again when every held joint is within `relock` of shut
+and the trigger is back below `release`. Its state is the boolean field
+`<name>_locked`, `("door", "latch_locked")` for the door. The holding force
+is explicit, so keep `stiffness * sim_dt**2` small relative to the held
+joint's inertia.
+
+`Snap(joints, engage, force)` is adhesion without memory. Within `engage` of
+shut, each joint is pulled toward shut with `force * (1 - distance / engage)`
+plus viscous `damping`. Opening a shut joint takes about `force` (newtons for
+slides, newton-meters for hinges), and a joint released inside `engage`
+snaps shut. Place shut at a joint limit so the limit absorbs the pull. The
+drawer default is `engage=0.01`, `force=20.0`, `damping=20.0`. A snap adds no
+checkpoint fields and no physical fields.
 
 ## Spatial observations
 

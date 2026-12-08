@@ -14,7 +14,8 @@ from newrl.tasks.motion_tracking import G1LAFAN1Tracking
 from newrl.mdp.actions import ActionLayout
 from newrl.assets.robots import (
     ActuatorGroup, RobotConfig, assetx_as2, assetx_as2w, assetx_as2w_sphere,
-    assetx_g1, assetx_m20s, assetx_spot, assetx_spot_arm, newton_anymal_c, scalar_joints,
+    assetx_g1, assetx_m20s, assetx_spot, assetx_spot_arm, assetx_spot_arm_collision,
+    newton_anymal_c, scalar_joints,
 )
 from newrl.utils.string import resolve_scene_names
 from newrl.utils.symmetry import SymmetryTransform
@@ -244,6 +245,25 @@ class ActuatorSpecTests(unittest.TestCase):
         self.assertIn("grasp_point", bodies)
         self.assertTrue(set(bodies) <= set(config.body_mirror))
         SymmetryTransform.from_names(bodies, config.body_mirror)
+
+    def test_spot_arm_locomotion_drops_arm_collision(self):
+        collide = newton.ShapeFlags.COLLIDE_SHAPES
+
+        def colliding(config):
+            builder = config.build()
+            names = []
+            for body, label in enumerate(builder.body_label):
+                leaf = label.rsplit("/", 1)[-1]
+                if any(builder.shape_flags[shape] & collide for shape in builder.body_shapes[body]):
+                    names.append(leaf)
+            return names
+
+        loco = colliding(assetx_spot_arm())
+        self.assertTrue(any(name.endswith("_foot") for name in loco))
+        self.assertFalse(any(name.startswith("arm_") for name in loco))
+        manip = colliding(assetx_spot_arm_collision())
+        self.assertTrue(any(name.startswith("arm_") for name in manip))
+        self.assertTrue(set(loco) < set(manip))
 
     def test_per_body_contact_material_and_priority(self):
         from dataclasses import replace

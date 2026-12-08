@@ -1,5 +1,6 @@
 """CPU regression tests for MDP terms."""
 
+import math
 import unittest
 from types import SimpleNamespace
 
@@ -8,15 +9,20 @@ from tensordict import TensorDict
 
 from newrl.scene import RobotEntity
 from newrl.mdp.base import MDP, ObservationGroup, RewardGroup
+from newrl.mdp.metrics import BodyContactCount
 from newrl.mdp.episode_ends import HeightTermination, TiltTermination, Timeout
 from newrl.mdp.observations import BodyHeight, BodyLinearVelocity, ProjectedGravity
 from newrl.mdp.rewards import (
     ActionRate,
+    UndesiredContact,
     BodyAngularVelocity2,
     BodyLinearVelocity2,
     BodyUpright,
-    SoftLanding,
-    FeetAirTime,
+    RaibertHeuristic,
+    SoftLandingForce,
+    SoftLandingSpeed,
+    FeetAirTimeInRange,
+    FeetAirTimeOnContact,
     FootSlip,
     JointAcc2,
     JointDeviation2,
@@ -65,15 +71,58 @@ class MDPTests(unittest.TestCase):
             ])},
         }, [2])
         state = TensorDict({}, [2])
-        all_bodies = SoftLanding("feet", weight=0.5, threshold=0.0)._initialize(scene)
+        all_bodies = SoftLandingForce("feet", weight=0.5, threshold=0.0)._initialize(scene)
         torch.testing.assert_close(all_bodies(physical, state), torch.tensor([[-58.5], [-4.0]]))
-        feet = SoftLanding("feet", weight=1.0, threshold=0.0, body_names=".*_foot")._initialize(scene)
+        feet = SoftLandingForce("feet", weight=1.0, threshold=0.0, body_names=".*_foot")._initialize(scene)
         torch.testing.assert_close(feet(physical, state), torch.tensor([[-17.0], [0.0]]))
-        excess = SoftLanding("feet", weight=1.0, threshold=10.0)._initialize(scene)
+        excess = SoftLandingForce("feet", weight=1.0, threshold=10.0)._initialize(scene)
         torch.testing.assert_close(excess(physical, state), torch.tensor([[-92.0], [0.0]]))
         self.assertEqual(feet.physical_fields, frozenset({("feet", "impact_force_w")}))
         with self.assertRaisesRegex(ValueError, "does not match"):
-            SoftLanding("feet", entity="parcel", weight=1.0, threshold=0.0)._initialize(scene)
+            SoftLandingForce("feet", entity="parcel", weight=1.0, threshold=0.0)._initialize(scene)
+
+    def test_soft_landing_velocity_penalizes_downward_touchdown_speed(self):
+        config = SimpleNamespace(entity="robot", body_names=("left_foot", "right_foot"), track_first_contact=True)
+        sensor = SimpleNamespace(
+            config=config,
+            track_history=True,
+            body_ids=torch.zeros(2, 2),
+            find_bodies=lambda names, preserve_order=False: (
+                [0, 1] if names == ".*_foot" else [0, 1, 2],
+                None,
+            ),
+        )
+        robot = RobotEntity(
+            joint_names=(), joint_q_indices=None, joint_qd_indices=None, joint_target_indices=None,
+            root_q_indices=None, default_position=None,
+            body_names=("base", "left_foot", "right_foot"),
+            body_indices=torch.tensor([[0, 1, 2]]),
+        )
+        scene = SimpleNamespace(
+            resolve_physical_fields=lambda _: None,
+            sensors={"feet": sensor},
+            entities={"robot": robot},
+        )
+        term = SoftLandingSpeed("feet", weight=2.0, body_names=".*_foot")._initialize(scene)
+        physical = TensorDict({
+            "robot": {"body_twist_w": torch.tensor([
+                [[0.0] * 6, [0.0, 0.0, 2.0, 0.0, 0.0, 0.0], [-1.0, 0.0, -3.0, 0.0, 0.0, 0.0]],
+                [[0.0] * 6, [-2.0, 0.0, -1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.5, 0.0, 0.0, 0.0]],
+            ])},
+            "feet": {"first_contact": torch.tensor([[False, True], [True, False]])},
+        }, [2])
+        state = TensorDict({}, [2])
+        # World z down is negative; upward speed at touchdown is clipped to zero.
+        torch.testing.assert_close(term(physical, state), torch.tensor([[-18.0], [-2.0]]))
+        physical.set(("feet", "first_contact"), physical["feet", "first_contact"].unsqueeze(-1))
+        torch.testing.assert_close(term(physical, state), torch.tensor([[-18.0], [-2.0]]))
+        deadband = SoftLandingSpeed("feet", weight=2.0, threshold=2.0, body_names=".*_foot")._initialize(scene)
+        # Batch 0: vz=-3 -> excess 1 -> 1; batch 1: vz=-1 -> zero excess below deadband.
+        torch.testing.assert_close(deadband(physical, state), torch.tensor([[-2.0], [0.0]]))
+        self.assertEqual(
+            term.physical_fields,
+            frozenset({("feet", "first_contact"), ("robot", "body_twist_w")}),
+        )
 
     def test_body_upright_is_clamped_cosine(self):
         scene = SimpleNamespace(
@@ -327,6 +376,66 @@ class MDPTests(unittest.TestCase):
             ObservationGroup({})
 
 
+class MetricTests(unittest.TestCase):
+    def mdp(self, **overrides):
+        return MDP(
+            rewards={"tracking": RewardGroup({"contact": UndesiredContact("feet", weight=0.5)})},
+            metrics={
+                "feet_contact": BodyContactCount("feet"),
+                # A reward term is a metric term, so the same term can do both.
+                "contact_penalty": UndesiredContact("feet", weight=0.5),
+            },
+            truncations={"timeout": Timeout(4)},
+            **overrides,
+        )
+
+    def bind(self, mdp):
+        scene = SimpleNamespace(
+            resolve_physical_fields=lambda _: None,
+            sensors={"feet": SimpleNamespace(body_ids=torch.zeros(2, 4))},
+        )
+        return mdp._initialize(scene)
+
+    def physical(self):
+        loaded = torch.tensor([
+            [True, True, False, False], [True, False, True, True],
+        ])
+        # Touchdowns are the new contacts, not every foot that is still loaded.
+        first_contact = torch.tensor([
+            [True, False, False, True], [False, False, True, False],
+        ])
+        return TensorDict({"feet": {"loaded": loaded, "first_contact": first_contact}}, [2])
+
+    def test_metrics_are_scored_like_rewards_and_reported_per_name(self):
+        mdp = self.bind(self.mdp())
+        state = mdp.initial_state(2, 1, torch.device("cpu"))
+        _, transition = mdp.step(self.physical(), state, torch.zeros(2, 1))
+        metrics = transition["metrics"]
+        self.assertEqual(set(metrics.keys()), {"feet_contact", "contact_penalty"})
+        torch.testing.assert_close(metrics["feet_contact"], torch.tensor([[2.0], [1.0]]))
+        # The shared term reports exactly what it scored as a reward.
+        torch.testing.assert_close(metrics["contact_penalty"], transition["reward", "tracking"])
+
+    def test_metric_requirements_join_the_read_plan(self):
+        mdp = self.bind(MDP(metrics={"feet_contact": BodyContactCount("feet")}))
+        self.assertIn(("feet", "first_contact"), mdp.physical_fields)
+
+    def test_scoring_without_observations_omits_metrics(self):
+        mdp = self.bind(self.mdp())
+        state = mdp.initial_state(2, 1, torch.device("cpu"))
+        # The planner path (rollout_rewards) scores rewards and endings only.
+        _, transition = mdp.step(self.physical(), state, torch.zeros(2, 1), observe=False)
+        self.assertNotIn("metrics", transition.keys())
+        self.assertIn("reward", transition.keys())
+
+    def test_an_unbound_metric_and_a_mis_shaped_one_raise(self):
+        with self.assertRaisesRegex(RuntimeError, "Bind the contact count metric"):
+            BodyContactCount("feet")(self.physical(), TensorDict({}, [2]))
+        mdp = self.bind(MDP(metrics={"wide": lambda physical, state: torch.zeros(2, 3)}))
+        with self.assertRaisesRegex(ValueError, "wide"):
+            mdp.compute_metrics(self.physical(), TensorDict({}, [2]))
+
+
 class RewardRangeTests(unittest.TestCase):
     def test_body_velocity_penalties_select_bodies_and_frame_components(self):
         batch_size = (2, 3)
@@ -402,26 +511,121 @@ class RewardRangeTests(unittest.TestCase):
         physical = TensorDict({"robot": {"body_twist_w": twist, "body_pose_w": pose}}, [1])
         torch.testing.assert_close(term(physical, None), torch.tensor([[[0.0, -1.0, 0.5]]]))
 
+    def test_raibert_target_leads_the_neutral_point_by_half_a_stance(self):
+        neutral = torch.tensor([[0.4, 0.2], [-0.4, -0.2]])
+        term = RaibertHeuristic(
+            "feet", weight=2.0, stance_time=0.5, _root=0, _indices=torch.tensor([1, 2]),
+            _nominal=neutral,
+        )
+        self.assertEqual(term.range, (-float("inf"), 0.0))
+        # Root yaw is +90°, so a yaw-frame offset (x, y) is world (-y, x).
+        half = 2 ** -0.5
+        pose = torch.zeros(1, 3, 7)
+        pose[:, 0, 5] = half
+        pose[:, 0, 6] = half
+        # Commanded vx = 1 shifts both feet forward by stance_time/2 * vx = 0.25.
+        target = neutral + torch.tensor([0.25, 0.0])
+        world = torch.stack((-target[:, 1], target[:, 0], torch.zeros(2)), dim=-1)
+        pose[:, 1:, :3] = world
+        physical = TensorDict({"robot": {"body_pose_w": pose}}, [1])
+        command = TensorDict({"velocity_command": torch.tensor([[1.0, 0.0, 0.0]])}, [1])
+        torch.testing.assert_close(term(physical, command), torch.zeros(1, 1), atol=1e-5, rtol=1e-5)
+        # Feet left at the neutral point pay the squared lead, twice, times the weight.
+        neutral_world = torch.stack((-neutral[:, 1], neutral[:, 0], torch.zeros(2)), dim=-1)
+        pose[:, 1:, :3] = neutral_world
+        torch.testing.assert_close(term(physical, command), torch.tensor([[-0.25]]))
+        # A positive yaw rate swings the target by ω × p_nom over half a stance.
+        yaw_rate = torch.tensor([[0.0, 0.0, 2.0]])
+        lead = 0.25 * torch.stack((-2.0 * neutral[:, 1], 2.0 * neutral[:, 0]), dim=-1)
+        turned = neutral + lead
+        turned_world = torch.stack((-turned[:, 1], turned[:, 0], torch.zeros(2)), dim=-1)
+        pose[:, 1:, :3] = turned_world
+        command = TensorDict({"velocity_command": yaw_rate}, [1])
+        torch.testing.assert_close(term(physical, command), torch.zeros(1, 1), atol=1e-5, rtol=1e-5)
+        with self.assertRaisesRegex(ValueError, "stance_time"):
+            RaibertHeuristic("feet", weight=1.0, stance_time=0.0)
+
+    def test_anchor_velocity_uses_the_anchor_heading(self):
+        robot = RobotEntity(
+            joint_names=(), joint_q_indices=None, joint_qd_indices=None, joint_target_indices=None, root_q_indices=None,
+            default_position=None,
+            body_names=("robot/base", "robot/foot"),
+            body_indices=torch.zeros(1, 2, dtype=torch.long),
+        )
+        robot.root_body_index = lambda model: 0
+        scene = SimpleNamespace(model=None, entities={"robot": robot})
+        term = BodyLinearVelocity("robot", "foot", frame="anchor")._initialize(scene)
+        # The anchor frame needs no body pose: the heading comes from mdp_state.
+        self.assertEqual(term.physical_fields, frozenset({("robot", "body_twist_w")}))
+        twist = torch.zeros(1, 2, 6)
+        twist[:, 1, :3] = torch.tensor([1.0, 0.0, 0.5])
+        physical = TensorDict({"robot": {"body_twist_w": twist}}, [1])
+        anchor = TensorDict({"anchor_pose": torch.tensor([[3.0, -2.0, 0.4, torch.pi / 2]])}, [1])
+        torch.testing.assert_close(
+            term(physical, anchor), torch.tensor([[[0.0, -1.0, 0.5]]]), atol=1e-6, rtol=1e-6,
+        )
+        with self.assertRaisesRegex(KeyError, "anchor_pose"):
+            term(physical, TensorDict({}, [1]))
+
+    def test_anchor_points_round_trip(self):
+        from newrl.mdp.anchor import points_to_anchor
+        from newrl.utils.math import yaw_rotate
+
+        pose = torch.tensor([[1.0, 2.0, 0.3, 0.7], [-1.0, 0.5, 0.0, -2.5]])
+        state = TensorDict({"anchor_pose": pose}, [2])
+        local = torch.randn(2, 3, 3)
+        world = pose[:, None, :3] + yaw_rotate(pose[:, None, 3].expand(2, 3), local)
+        torch.testing.assert_close(points_to_anchor(world, state), local, atol=1e-5, rtol=1e-5)
+
+    def test_track_velocity_auto_scale_peaks_at_standstill(self):
+        robot = RobotEntity(
+            joint_names=(), joint_q_indices=None, joint_qd_indices=None, joint_target_indices=None,
+            root_q_indices=None, default_position=None,
+            body_names=("robot/base",),
+            body_indices=torch.zeros(1, 1, dtype=torch.long),
+        )
+        scene = SimpleNamespace(model=None, entities={"robot": robot})
+        term = TrackVelocity(
+            BodyLinearVelocity("robot", "base"), slice(0, 2), weight=2.0, sigma=0.5, auto_scale=True,
+        )._initialize(scene)
+        physical = TensorDict({"robot": {"body_twist_w": torch.zeros(2, 1, 6)}}, [2])
+        command = TensorDict(
+            {"velocity_command": torch.tensor([[1.0, 0.0, 0.0], [0.1, 0.0, 0.0]])}, [2],
+        )
+        # cmd=1: √2 > 0.5, σ²=2, e²=1 → 2 exp(-1/2). cmd=0.1: floor σ=0.5, e²=0.01 → 2 exp(-0.04).
+        torch.testing.assert_close(
+            term(physical, command),
+            torch.tensor([[2.0 * math.exp(-0.5)], [2.0 * math.exp(-0.04)]]),
+        )
+
     def test_penalty_ranges_follow_weight_sign(self):
         for penalty in (ActionRate, JointAcc2, JointEnergy1, JointVel2, JointDeviation2):
             self.assertEqual(penalty(weight=2.0).range, (-float("inf"), 0.0))
             self.assertEqual(penalty(weight=-2.0).range, (0.0, float("inf")))
             self.assertEqual(penalty(weight=0.0).range, (0.0, 0.0))
         self.assertEqual(FootSlip("feet", weight=2.0).range, (-float("inf"), 0.0))
-        self.assertEqual(SoftLanding("feet", weight=2.0, threshold=50.0).range, (-float("inf"), 0.0))
+        self.assertEqual(SoftLandingForce("feet", weight=2.0, threshold=50.0).range, (-float("inf"), 0.0))
 
     def test_tracking_and_bound_air_time_ranges(self):
         velocity = BodyLinearVelocity("robot", "base")
         self.assertEqual(TrackVelocity(velocity, slice(2), 0.5, 1.0).range, (0.0, 0.5))
         self.assertEqual(TrackVelocity(velocity, slice(2), -0.5, 1.0).range, (-0.5, 0.0))
+        self.assertEqual(TrackVelocity(velocity, slice(2), 0.5, 1.0, auto_scale=True).range, (0.0, 0.5))
         scene = SimpleNamespace(
             resolve_physical_fields=lambda _: None,
             sensors={"feet": SimpleNamespace(body_ids=torch.zeros(2, 4))},
         )
-        air_time = FeetAirTime("feet", weight=0.5)
+        air_time = FeetAirTimeInRange("feet", weight=0.5)
         self.assertEqual(air_time.range, (0.0, float("inf")))
         self.assertEqual(air_time._initialize(scene).range, (0.0, 2.0))
-        self.assertEqual(FeetAirTime("feet", weight=-0.5)._initialize(scene).range, (-2.0, 0.0))
+        self.assertEqual(FeetAirTimeInRange("feet", weight=-0.5)._initialize(scene).range, (-2.0, 0.0))
+        on_contact = FeetAirTimeOnContact("feet", weight=0.5, threshold=0.5, threshold_max=1.0)
+        self.assertEqual(on_contact.range, (-float("inf"), float("inf")))
+        self.assertEqual(on_contact._initialize(scene).range, (-1.0, 1.0))
+        self.assertEqual(
+            FeetAirTimeOnContact("feet", weight=-0.5, threshold=0.5, threshold_max=1.0)._initialize(scene).range,
+            (-1.0, 1.0),
+        )
 
 
 def _bind_joints(term, names=("LF_HAA", "LF_KFE")):

@@ -10,6 +10,7 @@ import torch
 from tensordict import TensorDict
 
 from newrl.algos.sac import Critic, SAC, SACConfig
+from tests.helpers import assert_capture_matches_eager
 from newrl.algos.common.batch import stack_groups
 from newrl.algos.common.normalization import RewardNormalization, step_reward_bound
 from newrl.algos.common.support import ValueSupport
@@ -620,82 +621,51 @@ class SACEnvironmentTests(unittest.TestCase):
         self.assertEqual(len(loaded.state), len(batched_params))
 
     def test_capture_matches_eager_and_resets_after_restore(self):
-        for muon in (False, True):
-            for kind in ("scalar", "c51", "classification"):
-                with self.subTest(muon=muon, critic=kind):
-                    cfg = SACConfig(
-                        critic=kind, muon=muon, warmup_steps=4, buffer_steps=12,
-                        batch_size=8, n_steps=3, update_every=1, utd_ratio=1,
-                        num_atoms=11, actor_hidden=(16, 16), critic_hidden=(16, 16),
-                        capture_update=True,
-                    )
-                    env = StatefulEnvironment(replace(AS2WLocoFlat(), num_envs=2, graph_capture=False))
-                    captured = cfg.build(env)
-                    eager = replace(cfg, capture_update=False).build(env)
-                    captured.warmup(env, env.reset())
-                    eager.load_state_dict(captured.state_dict())
-                    critic_batch = captured.replay.sample_windows(cfg.batch_size, cfg.n_steps)
-                    actor_batch = captured.replay.sample_windows(cfg.batch_size, 1)[:, 0]
-                    for iteration in range(6):
-                        critic_batch["target_action_noise"] = torch.randn_like(critic_batch["action"])
-                        critic_batch["target_smoothing_noise"] = torch.randn_like(critic_batch["action"])
-                        actor_batch["policy_noise"] = torch.randn_like(actor_batch["action"])
-                        critic_captured = captured._critic_update(critic_batch)
-                        critic_eager = eager._critic_update(critic_batch)
-                        torch.testing.assert_close(critic_captured, critic_eager, atol=1e-5, rtol=1e-5)
-                        actor_captured = captured._actor_update(actor_batch)
-                        actor_eager = eager._actor_update(actor_batch)
-                        torch.testing.assert_close(actor_captured, actor_eager, atol=1e-5, rtol=1e-5)
-                        for expected, actual in zip(eager.parameters(), captured.parameters(), strict=True):
-                            torch.testing.assert_close(expected, actual, atol=2e-5, rtol=2e-5)
-                    self.assertIsNotNone(captured._critic_update.graph)
-                    self.assertIsNotNone(captured._actor_update.graph)
-                    captured.load_training_state_dict(captured.training_state_dict())
-                    self.assertIsNone(captured._critic_update.graph)
-                    self.assertIsNone(captured._actor_update.graph)
-                    self.assertEqual(captured._critic_update.warmup, 3)
-                    self.assertEqual(captured._actor_update.warmup, 3)
-                    for _ in range(4):
-                        captured._critic_update(critic_batch)
-                        captured._actor_update(actor_batch)
-                    self.assertIsNotNone(captured._critic_update.graph)
-                    self.assertIsNotNone(captured._actor_update.graph)
-
-    def test_residual_capture_matches_eager(self):
-        # Also covers the optimizer-free temperature update and the target-critic actor loss under capture.
-        cfg = SACConfig(critic="c51", muon=True, warmup_steps=4, buffer_steps=12,
-                        batch_size=8, n_steps=2, update_every=1, utd_ratio=1,
-                        num_atoms=11, actor_hidden=(16, 16), critic_hidden=(16, 16),
-                        actor_architecture="residual", critic_architecture="residual",
-                        entropy_strategy="log_proportional", policy_q_source="target",
-                        capture_update=True)
+        base = dict(warmup_steps=4, buffer_steps=12, batch_size=8, n_steps=3, update_every=1,
+                    utd_ratio=1, num_atoms=11, actor_hidden=(16, 16), critic_hidden=(16, 16),
+                    capture_update=True)
+        variants = [(dict(critic=kind, muon=muon), 1e-5, 2e-5)
+                    for muon in (False, True) for kind in ("scalar", "c51", "classification")]
+        # The residual row also covers the optimizer-free temperature update and the
+        # target-critic actor loss under capture.
+        variants.append((dict(critic="c51", muon=True, n_steps=2,
+                              actor_architecture="residual", critic_architecture="residual",
+                              entropy_strategy="log_proportional", policy_q_source="target"),
+                         2e-5, 3e-5))
         env = StatefulEnvironment(replace(AS2WLocoFlat(), num_envs=2, graph_capture=False))
-        captured = cfg.build(env)
-        eager = replace(cfg, capture_update=False).build(env)
-        batch, _ = captured.warmup(env, env.reset())
-        eager.load_state_dict(captured.state_dict())
-        critic_batch = captured.replay.sample_windows(cfg.batch_size, cfg.n_steps)
-        actor_batch = captured.replay.sample_windows(cfg.batch_size, 1)[:, 0]
-        for _ in range(6):
-            critic_batch["target_action_noise"] = torch.randn_like(critic_batch["action"])
-            critic_batch["target_smoothing_noise"] = torch.randn_like(critic_batch["action"])
-            actor_batch["policy_noise"] = torch.randn_like(actor_batch["action"])
-            for graph, plain, data in ((captured._critic_update, eager._critic_update, critic_batch),
-                                       (captured._actor_update, eager._actor_update, actor_batch)):
-                torch.testing.assert_close(graph(data), plain(data), atol=2e-5, rtol=2e-5)
-            for actual, expected in zip(captured.parameters(), eager.parameters(), strict=True):
-                torch.testing.assert_close(actual, expected, atol=3e-5, rtol=3e-5)
-        self.assertIsNotNone(captured._critic_update.graph)
-        self.assertIsNotNone(captured._actor_update.graph)
-        self.assertTrue(all(torch.isfinite(torch.tensor(value)) for value in captured.train_op().values()))
+        for overrides, metric_tol, parameter_tol in variants:
+            with self.subTest(**overrides):
+                cfg = SACConfig(**base | overrides)
+                captured = cfg.build(env)
+                eager = replace(cfg, capture_update=False).build(env)
+                captured.warmup(env, env.reset())
+                eager.load_state_dict(captured.state_dict())
+                critic_batch = captured.replay.sample_windows(cfg.batch_size, cfg.n_steps)
+                actor_batch = captured.replay.sample_windows(cfg.batch_size, 1)[:, 0]
+
+                def critic_inputs():
+                    critic_batch["target_action_noise"] = torch.randn_like(critic_batch["action"])
+                    critic_batch["target_smoothing_noise"] = torch.randn_like(critic_batch["action"])
+                    return critic_batch
+
+                def actor_inputs():
+                    actor_batch["policy_noise"] = torch.randn_like(actor_batch["action"])
+                    return actor_batch
+
+                assert_capture_matches_eager(
+                    self, captured, eager,
+                    {"_critic_update": critic_inputs, "_actor_update": actor_inputs},
+                    metric_tol=metric_tol, parameter_tol=parameter_tol,
+                )
+                self.assertTrue(all(torch.isfinite(torch.tensor(value)) for value in captured.train_op().values()))
 
     def test_rollout_update_and_checkpoint(self):
+        env = StatefulEnvironment(replace(AS2WLocoFlat(), num_envs=2, substeps=3, graph_capture=True))
         for kind in ("scalar", "c51", "classification"):
             with self.subTest(kind=kind):
                 cfg = SACConfig(critic=kind, warmup_steps=4, buffer_steps=12,
                                 batch_size=8, n_steps=3, update_every=1, utd_ratio=1,
                                 num_atoms=11, actor_hidden=(32,), critic_hidden=(32,))
-                env = StatefulEnvironment(replace(AS2WLocoFlat(), num_envs=2, substeps=3, graph_capture=True))
                 learner = cfg.build(env)
                 carry = env.reset()
                 carry, stats = learner.warmup(env, carry)

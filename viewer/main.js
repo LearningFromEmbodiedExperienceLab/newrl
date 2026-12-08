@@ -1,7 +1,11 @@
 import * as THREE from "three";
-import { WebGPURenderer } from "three/webgpu";
+import { Line2NodeMaterial, WebGPURenderer } from "three/webgpu";
 import { uniform } from "three/tsl";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { LineGeometry } from "three/addons/lines/LineGeometry.js";
+import { LineSegmentsGeometry } from "three/addons/lines/LineSegmentsGeometry.js";
+import { Line2 } from "three/addons/lines/webgpu/Line2.js";
+import { LineSegments2 } from "three/addons/lines/webgpu/LineSegments2.js";
 import { GaussianSplatRenderer, SplatMesh } from "gaussian-splat-lite";
 import { Axis3d, Camera, createIcons, Layers3 } from "lucide";
 import { buildGhost, buildMeshBatches, buildTerrainWireframes, instanceUpdater } from "./batches.js";
@@ -89,19 +93,155 @@ function cameraFrustum({fovY, aspect, mount}, material) {
   return {body, image};
 }
 
-function addMarkers(scene, specifications) {
-  const panel = document.querySelector("#markers");
-  panel.hidden = !specifications.length;
+const MARKER_SECTIONS = ["Sensors", "Task", "Estimators", "Scene"];
+
+function markerSections(panel) {
+  const root = panel.querySelector("div");
+  const sections = new Map();
   const controls = new Map();
-  return specifications.map(spec => {
-    const group = spec.group ?? {frame: "Frames", arrow: "Arrows", point: "Points", points: "Points"}[spec.kind];
-    if (!controls.has(group)) {
-      controls.set(group, visibilityControl(group, spec.visible, panel.querySelector("div")).input);
+  function bucket(section) {
+    if (!section) return root;
+    if (!sections.has(section)) {
+      const block = document.createElement("div");
+      block.className = "marker-section";
+      const title = document.createElement("label");
+      title.className = "marker-section-title";
+      const master = document.createElement("input");
+      master.type = "checkbox";
+      master.checked = true;
+      title.append(master, ` ${section}`);
+      const body = document.createElement("div");
+      const inputs = [];
+      master.addEventListener("change", () => {
+        for (const input of inputs) {
+          input.checked = master.checked;
+          input.dispatchEvent(new Event("change"));
+        }
+      });
+      block.append(title, body);
+      sections.set(section, {block, body, master, inputs});
     }
-    const input = controls.get(group);
+    return sections.get(section).body;
+  }
+  function control(section, group, visible) {
+    const container = bucket(section);
+    const key = `${section ?? ""}\0${group}`;
+    if (!controls.has(key)) {
+      const input = visibilityControl(group, visible, container).input;
+      controls.set(key, input);
+      const entry = section ? sections.get(section) : null;
+      if (entry) {
+        entry.inputs.push(input);
+        input.addEventListener("change", () => {
+          const on = entry.inputs.filter(item => item.checked).length;
+          entry.master.checked = on === entry.inputs.length;
+          entry.master.indeterminate = on > 0 && on < entry.inputs.length;
+        });
+      }
+    }
+    return controls.get(key);
+  }
+  function finish() {
+    const names = [
+      ...MARKER_SECTIONS.filter(name => sections.has(name)),
+      ...[...sections.keys()].filter(name => !MARKER_SECTIONS.includes(name)),
+    ];
+    for (const name of names) {
+      const entry = sections.get(name);
+      const on = entry.inputs.filter(input => input.checked).length;
+      entry.master.checked = on === entry.inputs.length;
+      entry.master.indeterminate = on > 0 && on < entry.inputs.length;
+      root.append(entry.block);
+    }
+    panel.hidden = !root.childElementCount;
+  }
+  return {control, finish};
+}
+
+// Bernstein weights of a degree at segments + 1 evenly spaced parameters, cached per pair.
+const bernsteinTables = new Map();
+function bernsteinTable(degree, segments) {
+  const key = `${degree}/${segments}`;
+  let table = bernsteinTables.get(key);
+  if (!table) {
+    table = new Float32Array((segments + 1) * (degree + 1));
+    for (let k = 0; k <= segments; k++) {
+      const t = k / segments;
+      let binomial = 1;
+      for (let i = 0; i <= degree; i++) {
+        table[k * (degree + 1) + i] = binomial * t ** i * (1 - t) ** (degree - i);
+        binomial = binomial * (degree - i) / (i + 1);
+      }
+    }
+    bernsteinTables.set(key, table);
+  }
+  return table;
+}
+
+// Rewrite a Bézier marker's segments from packed control points; grow its buffer only when needed.
+function drawCurves(marker, degree, controls) {
+  const {spec} = marker;
+  const width = 3 * (degree + 1);
+  const count = controls.length / width;
+  const capacity = count * spec.segments;
+  if (!marker.curves || marker.curves.geometry.attributes.instanceStart.count < capacity) {
+    marker.curves?.removeFromParent();
+    marker.curves?.geometry.dispose();
+    marker.curves?.material.dispose();
+    const geometry = new LineSegmentsGeometry();
+    geometry.setPositions(new Float32Array(6 * Math.max(capacity, 2 * spec.segments)));
+    marker.curves = new LineSegments2(geometry, new Line2NodeMaterial({
+      color: spec.color, linewidth: spec.size, worldUnits: true,
+    }));
+    marker.curves.frustumCulled = false;
+    marker.geometry.add(marker.curves);
+  }
+  const weights = bernsteinTable(degree, spec.segments);
+  const segments = marker.curves.geometry.attributes.instanceStart.data;
+  const out = segments.array;
+  const point = [0, 0, 0];
+  let offset = 0;
+  for (let c = 0; c < count; c++) {
+    const base = c * width;
+    for (let k = 0; k <= spec.segments; k++) {
+      point[0] = point[1] = point[2] = 0;
+      for (let i = 0; i <= degree; i++) {
+        const w = weights[k * (degree + 1) + i];
+        point[0] += w * controls[base + 3 * i];
+        point[1] += w * controls[base + 3 * i + 1];
+        point[2] += w * controls[base + 3 * i + 2];
+      }
+      // Each interior point ends one segment and starts the next.
+      if (k > 0) { out.set(point, offset + 3); offset += 6; }
+      if (k < spec.segments) out.set(point, offset);
+    }
+  }
+  segments.needsUpdate = true;
+  marker.curves.geometry.instanceCount = capacity;
+}
+
+function addMarkers(scene, specifications, sections) {
+  const panel = document.querySelector("#markers");
+  return specifications.map(spec => {
+    const group = spec.group ?? {
+      frame: "Frames", arrow: "Arrows", point: "Points", points: "Points", trajectory: "Trajectories",
+      bezier: "Curves",
+    }[spec.kind];
+    const input = sections.control(spec.section, group, spec.visible);
     let geometry;
     let arrow;
-    if (spec.kind === "frame") {
+    let line = null;
+    if (spec.kind === "trajectory") {
+      // Allocate every segment once; frames only rewrite the used prefix.
+      const lineGeometry = new LineGeometry();
+      lineGeometry.setPositions(new Float32Array(3 * spec.length));
+      line = new Line2(lineGeometry, new Line2NodeMaterial({
+        color: spec.color, linewidth: spec.size, worldUnits: true,
+      }));
+      line.frustumCulled = false;
+      geometry = new THREE.Group();
+      geometry.add(line);
+    } else if (spec.kind === "frame") {
       geometry = new THREE.AxesHelper(spec.size);
       geometry.material.depthTest = false;
       geometry.renderOrder = 2;
@@ -111,7 +251,7 @@ function addMarkers(scene, specifications) {
       );
       geometry = new THREE.Group();
       geometry.add(arrow);
-    } else if (spec.kind === "points") {
+    } else if (spec.kind === "points" || spec.kind === "bezier") {
       geometry = new THREE.Group();
     } else {
       geometry = new THREE.Mesh(
@@ -126,7 +266,7 @@ function addMarkers(scene, specifications) {
     geometry.quaternion.fromArray(spec.pose, 3);
     root.visible = input.checked && spec.body === null;
     scene.add(root);
-    return {spec, root, geometry, input, arrow, points: null};
+    return {spec, root, geometry, input, arrow, points: null, line, trajectory: null, curves: null, drawn: null};
   });
 }
 
@@ -246,7 +386,7 @@ async function main() {
     document.querySelector("#scene-transfer").textContent =
       `${(sceneTiming.encodedBodySize / 1048576).toFixed(2)} MiB / ${(sceneTiming.duration / 1000).toFixed(2)} s`;
   }
-  if (manifest.protocol !== 6) {
+  if (manifest.protocol !== 8) {
     throw new Error("Viewer protocol mismatch. Rebuild the viewer on the simulation host and reload.");
   }
   recordingActive = setupRecording(renderer.domElement, resize);
@@ -288,8 +428,12 @@ async function main() {
   for (const target of manifest.targets) {
     offsets[target.world] ??= new THREE.Vector3().fromArray(target.offset);
   }
+  const markerPanel = document.querySelector("#markers");
+  const sections = markerSections(markerPanel);
   const ghosts = manifest.ghosts.map(spec => {
-    const {input} = visibilityControl(spec.name, true);
+    const input = spec.section
+      ? sections.control(spec.section, spec.name, true)
+      : visibilityControl(spec.name, true).input;
     return {...buildGhost(scene, spec, geometries, offsets), input};
   });
   manifest.targets.forEach(({world, name}, index) => {
@@ -302,7 +446,8 @@ async function main() {
     scene.add(body);
     return {input, body, image};
   });
-  const markers = addMarkers(scene, manifest.markers);
+  const markers = addMarkers(scene, manifest.markers, sections);
+  sections.finish();
   const cloudOffset = new THREE.Vector3();
   function placeCloud(cloud, spec) {
     cloudOffset.fromArray(manifest.targets[Number(targetSelect.value)]?.offset ?? [0, 0, 0]);
@@ -569,6 +714,36 @@ async function main() {
         const {spec, root, geometry, input, arrow} = marker;
         root.visible = input.checked;
         if (!root.visible) continue;
+        if (spec.kind === "trajectory") {
+          const encoded = to.markerTrajectories?.[spec.name]?.[selected?.world];
+          root.visible = Boolean(encoded);
+          if (!root.visible) continue;
+          root.position.fromArray(selected.offset);
+          if (marker.trajectory !== encoded) {
+            marker.trajectory = encoded;
+            const points = new Float32Array(Uint8Array.fromBase64(encoded).buffer);
+            const segments = marker.line.geometry.attributes.instanceStart.data;
+            const count = points.length / 3 - 1;
+            for (let i = 0; i < count; i++) segments.array.set(points.subarray(3 * i, 3 * i + 6), 6 * i);
+            segments.needsUpdate = true;
+            marker.line.geometry.instanceCount = Math.max(count, 0);
+          }
+          root.visible = marker.line.geometry.instanceCount > 0;
+          continue;
+        }
+        if (spec.kind === "bezier") {
+          const entry = to.markerCurves?.[spec.name];
+          const encoded = entry?.worlds[selected?.world];
+          root.visible = Boolean(encoded);
+          if (!root.visible) continue;
+          root.position.fromArray(selected.offset);
+          if (marker.drawn !== encoded) {
+            marker.drawn = encoded;
+            drawCurves(marker, entry.degree, new Float32Array(Uint8Array.fromBase64(encoded).buffer));
+          }
+          root.visible = marker.curves.geometry.instanceCount > 0;
+          continue;
+        }
         if (spec.kind === "points") {
           const positions = to.markerPoints[spec.name]?.[selected?.world];
           root.visible = Boolean(positions?.length);

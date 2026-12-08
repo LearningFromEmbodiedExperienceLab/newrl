@@ -20,6 +20,7 @@ from newrl.configs import EnvironmentConfig
 from newrl.tasks.locomotion import G1LocoFlat
 from newrl.tasks.locomotion import M20SLocoFlat
 from newrl.tasks.locomotion import SpotLocoFlat
+from newrl.tasks.common import proprioception
 from newrl.sensors import ContactSensorConfig
 from newrl.env import StatefulEnvironment, StatelessEnvironment
 from newrl.assets.robots import ActuatorGroup, RobotConfig
@@ -423,6 +424,9 @@ class EnvironmentTests(unittest.TestCase):
                 cfg.mdp.root_xy_noise = 0.0
                 cfg.mdp.root_yaw_noise = 0.0
                 cfg.mdp.heading_probability = 0.0
+                # Each world hashes its own observation noise, which no
+                # reflection can match, so compare the clean observations.
+                cfg.mdp.observations["proprio"] = proprioception(cfg.mdp.root_body, 1)
                 env = StatefulEnvironment(cfg)
                 env.reset()
                 env.mdp_state["velocity_command"][:] = torch.tensor(
@@ -493,26 +497,27 @@ class EnvironmentTests(unittest.TestCase):
                     batch_size=[2],
                 )
                 seen = torch.zeros((2, 4), dtype=torch.bool, device=env.device)
+                term = dict(env.mdp.rewards["gait"].terms)["feet_air_time"]
                 for _ in range(30):
                     sim, mdp, transition = env.step(sim, mdp, inputs)
                     actual = stateful.step_(inputs)["next"]
                     torch.testing.assert_close(actual, transition, atol=2e-3, rtol=2e-3)
                     seen |= transition["physical_state", "feet_ground", "first_contact"]
+                    air = transition["physical_state", "feet_ground", "current_air_time"]
+                    in_range = (air > term.threshold_min) & (air < term.threshold_max)
+                    expected_reward = term.weight * in_range.sum(-1, keepdim=True)
+                    torch.testing.assert_close(
+                        _reward_term(
+                            env, transition, "gait", "feet_air_time"
+                        ),
+                        expected_reward.float(),
+                    )
                 self.assertTrue(seen.any(dim=-1).all())
                 sensor = transition["physical_state", "feet_ground"]
                 self.assertTrue(sensor["current_contact_pose_valid"].any(dim=-1).all())
                 self.assertTrue(torch.isfinite(sensor["current_contact_pose_w"]).all())
                 self.assertEqual(sensor["current_contact_pose_w"].shape[-1], 7)
                 self.assertEqual(sensor["last_contact_pose_w"].shape[-1], 7)
-                air = sensor["current_air_time"]
-                weight = dict(env.mdp.rewards["regularization"].terms)["feet_air_time"].weight
-                expected_reward = weight * ((air > 0.05) & (air < 0.5)).sum(
-                    -1, keepdim=True
-                )
-                torch.testing.assert_close(
-                    _reward_term(env, transition, "regularization", "feet_air_time"),
-                    expected_reward.float(),
-                )
                 next_sim, next_mdp, expected = env.step(sim, mdp, inputs)
                 env.step(next_sim, next_mdp, inputs)
                 _, _, replay = env.step(sim, mdp, inputs)
@@ -645,13 +650,13 @@ class EnvironmentTests(unittest.TestCase):
                 self.assertTrue((force[..., 2][loaded] > 0).all())
                 privileged = transition["observation", "privileged"]
                 torch.testing.assert_close(privileged[:, -4:], loaded.float())
-                slip = dict(env.mdp.rewards["regularization"].terms)["foot_slip"]
+                slip = dict(env.mdp.rewards["gait"].terms)["foot_slip"]
                 twist = transition["physical_state", "robot", "body_twist_w"].index_select(
                     -2, slip._velocity._indices
                 )
                 feet_xy = twist[..., :2]
                 torch.testing.assert_close(
-                    _reward_term(env, transition, "regularization", "foot_slip"),
+                    _reward_term(env, transition, "gait", "foot_slip"),
                     -0.5 * (feet_xy.square().sum(-1) * loaded).sum(-1, keepdim=True),
                 )
                 next_sim, next_mdp, expected = env.step(sim, mdp, inputs)
