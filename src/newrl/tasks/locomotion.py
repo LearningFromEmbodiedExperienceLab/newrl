@@ -253,6 +253,7 @@ def SpotArmLoco(*, history: int = 1, contact_observation: bool = False, foot_sli
         # Horizontal pulls at the gripper, about 10-40 N on the 39 kg robot.
         "gripper_pull": RandomForcePulse(
             body="arm_link_fngr", wait_s=(1.0, 4.0), duration_s=(0.5, 2.0), acceleration=(0.25, 1.0),
+            collision_contacts=False,
         ),
     }
     task.randomization = DomainRandomizationConfig(

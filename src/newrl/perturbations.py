@@ -5,7 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import blake2b
 from itertools import product
-from math import isfinite
+from math import isfinite, pi
 from typing import TYPE_CHECKING, override
 
 import newton
@@ -51,7 +51,11 @@ class Perturbation(ABC):
 
 @dataclass(frozen=True, kw_only=True)
 class RandomForcePulse(PerturbationConfig):
-    """Horizontal force at a link-local contact point, scaled by nominal entity mass."""
+    """Horizontal force at a link-local contact point, scaled by nominal entity mass.
+
+    ``collision_contacts`` samples eight points on the link's collision bounds.
+    Set it to false to apply at the link center of mass (no torque, no shapes).
+    """
 
     entity: str = "robot"
     body: str = "base"
@@ -59,6 +63,7 @@ class RandomForcePulse(PerturbationConfig):
     duration_s: tuple[float, float] = (0.5, 1.0)
     acceleration: tuple[float, float] = (1.0, 3.0)
     contact_points: tuple[tuple[float, float, float], ...] | None = None
+    collision_contacts: bool = True
     direction_spread_deg: float = 30.0
     seed: int = 0
 
@@ -71,13 +76,14 @@ class RandomForcePulse(PerturbationConfig):
             raise ValueError("Perturbation seed must be in [0, 2**64)")
         if not 0 <= self.direction_spread_deg < 90:
             raise ValueError("direction_spread_deg must be in [0, 90)")
-        if self.contact_points is not None and (
-            not self.contact_points or any(
+        if self.contact_points is not None:
+            if not self.collision_contacts:
+                raise ValueError("contact_points requires collision_contacts")
+            if not self.contact_points or any(
                 len(point) != 3 or not all(isfinite(x) for x in point)
                 for point in self.contact_points
-            )
-        ):
-            raise ValueError("contact_points must contain finite link-local XYZ coordinates")
+            ):
+                raise ValueError("contact_points must contain finite link-local XYZ coordinates")
 
     @override
     def bind(self, scene: "Scene", name: str) -> Perturbation:
@@ -94,14 +100,17 @@ class RandomForcePulse(PerturbationConfig):
         nominal_mass = masses[entity.body_indices].sum(dim=-1)
         model = scene.model
         com = wp.to_torch(model.body_com)[body_ids]
-        points = (
-            _collision_contact_points(model, int(body_ids[0]))
-            if self.contact_points is None else nominal_mass.new_tensor(self.contact_points)
-        )
-        inward = com[:, None, :2] - points[:, :2]
-        if (inward.norm(dim=-1) <= 1e-6).any():
-            raise ValueError("Force pulse points need a horizontal offset from the link COM")
-        angles = torch.atan2(inward[..., 1], inward[..., 0])
+        if not self.collision_contacts:
+            points, angles = com, None
+        else:
+            points = (
+                _collision_contact_points(model, int(body_ids[0]))
+                if self.contact_points is None else nominal_mass.new_tensor(self.contact_points)
+            )
+            inward = com[:, None, :2] - points[:, :2]
+            if (inward.norm(dim=-1) <= 1e-6).any():
+                raise ValueError("Force pulse points need a horizontal offset from the link COM")
+            angles = torch.atan2(inward[..., 1], inward[..., 0])
         return _ForcePulse(
             self, name, body_ids, nominal_mass, scene.control_dt, points, angles, model.body_com,
         )
@@ -208,10 +217,14 @@ class _ForcePulse(Perturbation):
         self._remaining.copy_(torch.where(
             start, self._steps(duration, self.config.duration_s), self._remaining,
         ).sub(1).clamp_min(0))
-        index = (contact * len(self._points)).long()
-        point = self._points[index.squeeze(-1)]
-        inward = self._angles.gather(1, index)
-        angle = inward + (2 * direction - 1) * (self.config.direction_spread_deg * torch.pi / 180)
+        if self._angles is None:
+            point = self._points
+            angle = direction * (2 * pi)
+        else:
+            index = (contact * len(self._points)).long()
+            point = self._points[index.squeeze(-1)]
+            inward = self._angles.gather(1, index)
+            angle = inward + (2 * direction - 1) * (self.config.direction_spread_deg * torch.pi / 180)
         low, high = self.config.acceleration
         magnitude = (low + (high - low) * strength) * self._mass[:, None]
         local_direction = torch.cat((angle.cos(), angle.sin(), torch.zeros_like(angle)), dim=-1)

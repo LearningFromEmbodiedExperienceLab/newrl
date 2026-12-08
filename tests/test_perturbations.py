@@ -118,3 +118,27 @@ class ForcePulseTests(unittest.TestCase):
         playback.update()
         rows = viewer.set_marker_vectors.call_args.args[1]
         torch.testing.assert_close(rows[:, 3:], torch.zeros(1, 3))
+
+    def test_com_force_needs_no_collision_shapes(self):
+        builder = newton.ModelBuilder()
+        builder.add_body(mass=2.0, inertia=wp.mat33(1, 0, 0, 0, 1, 0, 0, 0, 1))
+        model = builder.finalize(device="cpu")
+        wp.to_torch(model.body_com)[0] = torch.tensor([0.1, -0.2, 0.3])
+        entity = SimpleNamespace(body_indices=torch.tensor([[0]]), find_bodies=lambda name: ([0], [name]))
+        scene = SimpleNamespace(model=model, entities={"robot": entity}, control_dt=0.02)
+        with self.assertRaisesRegex(ValueError, "no collision shapes"):
+            RandomForcePulse(wait_s=(0.02, 0.02), duration_s=(0.04, 0.04)).bind(scene, "push")
+        pulse = RandomForcePulse(
+            wait_s=(0.02, 0.02), duration_s=(0.04, 0.04), acceleration=(3.0, 3.0),
+            collision_contacts=False,
+        ).bind(scene, "push")
+        state = model.state()
+        pulse.reset(slice(None), restart=True)
+        pulse.begin_step(state)
+        pulse.begin_step(state)
+        pulse.apply_substep(state)
+        wrench = wp.to_torch(state.body_f)
+        torch.testing.assert_close(wrench[0, :3].norm(), torch.tensor(6.0))
+        torch.testing.assert_close(wrench[0, 3:], torch.zeros(3), atol=1e-5, rtol=0)
+        with self.assertRaisesRegex(ValueError, "collision_contacts"):
+            RandomForcePulse(collision_contacts=False, contact_points=((1.0, 0.0, 0.0),))
