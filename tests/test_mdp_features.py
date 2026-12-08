@@ -18,7 +18,8 @@ from newrl.mdp.rewards import (
     BodyLinearVelocity2,
     BodyUpright,
     RaibertHeuristic,
-    SoftLanding,
+    SoftLandingForce,
+    SoftLandingSpeed,
     FeetAirTimeInRange,
     FeetAirTimeOnContact,
     FootSlip,
@@ -69,15 +70,58 @@ class MDPTests(unittest.TestCase):
             ])},
         }, [2])
         state = TensorDict({}, [2])
-        all_bodies = SoftLanding("feet", weight=0.5, threshold=0.0)._initialize(scene)
+        all_bodies = SoftLandingForce("feet", weight=0.5, threshold=0.0)._initialize(scene)
         torch.testing.assert_close(all_bodies(physical, state), torch.tensor([[-58.5], [-4.0]]))
-        feet = SoftLanding("feet", weight=1.0, threshold=0.0, body_names=".*_foot")._initialize(scene)
+        feet = SoftLandingForce("feet", weight=1.0, threshold=0.0, body_names=".*_foot")._initialize(scene)
         torch.testing.assert_close(feet(physical, state), torch.tensor([[-17.0], [0.0]]))
-        excess = SoftLanding("feet", weight=1.0, threshold=10.0)._initialize(scene)
+        excess = SoftLandingForce("feet", weight=1.0, threshold=10.0)._initialize(scene)
         torch.testing.assert_close(excess(physical, state), torch.tensor([[-92.0], [0.0]]))
         self.assertEqual(feet.physical_fields, frozenset({("feet", "impact_force_w")}))
         with self.assertRaisesRegex(ValueError, "does not match"):
-            SoftLanding("feet", entity="parcel", weight=1.0, threshold=0.0)._initialize(scene)
+            SoftLandingForce("feet", entity="parcel", weight=1.0, threshold=0.0)._initialize(scene)
+
+    def test_soft_landing_velocity_penalizes_downward_touchdown_speed(self):
+        config = SimpleNamespace(entity="robot", body_names=("left_foot", "right_foot"), track_first_contact=True)
+        sensor = SimpleNamespace(
+            config=config,
+            track_history=True,
+            body_ids=torch.zeros(2, 2),
+            find_bodies=lambda names, preserve_order=False: (
+                [0, 1] if names == ".*_foot" else [0, 1, 2],
+                None,
+            ),
+        )
+        robot = RobotEntity(
+            joint_names=(), joint_q_indices=None, joint_qd_indices=None, joint_target_indices=None,
+            root_q_indices=None, default_position=None,
+            body_names=("base", "left_foot", "right_foot"),
+            body_indices=torch.tensor([[0, 1, 2]]),
+        )
+        scene = SimpleNamespace(
+            resolve_physical_fields=lambda _: None,
+            sensors={"feet": sensor},
+            entities={"robot": robot},
+        )
+        term = SoftLandingSpeed("feet", weight=2.0, body_names=".*_foot")._initialize(scene)
+        physical = TensorDict({
+            "robot": {"body_twist_w": torch.tensor([
+                [[0.0] * 6, [0.0, 0.0, 2.0, 0.0, 0.0, 0.0], [-1.0, 0.0, -3.0, 0.0, 0.0, 0.0]],
+                [[0.0] * 6, [-2.0, 0.0, -1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.5, 0.0, 0.0, 0.0]],
+            ])},
+            "feet": {"first_contact": torch.tensor([[False, True], [True, False]])},
+        }, [2])
+        state = TensorDict({}, [2])
+        # World z down is negative; upward speed at touchdown is clipped to zero.
+        torch.testing.assert_close(term(physical, state), torch.tensor([[-18.0], [-2.0]]))
+        physical.set(("feet", "first_contact"), physical["feet", "first_contact"].unsqueeze(-1))
+        torch.testing.assert_close(term(physical, state), torch.tensor([[-18.0], [-2.0]]))
+        deadband = SoftLandingSpeed("feet", weight=2.0, threshold=2.0, body_names=".*_foot")._initialize(scene)
+        # Batch 0: vz=-3 -> excess 1 -> 1; batch 1: vz=-1 -> zero excess below deadband.
+        torch.testing.assert_close(deadband(physical, state), torch.tensor([[-2.0], [0.0]]))
+        self.assertEqual(
+            term.physical_fields,
+            frozenset({("feet", "first_contact"), ("robot", "body_twist_w")}),
+        )
 
     def test_body_upright_is_clamped_cosine(self):
         scene = SimpleNamespace(
@@ -538,7 +582,7 @@ class RewardRangeTests(unittest.TestCase):
             self.assertEqual(penalty(weight=-2.0).range, (0.0, float("inf")))
             self.assertEqual(penalty(weight=0.0).range, (0.0, 0.0))
         self.assertEqual(FootSlip("feet", weight=2.0).range, (-float("inf"), 0.0))
-        self.assertEqual(SoftLanding("feet", weight=2.0, threshold=50.0).range, (-float("inf"), 0.0))
+        self.assertEqual(SoftLandingForce("feet", weight=2.0, threshold=50.0).range, (-float("inf"), 0.0))
 
     def test_tracking_and_bound_air_time_ranges(self):
         velocity = BodyLinearVelocity("robot", "base")

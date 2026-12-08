@@ -186,7 +186,7 @@ Immediately after reset, selected worlds report zero force until they step.
 first-contact event (`first_contact`) records any unloaded-to-loaded
 transition during the control step, including contact on the first substep
 after reset. `impact_force_w` is the unweighted sum of substep forces on
-those transitions, so stance load is omitted. `SoftLanding` penalizes the
+those transitions, so stance load is omitted. `SoftLandingForce` penalizes the
 excess of that magnitude over a newton deadband. `track_air_time` follows Isaac
 Lab and times both phases: `current_air_time` accumulates while unloaded and
 `current_contact_time` while loaded, each resetting to zero in the other phase,

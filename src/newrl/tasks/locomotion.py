@@ -31,7 +31,8 @@ from newrl.mdp.rewards import (
     Survival,
     TrackVelocity,
     UndesiredContact,
-    SoftLanding,
+    SoftLandingForce,
+    SoftLandingSpeed,
 )
 from newrl.mdp.velocity import VelocityMDP
 from newrl.perturbations import RandomForcePulse
@@ -70,7 +71,6 @@ def _velocity_task(
         sensors["calves_ground"] = ContactSensorConfig("robot", calves)
     gait: dict[str, RewardTerm] = {}
     if foot_slip_weight is not None:
-        gait["feet_air_time"] = FeetAirTimeInRange(sensor="feet_ground", weight=0.05, threshold_min=0.2, threshold_max=0.5)
         gait["foot_slip"] = FootSlip(sensor="feet_ground", weight=foot_slip_weight)
     regularization["survival"] = Survival(weight=1.0)
     rewards = {
@@ -91,7 +91,11 @@ def _velocity_task(
             "command": ObservationGroup({"velocity_command": velocity_command}),
         },
         rewards=rewards,
-        metrics={"feet_contact": BodyContactCount("feet_ground")},
+        metrics={
+            "feet_contact_count": BodyContactCount("feet_ground"),
+            "feet_impact_speed": SoftLandingSpeed("feet_ground", weight=1.0),
+            "feet_impact_force": SoftLandingForce("feet_ground", weight=1.0, threshold=0.0),
+        },
         terminations={"tilt": TiltTermination("robot", base)},
         truncations={"timeout": Timeout(1000)},
     )
@@ -142,10 +146,11 @@ def SpotLocoFlat(*, history: int = 1, contact_observation: bool = False, foot_sl
     # terms["feet_air_time"] = FeetAirTimeInRange(sensor="feet_ground", weight=0.1, threshold_min=0.2, threshold_max=0.8)
     terms["duty_cycle"] = FeetDutyCycle(
         sensor="feet_ground", base=BodyLinearVelocity("robot", "base_link", frame="body"),
-        weight=0.1, cycle_time=0.6,
+        weight=0.1, cycle_time=0.7,
     )
     terms["timing_variance"] = FeetTimingVariance(sensor="feet_ground", weight=2.0)
     terms["foot_clearance"] = FootClearance(sensor="feet_ground", weight=0.2, target_height=0.1)
+    terms["soft_landing_speed"] = SoftLandingSpeed("feet_ground", weight=1.0, threshold=0.1)
     task.mdp.rewards["gait"] = RewardGroup(terms)
     task.mdp.terminations["illegal_contact"] = IllegalContact("illegal_ground")
     return task
@@ -189,7 +194,7 @@ def G1LocoFlat(*, history: int = 1, contact_observation: bool = False, foot_slip
     ))
     task.mdp.rewards["gait"] = RewardGroup((
         *task.mdp.rewards["gait"].terms,
-        ("soft_landing", SoftLanding("feet_ground", weight=0.02, threshold=50.0)),
+        ("soft_landing", SoftLandingForce("feet_ground", weight=0.02, threshold=50.0)),
     ))
     return task
 
