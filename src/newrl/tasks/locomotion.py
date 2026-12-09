@@ -38,6 +38,7 @@ from newrl.mdp.rewards import (
     Survival,
     TrackVelocity,
     UndesiredContact,
+    VelocityCommandError,
     SoftLandingForce,
     SoftLandingSpeed,
 )
@@ -84,8 +85,14 @@ def _velocity_task(
         gait["foot_slip"] = FootSlip(sensor="feet_ground", weight=foot_slip_weight)
     regularization["survival"] = Survival(weight=1.0)
     rewards = {
+        # The exponential scores reward fine tracking near the command. The
+        # capped error penalty carries the pull home from far away, where the
+        # exponentials flatten out and standing still is otherwise a local
+        # optimum. Its weight stays below the survival weight, so standing
+        # still always beats falling.
         "tracking": RewardGroup({
             "track_xy_velocity": TrackVelocity(BodyLinearVelocity("robot", base, frame="yaw"), slice(0, 2), weight=1.5, sigma=0.5),
+            "xy_velocity_error": VelocityCommandError(BodyLinearVelocity("robot", base, frame="yaw"), slice(0, 2), weight=0.5, cap=1.5),
             "track_yaw_rate": TrackVelocity(BodyAngularVelocity("robot", base, frame="yaw"), slice(2, 3), weight=1.0, sigma=0.5),
         }),
         "regularization": RewardGroup(regularization),
@@ -222,8 +229,12 @@ def SpotArmLoco(*, history: int = 1, contact_observation: bool = False, foot_sli
     })
     mdp.rewards["tracking"] = RewardGroup((
         *mdp.rewards["tracking"].terms,
-        ("track_height", TrackBodyHeight(BodyHeight("robot", "base_link"), weight=1.0, sigma=0.05)),
-        ("track_pitch", TrackBodyPitch(ProjectedGravity("robot", "base_link"), weight=1.0, sigma=0.2)),
+        # Walking bobs and tilts the base, so a tight posture tolerance makes
+        # standing rigidly worth more than tracking the velocity command. These
+        # sigmas admit the motion of a normal gait: tightening height to 0.05
+        # costs two thirds of the commanded speed.
+        ("track_height", TrackBodyHeight(BodyHeight("robot", "base_link"), weight=1.0, sigma=0.12)),
+        ("track_pitch", TrackBodyPitch(ProjectedGravity("robot", "base_link"), weight=1.0, sigma=0.4)),
     ))
     # Effort penalties cover the policy's legs; the arm follows its command.
     mdp.rewards["regularization"] = RewardGroup((

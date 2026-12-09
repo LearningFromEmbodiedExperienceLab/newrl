@@ -29,6 +29,7 @@ from newrl.mdp.rewards import (
     JointEnergy1,
     JointVel2,
     TrackVelocity,
+    VelocityCommandError,
     _JointTerm,
 )
 
@@ -598,6 +599,39 @@ class RewardRangeTests(unittest.TestCase):
             torch.tensor([[2.0 * math.exp(-0.5)], [2.0 * math.exp(-0.04)]]),
         )
 
+    def test_velocity_command_error_slope_is_constant_until_the_cap(self):
+        robot = RobotEntity(
+            joint_names=(), joint_q_indices=None, joint_qd_indices=None, joint_target_indices=None,
+            root_q_indices=None, default_position=None,
+            body_names=("robot/base",),
+            body_indices=torch.zeros(1, 1, dtype=torch.long),
+        )
+        scene = SimpleNamespace(model=None, entities={"robot": robot})
+        term = VelocityCommandError(
+            BodyLinearVelocity("robot", "base"), slice(0, 2), weight=0.5, cap=1.5,
+        )._initialize(scene)
+        physical = TensorDict({"robot": {"body_twist_w": torch.zeros(5, 1, 6)}}, [5])
+        command = TensorDict({"velocity_command": torch.tensor([
+            [0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [1.0, 0.0, 0.0], [3.0, 0.0, 0.0], [5.0, 0.0, 0.0],
+        ])}, [5])
+        scores = term(physical, command)
+        torch.testing.assert_close(
+            scores,
+            torch.tensor([[0.0], [-0.5 / 3.0], [-1.0 / 3.0], [-0.5], [-0.5]]),
+            atol=1e-6, rtol=1e-6,
+        )
+        # Equal error steps cost the same, unlike the exponential score, whose
+        # own steps would shrink towards zero. Past the cap the penalty is flat.
+        slopes = scores[:3].diff(dim=0).squeeze(-1)
+        torch.testing.assert_close(slopes[0], slopes[1])
+        self.assertEqual(scores[4].item(), scores[3].item())
+        # The gradient stays finite where the command is met exactly.
+        velocity = torch.zeros(1, 1, 6, requires_grad=True)
+        term(TensorDict({"robot": {"body_twist_w": velocity}}, [1]), command[:1]).sum().backward()
+        self.assertTrue(torch.isfinite(velocity.grad).all())
+        with self.assertRaisesRegex(ValueError, "cap must be finite and positive"):
+            VelocityCommandError(BodyLinearVelocity("robot", "base"), slice(0, 2), 0.5, 0.0)
+
     def test_penalty_ranges_follow_weight_sign(self):
         for penalty in (ActionRate, JointAcc2, JointEnergy1, JointVel2, JointDeviation2):
             self.assertEqual(penalty(weight=2.0).range, (-float("inf"), 0.0))
@@ -611,6 +645,7 @@ class RewardRangeTests(unittest.TestCase):
         self.assertEqual(TrackVelocity(velocity, slice(2), 0.5, 1.0).range, (0.0, 0.5))
         self.assertEqual(TrackVelocity(velocity, slice(2), -0.5, 1.0).range, (-0.5, 0.0))
         self.assertEqual(TrackVelocity(velocity, slice(2), 0.5, 1.0, auto_scale=True).range, (0.0, 0.5))
+        self.assertEqual(VelocityCommandError(velocity, slice(2), 0.5, 1.5).range, (-0.5, 0.0))
         scene = SimpleNamespace(
             resolve_physical_fields=lambda _: None,
             sensors={"feet": SimpleNamespace(body_ids=torch.zeros(2, 4))},

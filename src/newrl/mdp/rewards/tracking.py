@@ -18,6 +18,17 @@ if TYPE_CHECKING:
     from newrl.scene import Scene
 
 
+def command_error(
+    velocity: BodyLinearVelocity | BodyAngularVelocity,
+    components: slice,
+    physical_state: TensorDict,
+    mdp_state: TensorDict,
+) -> torch.Tensor:
+    """Measured minus commanded velocity for the selected command components."""
+    measured = velocity(physical_state, mdp_state)[:, 0, components]
+    return measured - mdp_state["velocity_command"][:, components]
+
+
 @dataclass(frozen=True)
 class TrackVelocity:
     """Exponentially reward matching a command component in the yaw frame.
@@ -31,7 +42,7 @@ class TrackVelocity:
     components: slice
     weight: float
     sigma: float
-    auto_scale: bool = False
+    auto_scale: bool = False # FIXME: deprecated, will be removed
 
     def __post_init__(self) -> None:
         if not isfinite(self.sigma) or self.sigma <= 0:
@@ -49,13 +60,55 @@ class TrackVelocity:
         return replace(self, velocity=self.velocity._initialize(scene))
 
     def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
-        measured = self.velocity(physical_state, mdp_state)[:, 0, self.components]
-        target = mdp_state["velocity_command"][:, self.components]
-        squared_error = (measured - target).square().sum(dim=-1, keepdim=True)
+        error = command_error(self.velocity, self.components, physical_state, mdp_state)
+        squared_error = error.square().sum(dim=-1, keepdim=True)
         sigma2 = self.sigma**2
         if self.auto_scale:
+            target = mdp_state["velocity_command"][:, self.components]
             sigma2 = (2.0 * target.square().sum(dim=-1, keepdim=True)).clamp_min(sigma2)
         return self.weight * (-squared_error / sigma2).exp()
+
+
+@dataclass(frozen=True)
+class VelocityCommandError:
+    """Penalize the command error norm with a constant, capped slope.
+
+    ``-w ‖v - cmd‖ / cap``, capped at ``-w``. The exponential score of
+    :class:`TrackVelocity` flattens out once the error passes a few sigma, so a
+    policy that stands still feels almost no pull toward the command and can
+    settle there to save actuation cost. This slope is the same at every error,
+    which removes that plateau. The cap keeps the per-step penalty bounded, so
+    the reward range stays finite for categorical critics and a standing robot
+    still scores above a fallen one whenever ``weight`` stays below the
+    survival weight.
+    """
+
+    velocity: BodyLinearVelocity | BodyAngularVelocity
+    components: slice
+    weight: float
+    cap: float
+
+    def __post_init__(self) -> None:
+        if not isfinite(self.cap) or self.cap <= 0:
+            raise ValueError("VelocityCommandError cap must be finite and positive")
+
+    @property
+    def range(self) -> tuple[float, float]:
+        return weighted_range(-self.weight, 1.0)
+
+    @property
+    def physical_fields(self) -> frozenset[tuple[str, str]]:
+        return self.velocity.physical_fields
+
+    def _initialize(self, scene: "Scene") -> Self:
+        return replace(self, velocity=self.velocity._initialize(scene))
+
+    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
+        error = command_error(self.velocity, self.components, physical_state, mdp_state)
+        # Floor the squared norm so the gradient stays finite at zero error,
+        # which imagined rollouts differentiate through.
+        norm = error.square().sum(dim=-1, keepdim=True).clamp_min(1e-12).sqrt()
+        return -self.weight * norm.clamp_max(self.cap) / self.cap
 
 
 @dataclass(frozen=True)
