@@ -9,6 +9,9 @@ _RUN_PART = re.compile(r"[A-Za-z0-9_.-]+")
 _CHECKPOINT = re.compile(r"checkpoint_([0-9]+)\.pt")
 
 
+CHECKPOINT_CACHE_DIR = Path(".cache/wandb-checkpoints")
+
+
 def resolve_checkpoint(spec: str, cache_dir: Path) -> Path:
     """Fetch the latest uploaded checkpoint or a pinned run iteration."""
     if not spec.startswith("run:"):

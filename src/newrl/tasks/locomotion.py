@@ -86,14 +86,13 @@ def _velocity_task(
     regularization["survival"] = Survival(weight=1.0)
     rewards = {
         # The exponential scores reward fine tracking near the command. The
-        # capped error penalty carries the pull home from far away, where the
+        # error penalty carries the pull home from far away, where the
         # exponentials flatten out and standing still is otherwise a local
-        # optimum. Its weight stays below the survival weight, so standing
-        # still always beats falling.
+        # optimum.
         "tracking": RewardGroup({
-            "track_xy_velocity": TrackVelocity(BodyLinearVelocity("robot", base, frame="yaw"), slice(0, 2), weight=1.5, sigma=0.5),
-            "xy_velocity_error": VelocityCommandError(BodyLinearVelocity("robot", base, frame="yaw"), slice(0, 2), weight=0.5, cap=1.5),
-            "track_yaw_rate": TrackVelocity(BodyAngularVelocity("robot", base, frame="yaw"), slice(2, 3), weight=1.0, sigma=0.5),
+            "track_xy_velocity": TrackVelocity(BodyLinearVelocity("robot", base, frame="yaw"), slice(0, 2), weight=2.0, sigma=0.5),
+            "xy_velocity_error": VelocityCommandError(BodyLinearVelocity("robot", base, frame="yaw"), slice(0, 2), weight=0.5),
+            "track_yaw_rate": TrackVelocity(BodyAngularVelocity("robot", base, frame="yaw"), slice(2, 3), weight=1.2, sigma=0.5),
         }),
         "regularization": RewardGroup(regularization),
     }

@@ -298,6 +298,8 @@ class _EnvironmentCore:
         return next_mdp_state, result
 
     def _step(self, sim_inputs: TensorDict, mdp_state: TensorDict) -> tuple[TensorDict, TensorDict]:
+        if "command" in sim_inputs.keys():
+            mdp_state = self._write_command(sim_inputs["command"], mdp_state)
         action, physical_state = self._physics_step(sim_inputs, mdp_state)
         with self._profile_stage("mdp"):
             next_mdp_state, result = self._mdp_transition(physical_state, mdp_state, action)
@@ -305,6 +307,30 @@ class _EnvironmentCore:
         if self.nan_guard:
             self._check_step(action, transition)
         return next_mdp_state, transition
+
+    def _write_command(self, command: TensorDict, mdp_state: TensorDict) -> TensorDict:
+        """Overwrite the MDP's externally owned command fields for this step.
+
+        Returns a new state; the input checkpoint keeps its own tensors.
+        """
+        fields = self.mdp.command_fields
+        unknown = sorted(set(command.keys()) - set(fields))
+        if unknown:
+            raise ValueError(
+                f"{type(self.mdp).__name__} takes no external command {unknown}; "
+                f"its command fields are {list(fields)}"
+            )
+        if self.nan_guard:
+            check_finite(command, "environment command input")
+        written = mdp_state.copy()
+        for name, value in command.items():
+            if value.shape != mdp_state[name].shape:
+                raise ValueError(
+                    f"Command {name!r} has shape {tuple(value.shape)}, "
+                    f"expected {tuple(mdp_state[name].shape)}"
+                )
+            written[name] = value.to(device=self.device, dtype=mdp_state[name].dtype)
+        return written
 
     def _physics_step(
         self, sim_inputs: TensorDict, mdp_state: TensorDict
@@ -342,8 +368,8 @@ class _EnvironmentCore:
         worlds = overflow.reshape(-1).nonzero().flatten().tolist()
         raise SolverCapacityError(
             f"The solver dropped constraints in worlds {worlds[:8]}{', ...' if len(worlds) > 8 else ''} "
-            "because its constraint capacity was exceeded; raise "
-            "SteelSimConfig.articulation_constraint_max. Disable this check with nan_guard=false."
+            "because its capacity was exceeded; raise MujocoSimConfig.nconmax and njmax "
+            "or SteelSimConfig.articulation_constraint_max. Disable this check with nan_guard=false."
         )
 
     def _check_step(self, action: torch.Tensor, transition: TensorDict) -> None:

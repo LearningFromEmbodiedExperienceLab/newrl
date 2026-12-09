@@ -1,7 +1,6 @@
 """Task and policy setup shared by the playback commands."""
 
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 
 import torch
 
@@ -13,10 +12,7 @@ from newrl.env import StatefulEnvironment
 from newrl.mdp.hiking import HikingMDP
 from newrl.sensors.contact import ContactSensorConfig
 from newrl.utils.config import load
-from newrl.utils.wandb import resolve_checkpoint
-
-
-CHECKPOINT_CACHE_DIR = Path(".cache/wandb-checkpoints")
+from newrl.utils.wandb import CHECKPOINT_CACHE_DIR, resolve_checkpoint
 
 
 @dataclass

@@ -22,6 +22,8 @@ from newrl.tasks.locomotion import M20SLocoFlat
 from newrl.tasks.locomotion import SpotLocoFlat
 from newrl.tasks.common import proprioception
 from newrl.sensors import ContactSensorConfig
+from newrl.mdp.base import RewardGroup
+from newrl.mdp.rewards.gait import FeetAirTimeInRange
 from newrl.env import StatefulEnvironment, StatelessEnvironment
 from newrl.assets.robots import ActuatorGroup, RobotConfig
 from newrl.mdp.actions import (
@@ -481,6 +483,12 @@ class EnvironmentTests(unittest.TestCase):
                     track_first_contact=True,
                     track_contact_pose=True,
                 )
+                # The flat preset's gait group no longer scores air time, and
+                # this test is about the sensor that feeds it.
+                cfg.mdp.rewards["gait"] = RewardGroup({
+                    **dict(cfg.mdp.rewards["gait"].terms),
+                    "feet_air_time": FeetAirTimeInRange(sensor="feet_ground", weight=0.5),
+                })
                 env = StatelessEnvironment(cfg)
                 stateful = StatefulEnvironment(cfg)
                 sim, mdp, initial = env.reset()

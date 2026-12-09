@@ -34,12 +34,29 @@ class _Procedural:
     density: float = 500.0
     friction: float = 0.6
 
-    def _root(self) -> tuple[newton.ModelBuilder, int, int]:
+    def _root(
+        self,
+        inertial: tuple[float, tuple[float, float, float], tuple[float, float, float]] | None = None,
+    ) -> tuple[newton.ModelBuilder, int, int]:
+        """Builder, body and root joint for a one-body object.
+
+        ``inertial`` is (mass, COM, principal inertia about the COM) for objects
+        whose measured mass properties differ from uniform-density geometry; it
+        locks the body's inertia so ``density`` no longer applies.
+        """
         builder = newton.ModelBuilder()
         builder.default_shape_cfg.density = self.density
         builder.default_shape_cfg.mu = self.friction
         pose = wp.transform(self.position, self.orientation)
-        body = builder.add_link(xform=pose, label="base")
+        if inertial is None:
+            body = builder.add_link(xform=pose, label="base")
+        else:
+            mass, com, (ixx, iyy, izz) = inertial
+            body = builder.add_link(
+                xform=pose, label="base", mass=mass, com=wp.vec3(com),
+                inertia=wp.mat33(ixx, 0.0, 0.0, 0.0, iyy, 0.0, 0.0, 0.0, izz),
+                lock_inertia=True,
+            )
         if self.fixed:
             joint = builder.add_joint_fixed(-1, body, parent_xform=pose, label="root")
         else:

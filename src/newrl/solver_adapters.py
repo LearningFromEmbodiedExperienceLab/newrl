@@ -40,6 +40,15 @@ class SolverAdapter(Protocol):
     def refresh_model(self, flags: int) -> None: ...
 
 
+@wp.kernel
+def _accumulate_overflow(
+    step: wp.array[wp.int32], global_entry: int, overflow: wp.array[wp.int32]
+):
+    # A model without per-world options reports in the trailing global entry.
+    world = wp.tid()
+    overflow[world] = overflow[world] | step[world] | step[global_entry]
+
+
 class MujocoSim:
     def refresh_model(self, flags: int) -> None:
         self.solver.notify_model_changed(flags)
@@ -75,26 +84,28 @@ class MujocoSim:
         if not config.warn_overflow:
             # Set before the first step compiles the solver kernels, which bake it in.
             self.solver.mjw_model.opt.warn_overflow = 0
-        self.observables = None
-        self.contact_observables = None
         if use_mujoco_contacts and needs_contacts:
             contacts = newton.Contacts(
                 self.solver.get_max_contact_count(), 0, device=self.model.device
             )
         self.contacts = contacts
+        # Every step requests the overflow bitmask, so dropped contacts and
+        # constraint rows reach the capacity check instead of passing silently.
+        kinds = {self.solver.ObservableKind.OVERFLOW}
+        if needs_torque:
+            kinds.add(self.solver.ObservableKind.QFRC_ACTUATOR)
+        step_kinds = set(kinds)
         if needs_contacts:
-            kinds = {self.solver.ObservableKind.CONTACT_F}
-            if needs_torque:
-                kinds.add(self.solver.ObservableKind.QFRC_ACTUATOR)
-            self.contact_observables = self.solver.observables(kinds, contacts=contacts)
-            if needs_torque:
-                self.observables = self.contact_observables.select(
-                    {self.solver.ObservableKind.QFRC_ACTUATOR}
-                )
-        elif needs_torque:
-            self.observables = self.solver.observables(
-                {self.solver.ObservableKind.QFRC_ACTUATOR}
-            )
+            kinds.add(self.solver.ObservableKind.CONTACT_F)
+        full = self.solver.observables(kinds, contacts=contacts if needs_contacts else None)
+        self.contact_observables = full if needs_contacts else None
+        self._step_observables = full.select(step_kinds)
+        self.observables = (
+            full.select({self.solver.ObservableKind.QFRC_ACTUATOR}) if needs_torque else None
+        )
+        # The solver clears its bitmask every substep; this keeps the union
+        # over one control step.
+        self._overflow = wp.zeros(self.num_envs, dtype=wp.int32, device=self.model.device)
         self._reset_defaults = {
             name: wp.to_torch(array).clone()
             for name in ("history", "mocap_pos", "mocap_quat")
@@ -111,16 +122,23 @@ class MujocoSim:
         *,
         sample_contacts: bool,
     ) -> None:
-        observables = self.contact_observables if sample_contacts else self.observables
+        observables = self.contact_observables if sample_contacts else self._step_observables
         self.solver.step(
             state, state_next, control, contacts, dt, observables=observables
         )
+        wp.launch(
+            _accumulate_overflow,
+            dim=self.num_envs,
+            inputs=[observables.overflow, self.num_envs],
+            outputs=[self._overflow],
+            device=self.model.device,
+        )
 
     def begin_step(self, state: newton.State) -> None:
-        pass
+        self._overflow.zero_()
 
     def capacity_overflow(self) -> torch.Tensor | None:
-        return None
+        return wp.to_torch(self._overflow) != 0
 
     def reset(self, state: newton.State, ids: torch.Tensor | slice, mask: torch.Tensor) -> None:
         self.solver.reset(state, world_mask=wp.from_torch(mask, dtype=wp.bool))

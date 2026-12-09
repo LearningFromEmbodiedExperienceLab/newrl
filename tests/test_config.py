@@ -377,7 +377,7 @@ class ConfigTests(unittest.TestCase):
                 self.assertEqual(logged["algo_config"]["name"], "ppo-muon")
                 self.assertEqual(logged["algo_config"]["lr"], cfg.algo.lr)
                 tracking = logged["task_config"]["mdp"]["rewards"]["tracking"]["terms"]
-                self.assertEqual(tracking["track_xy_velocity"]["weight"], 1.5)
+                self.assertEqual(tracking["track_xy_velocity"]["weight"], 2.0)
                 self.assertNotIn('"__type__"', json.dumps(logged))
                 self.assertEqual(kwargs["dir"], output / "SpotLocoFlat")
                 self.assertTrue(kwargs["dir"].is_dir())

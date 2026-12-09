@@ -369,6 +369,17 @@ class MDP:
         )
 
     @property
+    def command_fields(self) -> tuple[str, ...]:
+        """MDP state fields an outer loop may write through a step's ``command`` input.
+
+        Empty for a task that samples its own commands. A task whose commands
+        are its control input, such as a downstream task driving a frozen
+        controller, lists them here; the environment writes them before the
+        step, so the action and the rewards both see the written command.
+        """
+        return ()
+
+    @property
     def replay_fields(self) -> tuple[str, ...]:
         """Compact task memory needed to reconstruct replay decision states."""
         # Task preparation runs before scene binding, when reader shapes are

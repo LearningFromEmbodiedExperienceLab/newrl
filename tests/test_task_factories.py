@@ -25,10 +25,16 @@ class TaskFactoryTests(unittest.TestCase):
                 terms = dict(config.mdp.observations["proprio"].terms)
                 originals = dict(baseline.mdp.observations["proprio"].terms)
                 for key in ("joint_pos", "joint_vel"):
-                    if key in originals:
-                        self.assertIsInstance(originals[key], (JointPosition, JointVelocity))
-                        self.assertIsInstance(terms[key], History)
-                        self.assertEqual(terms[key].steps, 4)
+                    if key not in originals:
+                        continue
+                    # A downstream task inherits the history its controller was
+                    # trained with, so its own default is already wrapped.
+                    original = originals[key]
+                    single = original.term if isinstance(original, History) else original
+                    self.assertIsInstance(single, (JointPosition, JointVelocity))
+                    self.assertIsInstance(terms[key], History)
+                    self.assertEqual(terms[key].steps, 4)
+                    self.assertEqual(terms[key].term, single)
                 config.mdp.observations.clear()
                 self.assertTrue(cs.get("task", name).mdp.observations)
                 with self.assertRaisesRegex(ValueError, "history"):

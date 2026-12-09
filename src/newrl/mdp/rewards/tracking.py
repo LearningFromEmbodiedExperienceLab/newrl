@@ -71,30 +71,21 @@ class TrackVelocity:
 
 @dataclass(frozen=True)
 class VelocityCommandError:
-    """Penalize the command error norm with a constant, capped slope.
+    """Penalize the command error norm with a constant slope.
 
-    ``-w ‖v - cmd‖ / cap``, capped at ``-w``. The exponential score of
-    :class:`TrackVelocity` flattens out once the error passes a few sigma, so a
-    policy that stands still feels almost no pull toward the command and can
-    settle there to save actuation cost. This slope is the same at every error,
-    which removes that plateau. The cap keeps the per-step penalty bounded, so
-    the reward range stays finite for categorical critics and a standing robot
-    still scores above a fallen one whenever ``weight`` stays below the
-    survival weight.
+    ``-w ‖v - cmd‖``. The exponential score of :class:`TrackVelocity` flattens
+    once the error passes a few sigma, so a policy that stands still feels
+    almost no pull toward the command and can settle there to save actuation
+    cost. This slope is the same at every error, which removes that plateau.
     """
 
     velocity: BodyLinearVelocity | BodyAngularVelocity
     components: slice
     weight: float
-    cap: float
-
-    def __post_init__(self) -> None:
-        if not isfinite(self.cap) or self.cap <= 0:
-            raise ValueError("VelocityCommandError cap must be finite and positive")
 
     @property
     def range(self) -> tuple[float, float]:
-        return weighted_range(-self.weight, 1.0)
+        return weighted_range(-self.weight)
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
@@ -108,7 +99,7 @@ class VelocityCommandError:
         # Floor the squared norm so the gradient stays finite at zero error,
         # which imagined rollouts differentiate through.
         norm = error.square().sum(dim=-1, keepdim=True).clamp_min(1e-12).sqrt()
-        return -self.weight * norm.clamp_max(self.cap) / self.cap
+        return -self.weight * norm
 
 
 @dataclass(frozen=True)

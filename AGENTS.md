@@ -89,7 +89,12 @@ a partial reset.
 ## Transition schema and training
 
 Both environment step APIs accept a TensorDict of simulator inputs containing
-`action` with shape `[num_envs, action_dim]`. The MDP declares ordered action
+`action` with shape `[num_envs, action_dim]`. A task whose commands are its
+control input, such as a downstream task driving a frozen controller, lists them
+in `MDP.command_fields`; an optional `command/<field>` input overwrites those
+MDP state fields before the step, so the action components and rewards see the
+written command and checkpoints replay it. Other fields, and every field of a
+task that samples its own commands, are rejected. The MDP declares ordered action
 components in `mdp.actions`. The scene binds their joint targets before solver
 construction, and the environment writes the targets. Use the bound layout
 for action size, channel order, previous-action observations, and symmetry.

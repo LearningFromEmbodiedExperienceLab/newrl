@@ -14,14 +14,14 @@ from newrl.commands.playback import PlaybackConfig, build_playback
 from newrl.projects import load_projects
 from newrl.utils.config import main as config_main
 from newrl.utils.status import StatusBoard, playback_rows, quiet_simulator_logs, viewer_url
-from newrl.visualizations.configs import BrowserViewerConfig, GLViewerConfig, ViserViewerConfig, viewer_world_offsets
+from newrl.visualizations.configs import BrowserViewerConfig, GLViewerConfig, Mp4ViewerConfig, UsdViewerConfig, ViserViewerConfig, viewer_world_offsets
 from newrl.visualizations.task import TaskVisualizationPlayback
 
 
 @dataclass
 class PlayConfig(PlaybackConfig):
     steps: int | None = None
-    viewer: GLViewerConfig | ViserViewerConfig | BrowserViewerConfig | None = field(default_factory=BrowserViewerConfig)
+    viewer: GLViewerConfig | ViserViewerConfig | BrowserViewerConfig | UsdViewerConfig | Mp4ViewerConfig | None = field(default_factory=BrowserViewerConfig)
     num_envs: int | None = None
     trajectory_log: str | None = None
 
