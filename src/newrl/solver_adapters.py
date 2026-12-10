@@ -40,6 +40,28 @@ class SolverAdapter(Protocol):
     def refresh_model(self, flags: int) -> None: ...
 
 
+_CAPACITY_BITS = None
+"""Overflow bits that mean a constraint or contact was dropped for lack of room.
+
+``ITERATIONS`` and ``LS_ITERATIONS`` only report an unconverged solve, which a
+cheap planner configuration does on purpose, and ``BADQACC`` is a non-finite
+acceleration, which the NaN guard owns. Neither drops anything.
+"""
+
+
+def _capacity_bits() -> int:
+    global _CAPACITY_BITS
+    if _CAPACITY_BITS is None:
+        from newton.solvers import SolverMuJoCo
+        from mujoco_warp import OverflowType
+        _CAPACITY_BITS = int(
+            OverflowType.NEFC | OverflowType.NJMAX_NNZ | OverflowType.BROADPHASE
+            | OverflowType.NARROWPHASE | OverflowType.NVMAX | OverflowType.CONTACT_MATCH
+            | SolverMuJoCo.OverflowBits.SOLVER_NCONMAX | SolverMuJoCo.OverflowBits.CONTACT_PIPELINE
+        )
+    return _CAPACITY_BITS
+
+
 @wp.kernel
 def _accumulate_overflow(
     step: wp.array[wp.int32], global_entry: int, overflow: wp.array[wp.int32]
@@ -138,7 +160,7 @@ class MujocoSim:
         self._overflow.zero_()
 
     def capacity_overflow(self) -> torch.Tensor | None:
-        return wp.to_torch(self._overflow) != 0
+        return (wp.to_torch(self._overflow) & _capacity_bits()) != 0
 
     def reset(self, state: newton.State, ids: torch.Tensor | slice, mask: torch.Tensor) -> None:
         self.solver.reset(state, world_mask=wp.from_torch(mask, dtype=wp.bool))
@@ -301,8 +323,8 @@ class MujocoSimConfig:
     impratio: float = 100.0
     iterations: int = 30
     ls_iterations: int = 40
-    nconmax: int = 80
-    njmax: int = 100
+    nconmax: int = 160
+    njmax: int = 480
     # Contact detection gap per shape, in meters, applied to every shape; a pair's
     # band is the sum of both shapes' gaps. MuJoCo creates constraint rows only
     # below the contact margin and collision runs every substep, so contacts in a

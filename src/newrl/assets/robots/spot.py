@@ -164,19 +164,20 @@ def _spot_leg_actuators() -> tuple[ActuatorGroup, ...]:
     )
 
 
-def _spot_arm_actuators() -> tuple[ActuatorGroup, ...]:
+def _spot_arm_actuators(damping: float = 2.0) -> tuple[ActuatorGroup, ...]:
+    """Arm joint drives; ``damping`` applies to the six arm joints, not the gripper."""
     return tuple(
         ActuatorGroup(
-            joint_names=(joint,), stiffness=stiffness, damping=damping, armature=0.01,
+            joint_names=(joint,), stiffness=stiffness, damping=joint_damping, armature=0.01,
             effort_limit=effort, velocity_limit=10.0, friction=0.01,
         )
-        for joint, stiffness, damping, effort in (
-            ("arm_sh0", 120.0, 2.0, 90.9),
-            ("arm_sh1", 120.0, 2.0, 181.8),
-            ("arm_el0", 120.0, 2.0, 90.9),
-            ("arm_el1", 100.0, 2.0, 30.3),
-            ("arm_wr0", 100.0, 2.0, 30.3),
-            ("arm_wr1", 100.0, 2.0, 30.3),
+        for joint, stiffness, joint_damping, effort in (
+            ("arm_sh0", 120.0, damping, 90.9),
+            ("arm_sh1", 120.0, damping, 181.8),
+            ("arm_el0", 120.0, damping, 90.9),
+            ("arm_el1", 100.0, damping, 30.3),
+            ("arm_wr0", 100.0, damping, 30.3),
+            ("arm_wr1", 100.0, damping, 30.3),
             ("arm_f1x", 16.0, 0.32, 15.32),
         )
     )
@@ -250,7 +251,7 @@ def assetx_spot() -> RobotConfig:
     )
 
 
-def assetx_spot_arm(*, arm_collision: bool = False) -> RobotConfig:
+def assetx_spot_arm(*, arm_collision: bool = False, arm_damping: float = 2.0) -> RobotConfig:
     """Spot with arm. Locomotion drops arm/EEF collision; manipulation keeps it."""
     bundle = cooked_robot("spot_arm", robot_model_dir())
     return RobotConfig(
@@ -259,7 +260,7 @@ def assetx_spot_arm(*, arm_collision: bool = False) -> RobotConfig:
         no_collision_bodies=() if arm_collision else r"arm_.*",
         position=(0.0, 0.0, 0.60),
         joint_position={**_SPOT_LEG_POSITION, **_SPOT_ARM_POSITION},
-        actuators=(*_spot_leg_actuators(), *_spot_arm_actuators()),
+        actuators=(*_spot_leg_actuators(), *_spot_arm_actuators(arm_damping)),
         joint_mirror=mirrored({
             **_spot_leg_joint_mirror(),
             **{name: (name, sign) for name, sign in _SPOT_ARM_JOINTS.items()},
@@ -274,3 +275,17 @@ def assetx_spot_arm(*, arm_collision: bool = False) -> RobotConfig:
 
 def assetx_spot_arm_collision() -> RobotConfig:
     return assetx_spot_arm(arm_collision=True)
+
+
+def assetx_spot_arm_manipulation() -> RobotConfig:
+    """Spot with arm collision and near-critically damped arm joints.
+
+    The default arm damping leaves the joints ringing at a damping ratio near
+    0.1, so the gripper wiggles under gait and target changes. Damping 6
+    halves that while still letting the gripper follow a moving target: the
+    drive spends ``damping * velocity`` of its torque on tracking, so stiffer
+    damping buys steadiness with lag, and past about 10 a reaching gripper
+    falls centimeters behind. The SpotArmLoco controller, trained with the
+    default, keeps its balance with this arm.
+    """
+    return assetx_spot_arm(arm_collision=True, arm_damping=6.0)

@@ -1,15 +1,27 @@
 """Downstream navigation presets for a frozen locomotion controller."""
 
-from newrl.assets.objects import BoxConfig
-from newrl.assets.robots import assetx_spot_arm_collision
+from dataclasses import replace
+from math import pi
+
+from newrl.assets.objects import BoxConfig, ChairConfig, ObjectVariants
+from newrl.assets.robots import (
+    DoorAsset,
+    RobotConfig,
+    assetx_spot_arm_collision,
+    assetx_spot_arm_manipulation,
+    door,
+)
 from newrl.configs import EnvironmentConfig
 from newrl.mdp.base import ObservationGroup, RewardGroup
 from newrl.mdp.drive import DriveToTargetMDP, TargetDistance, TargetOffset
 from newrl.mdp.episode_ends import Timeout
 from newrl.mdp.external_command import external_command_task
+from newrl.mdp.observations import JointPosition
 from newrl.mdp.push import (
     BoxGoalDistance, BoxOffset, BoxPushMDP, BoxSpeed, GoalOffset, PushPointDistance,
 )
+from newrl.mdp.upright import BodyObjectDistance, ObjectUprightness
+from newrl.terrains import PlaneTerrainConfig
 from newrl.utils.config import cs
 from .locomotion import SpotArmLoco
 
@@ -86,5 +98,121 @@ def SpotArmPush(*, history: int = 4, episode_steps: int = 600) -> EnvironmentCon
     return task
 
 
-for factory in (SpotArmDrive, SpotArmPush):
+
+
+CHAIR = ChairConfig(seat_height=0.80, width=0.60, depth=0.56, back_height=0.12,
+                    mass=5.0, friction=0.2, contact_priority=1)
+"""The chair SpotArmChairDrag drags: tall, so a level gripper reaches the seat
+edges and the rail at heights where the controller holds the arm steadily, and
+sliding on low friction, so the gripper's pinch can drag it. Its stance is wide
+for its height, because a grip on one leg pulls well above the floor and a
+narrower chair tips over its feet instead of sliding. Scripts read its geometry
+to place grasps; the task spawns :data:`CHAIR_MASSES` variants of it."""
+CHAIR_MASSES = (3.5, 4.25, 5.0, 5.75, 6.5)
+"""Chair masses drawn per world. Uniform density, so each sets the chair's
+whole inertia."""
+
+
+def SpotArmChairDrag(*, history: int = 4, episode_steps: int = 1000) -> EnvironmentConfig:
+    """Grip a chair with Spot's arm and move it to a ground goal.
+
+    The chair stands 1.8 m ahead of the robot at any heading, and the goal is
+    2-3.5 m from it in any direction, so reaching it means pulling, pushing or
+    carrying the chair sideways. The seat edges and the backrest rail are flat
+    plates a parallel gripper can pinch, and the legs are posts it can pinch
+    across a diagonal. Each world draws one of :data:`CHAIR_MASSES`, so a
+    policy meets a range of inertias. The leg policy is frozen; an outer
+    loop such as a scripted state machine or a planner drives the base and
+    arm commands. The goal, proximity and upright terms double as a planner's
+    per-step cost.
+    """
+    task = external_command_task(
+        SpotArmLoco(history=history),
+        mdp_type=BoxPushMDP,
+        arm_joints="arm_.*",
+        object_entity="chair",
+        spawn_offset=(1.8, 0.0, 0.0),
+        spawn_yaw=(-pi, pi),
+        goal_range=(2.0, 3.5),
+        goal_bearing=(-pi, pi),
+    )
+    task.name = "SpotArmChairDrag"
+    task.robots = {**task.robots, "robot": assetx_spot_arm_manipulation}
+    chair = CHAIR
+    task.objects["chair"] = ObjectVariants(
+        tuple(replace(chair, mass=mass) for mass in CHAIR_MASSES)
+    )
+    mdp = task.mdp
+    mdp.observations["task"] = ObservationGroup({
+        "chair_offset": BoxOffset(root_body="base_link", object_entity="chair"),
+        "goal_offset": GoalOffset(root_body="base_link", object_entity="chair"),
+    })
+    mdp.rewards["goal"] = RewardGroup({
+        "chair_goal_distance": BoxGoalDistance(root_body="base_link", object_entity="chair", weight=2.0),
+        "gripper_proximity": BodyObjectDistance(
+            object_entity="chair", body="arm_link_fngr", point=(0.0, 0.0, chair.seat_height),
+            weight=0.5,
+        ),
+        "upright": ObjectUprightness(object_entity="chair", axis=(0.0, 0.0, 1.0), upright="vertical"),
+        "chair_speed": BoxSpeed(object_entity="chair", weight=1.0, cap=1.0),
+    })
+    mdp.truncations["timeout"] = Timeout(episode_steps)
+    return task
+
+DOOR = DoorAsset(width=1.1)
+"""The door SpotArmDoor builds. Scripts read its geometry to place a grasp on
+the lever, to find the hinge its panel swings about, and to size the gap a
+swung-open panel leaves. The opening is wider than the default because the
+panel's hinge edge presses into its own jamb past about 70 degrees and springs
+back from anything further: a pulled door stays standing in part of its own
+doorway, so the opening has to be wide enough that what is left takes Spot."""
+DOOR_POSITION = (0.0, 2.5, 0.0)
+"""Where the door stands in each world, 2.5 m along +Y. Its panel swings toward
++Y, so a robot short of it pushes it open and one beyond it pulls."""
+DOOR_SPAWNS = tuple(
+    (lateral, DOOR_POSITION[1] - side * distance, 0.0)
+    for side in (1.0, -1.0)
+    for distance in (1.6, 2.2)
+    for lateral in (-0.6, 0.0, 0.6)
+)
+"""Ground anchors a reset draws the robot's spawn from, six on each side of the
+door, so half the worlds have to push the panel open and half have to pull it
+toward themselves and walk around it. Every anchor stands off to one side of
+the doorway, and the robot faces +X at all of them, so no world starts square
+on to the door."""
+
+
+def door_ahead() -> RobotConfig:
+    """The procedural latched door at :data:`DOOR_POSITION`."""
+    return door(DOOR, position=DOOR_POSITION)
+
+
+def SpotArmDoor(*, history: int = 4, episode_steps: int = 2000) -> EnvironmentConfig:
+    """Open a latched door and walk through it, with the leg policy frozen.
+
+    The door (:func:`newrl.assets.robots.door`) stands shut and latched; the
+    latch releases once the lever is pressed down past its release angle. The
+    panel swings one way only, so :data:`DOOR_SPAWNS` decides each world's
+    job: it draws the spawn from anchors on both sides of the door, half of
+    them on the side the panel swings toward, where the door has to be pulled
+    open and walked around rather than pushed through. Spawns sit off to one
+    side at a spread of distances and headings, so approaching is part of the
+    task. The outer loop, such as a scripted state machine, drives the base
+    and arm commands. The task observes the hinge and lever angles; it scores
+    nothing, so a learner or planner adds its own rewards.
+    """
+    task = external_command_task(SpotArmLoco(history=history), arm_joints="arm_.*")
+    task.name = "SpotArmDoor"
+    task.robots = {**task.robots, "robot": assetx_spot_arm_manipulation, "door": door_ahead}
+    task.terrain = PlaneTerrainConfig(spawn_locations=DOOR_SPAWNS)
+    task.mdp.root_xy_noise = 0.25
+    task.mdp.root_yaw_noise = pi / 2
+    task.mdp.observations["task"] = ObservationGroup({
+        "door_joints": JointPosition(entity="door", joint_names=("hinge", "handle")),
+    })
+    task.mdp.truncations["timeout"] = Timeout(episode_steps)
+    return task
+
+
+for factory in (SpotArmDrive, SpotArmPush, SpotArmChairDrag, SpotArmDoor):
     cs.store(factory.__name__, factory, group="task", factory=True)

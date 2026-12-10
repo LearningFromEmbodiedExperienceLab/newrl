@@ -8,7 +8,9 @@ import torch
 from tensordict import TensorDict
 
 from newrl.utils.config import runtime_field
-from newrl.utils.math import normalize, quat_rotate_inverse, quat_yaw, yaw_quat, yaw_rotate
+from newrl.utils.math import (
+    normalize, quat_from_yaw, quat_rotate_inverse, quat_yaw, yaw_quat, yaw_rotate,
+)
 
 from .external_command import ExternalCommandMDP
 from .rewards.common import weighted_range
@@ -34,11 +36,16 @@ class BoxPushMDP(ExternalCommandMDP):
 
     object_entity: str = "box"
     spawn_offset: tuple[float, float, float] = (1.0, 0.0, 0.254)
-    """Box spawn in the robot's spawn yaw frame; Z is the box's center height."""
+    """Object spawn in the robot's spawn yaw frame; Z is its origin's height above the ground."""
+    spawn_yaw: tuple[float, float] = (0.0, 0.0)
+    """Object heading relative to the robot's spawn heading, in radians."""
     goal_range: tuple[float, float] = (1.5, 3.0)
     """Goal distance from the box spawn."""
     goal_bearing: tuple[float, float] = (-pi / 4, pi / 4)
-    """Goal bearing relative to the robot's spawn heading, in radians."""
+    """Goal bearing relative to the robot's spawn heading, in radians.
+
+    Any ordered range within two turns is allowed, so a bearing near pi sends
+    the goal back toward the robot, as a chair drag needs."""
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -46,10 +53,13 @@ class BoxPushMDP(ExternalCommandMDP):
         if not 0 < low <= high < float("inf"):
             raise ValueError("goal_range must be a finite, ordered positive range")
         low, high = self.goal_bearing
-        if not -pi <= low <= high <= pi:
-            raise ValueError("goal_bearing must be an ordered range within [-pi, pi]")
-        if not 0 < self.spawn_offset[2] < float("inf"):
-            raise ValueError("The box spawn height must be finite and positive")
+        if not -2 * pi <= low <= high <= 2 * pi:
+            raise ValueError("goal_bearing must be an ordered range within [-2 pi, 2 pi]")
+        low, high = self.spawn_yaw
+        if not -2 * pi <= low <= high <= 2 * pi:
+            raise ValueError("spawn_yaw must be an ordered range within [-2 pi, 2 pi]")
+        if not 0 <= self.spawn_offset[2] < float("inf"):
+            raise ValueError("The object spawn height must be finite and nonnegative")
 
     @override
     def initial_state(
@@ -76,14 +86,15 @@ class BoxPushMDP(ExternalCommandMDP):
         # The spawn anchor sets the ground height; the offset's Z is the box's
         # own center height above it, not above the robot's base.
         box[:, 2] = state["spawn_height"][ids, 0] + self.spawn_offset[2]
-        identity = spawn.new_tensor((0.0, 0.0, 0.0, 1.0)).expand(len(yaw), 4)
+        samples, rng = self._uniform(state["reset_rng"][ids], 3, spawn.dtype)
+        state["reset_rng"][ids] = rng
+        low, high = self.spawn_yaw
+        heading = quat_from_yaw(yaw + low + (high - low) * samples[:, 2])
         poses[self.object_entity] = TensorDict(
-            {"root_pose": torch.cat((box, identity), -1)},
+            {"root_pose": torch.cat((box, heading), -1)},
             batch_size=[len(yaw)],
             device=spawn.device,
         )
-        samples, rng = self._uniform(state["reset_rng"][ids], 2, spawn.dtype)
-        state["reset_rng"][ids] = rng
         low, high = self.goal_bearing
         bearing = yaw + low + (high - low) * samples[:, 0]
         low, high = self.goal_range

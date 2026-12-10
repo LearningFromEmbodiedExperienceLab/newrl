@@ -1,7 +1,5 @@
 """SUMO's upright tasks for Spot with arm, with the leg policy frozen."""
 
-from dataclasses import replace
-
 from newrl.assets.objects import TireConfig, TrafficConeConfig
 from newrl.assets.robots import assetx_spot_arm_collision
 from newrl.configs import EnvironmentConfig
@@ -47,11 +45,6 @@ def _upright_task(
     # The locomotion asset drops arm collision; manipulation needs it.
     task.robots = {**task.robots, "robot": assetx_spot_arm_collision}
     task.objects = {**task.objects, "object": obj}
-    # A tire lying flat touches the ground with most of its tread segments:
-    # about 70 contacts and 240 constraint rows per world, over MuJoCo's
-    # locomotion defaults of 80 and 100. Twice the measured peak leaves room
-    # for the arm and legs pressing on it.
-    task.solver = replace(task.solver, nconmax=160, njmax=480)
     mdp = task.mdp
     mdp.observations["task"] = ObservationGroup({
         "object": ObjectState(body="base_link"),
