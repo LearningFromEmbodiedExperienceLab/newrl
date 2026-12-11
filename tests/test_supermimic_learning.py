@@ -58,11 +58,14 @@ class LearningTests(unittest.TestCase):
             obs = mdp.compute_observation(self.learner.representation.decode(state),memory)
             self.learner.actor_norm.update(obs['state'])
             self.learner.critic_norm.update(obs['state'])
-            self.learner.replay.add(TensorDict({
+            row = TensorDict({
                 'state':state,'mdp_state':memory,'action':action,
                 'next':{'state':successor,'reward':transition['reward','tracking'].sum(-1,keepdim=True),
                         'done':transition['done'],'terminated':transition['terminated'],'truncated':transition['truncated']},
-            },[3]))
+            },[3])
+            if self.learner.replay.storage is None:
+                self.learner.replay.build(row)
+            self.learner.replay.add(row)
             state,memory = successor,next_memory
             if transition['done'].all():
                 state=self.initial.clone()
@@ -136,6 +139,7 @@ class LearningTests(unittest.TestCase):
             with self.assertRaises(ValueError):SuperMimicConfig(**values)
         replay=ReplayBuffer(2,1,'cpu')
         row=TensorDict({'mdp_state':{'motion_id':torch.zeros(1,1,dtype=torch.long),'motion_t':torch.tensor([[8]])}},[1])
+        replay.build(row)
         replay.add(row)
         motion=SimpleNamespace(clip_end=torch.tensor([10]),clip_start=torch.tensor([0]))
         with self.assertRaisesRegex(ValueError,'remaining reference'):

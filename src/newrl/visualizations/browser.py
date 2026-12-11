@@ -22,7 +22,7 @@ import numpy as np
 import torch
 from newton._src.viewer.utils import prepare_viewer_texture
 
-from newrl.sensors import DepthCamera, GaussianCamera
+from newrl.sensors import Camera, GaussianCamera
 from newrl.utils.gaussian_scene import resolve_gaussian_scene
 from .camera_preview import CameraPreviews
 from .markers import Marker, Pose, RobotGhost, check_pose
@@ -168,7 +168,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
             source, pose = resolve_gaussian_scene(splat_path, browser=True)
             sources.append(("Gaussian scene", source, pose))
         for name, sensor in scene.sensors.items():
-            if isinstance(sensor, (DepthCamera, GaussianCamera)):
+            if isinstance(sensor, (Camera, GaussianCamera)):
                 config = sensor.config
                 self.cameras.append({
                     "name": name,

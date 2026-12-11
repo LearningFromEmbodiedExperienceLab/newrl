@@ -48,7 +48,7 @@ from newrl.algos.common.policy_evaluation import (
 )
 from newrl.algos.interfaces import CollectionStats
 from newrl.algos.rollout import EpisodeStats, collect_rollout
-from newrl.algos.common.replay import ReplayBuffer, sample_replay_mix
+from newrl.algos.common.replay import ReplayBuffer, compact_observations, sample_replay_mix
 from newrl.algos.common.support import ValueSupport
 from newrl.utils.config import cs
 from newrl.utils.distributed import average_gradients
@@ -451,8 +451,12 @@ class Qflex(nn.Module):
 
     def _collect(self, env: "StatefulEnvironment", steps: int, carry: TensorDict) -> tuple[TensorDict, CollectionStats]:
         if self.replay is None:
-            self.replay = ReplayBuffer(self.cfg.buffer_steps, self.num_envs, self.device)
+            self.replay = ReplayBuffer(
+                self.cfg.buffer_steps, self.num_envs, self.device,
+                compact=compact_observations(env),
+            )
             if self.cfg.prior_data is not None:
+                # The archive carries its own layout, compact fields included.
                 self.prior = ReplayBuffer.from_rollout(self.cfg.prior_data)
                 data = self.prior.storage
                 if data["action"].shape[-1] != self.action_dim:
@@ -487,10 +491,13 @@ class Qflex(nn.Module):
 
     @torch.no_grad()
     def record(self, transition: TensorDict) -> None:
-        self.replay.add(transition.select(
+        row = transition.select(
             "observation", "action", ("mdp_state", "episode_step"),
             ("next", "observation"), ("next", "reward"), ("next", "terminated"), ("next", "done"),
-        ))
+        )
+        if self.replay.storage is None:
+            self.replay.build(row)
+        self.replay.add(row)
         for keys, moments in zip((self.cfg.policy_obs_keys, self.cfg.critic_obs_keys), self._observation_moments, strict=True):
             values = stack_groups(transition["observation"], keys).float()
             moments[0].add_(values.sum(0))

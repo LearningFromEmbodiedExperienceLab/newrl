@@ -260,6 +260,13 @@ class RobotConfig:
                 collapse_fixed_joints=False,
                 enable_self_collisions=False,
             )
+        # Sites are reference points and hidden unless asked otherwise, which is
+        # the ModelBuilder.add_site default. Newton's USD importer marks every
+        # imported site visible, so restore the default here for all robots.
+        for shape in range(len(builder.shape_flags)):
+            flags = builder.shape_flags[shape]
+            if flags & newton.ShapeFlags.SITE:
+                builder.shape_flags[shape] = flags & ~newton.ShapeFlags.VISIBLE
         if self.no_collision_bodies:
             collide = newton.ShapeFlags.COLLIDE_SHAPES
             for body in resolve_scene_names(self.no_collision_bodies, builder.body_label):

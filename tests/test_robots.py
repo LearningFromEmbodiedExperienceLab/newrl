@@ -242,9 +242,21 @@ class ActuatorSpecTests(unittest.TestCase):
         self.assertEqual(set(labels), set(config.joint_mirror))
         SymmetryTransform.from_names(labels, config.joint_mirror)
         bodies = [label.rsplit("/", 1)[-1] for label in builder.body_label]
-        self.assertIn("grasp_point", bodies)
+        self.assertNotIn("grasp_point", bodies)
         self.assertTrue(set(bodies) <= set(config.body_mirror))
         SymmetryTransform.from_names(bodies, config.body_mirror)
+
+    def test_spot_arm_grasp_point_is_a_hidden_site(self):
+        """The grasp point is a non-colliding site, hidden as add_site defaults."""
+        builder = assetx_spot_arm().build()
+        flags = {
+            label.rsplit("/", 1)[-1]: int(builder.shape_flags[index])
+            for index, label in enumerate(builder.shape_label)
+            if int(builder.shape_flags[index]) & newton.ShapeFlags.SITE
+        }
+        self.assertIn("grasp_point", flags)
+        self.assertFalse(flags["grasp_point"] & newton.ShapeFlags.VISIBLE)
+        self.assertFalse(flags["grasp_point"] & newton.ShapeFlags.COLLIDE_SHAPES)
 
     def test_spot_arm_locomotion_drops_arm_collision(self):
         collide = newton.ShapeFlags.COLLIDE_SHAPES

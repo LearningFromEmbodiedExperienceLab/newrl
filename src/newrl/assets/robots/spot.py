@@ -1,4 +1,5 @@
 from dataclasses import replace
+from math import pi
 from pathlib import Path
 from typing import override
 
@@ -6,7 +7,7 @@ import mujoco
 import numpy as np
 
 from assetx import (
-    AddDummyBody,
+    AddSite,
     ApproximateWithCapsule,
     Compose,
     GeomsToBody,
@@ -20,6 +21,7 @@ from assetx import (
     Transform,
 )
 
+from newrl.sensors import CameraConfig
 from newrl.utils.symmetry import mirrored
 
 from ..cooking import cooked_robot, cooked_usd, robot_model_dir
@@ -100,7 +102,6 @@ _SPOT_ARM_BODIES = (
     "arm_link_wr0",
     "arm_link_wr1",
     "arm_link_fngr",
-    "grasp_point",
 )
 
 
@@ -224,17 +225,53 @@ def build_spot_arm(vendor_dir: Path) -> MujocoAsset:
                 replace=True,
                 coverage_quantile=0.95,
             ),
-            AddDummyBody(
-                parent_path="arm_link_wr1",
+            AddSite(
+                body_path="arm_link_wr1",
                 name="grasp_point",
                 pos=(0.18, 0.0, -0.02),
-                align_to="world",
-                marker_size=0.01,
+                size=(0.01, 0.01, 0.01),
                 rgba=(1.0, 0.0, 0.0, 0.6),
             ),
             _SetInertials(_JUDO_ARM_INERTIALS),
         ]
     ).transform(MujocoAsset.from_file(vendor_dir / "spot_arm.xml"))
+
+
+SPOT_CAMERA_RATE_HZ = 10.0
+"""Capture rate of Spot's cameras. The controller runs at 50 Hz, so a camera
+this slow renders on one control step in five and holds its frame between
+captures, which is both the cost of vision and the size of what it records."""
+
+
+def spot_cameras(
+    outputs: tuple[str, ...],
+    *,
+    width: int = 128,
+    height: int = 96,
+    control_hz: float = 50.0,
+) -> dict[str, CameraConfig]:
+    """Spot's head and wrist cameras, or nothing for an empty ``outputs``.
+
+    The head sits just above and ahead of the body looking slightly down, so
+    the horizon stays in frame and a door or a chair ahead fills the middle;
+    mounted lower it sees mostly its own front legs and the ground. The wrist
+    camera sits above the palm, pitched toward the grasp line, so the jaws
+    frame the view and what the gripper is reaching for stays between them.
+    Both mounts were placed against rendered frames of a walking and reaching
+    robot. ``outputs`` selects RGB, depth or both; both come from one ray
+    trace, which costs about as much as either alone.
+    """
+    if not outputs:
+        return {}
+    interval = max(1, round(control_hz / SPOT_CAMERA_RATE_HZ))
+    common = dict(entity="robot", width=width, height=height,
+                  update_every=interval, outputs=outputs)
+    return {
+        "head": CameraConfig(body="base_link", pos=(0.35, 0.0, 0.16), rpy=(0.0, 0.15, 0.0),
+                             fov_y=pi / 2.5, max_depth=8.0, **common),
+        "wrist": CameraConfig(body="arm_link_wr1", pos=(0.10, 0.0, 0.11), rpy=(0.0, 0.45, 0.0),
+                              fov_y=pi / 2.5, max_depth=4.0, **common),
+    }
 
 
 def assetx_spot() -> RobotConfig:

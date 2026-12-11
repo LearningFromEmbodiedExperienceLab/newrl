@@ -298,7 +298,15 @@ python scripts/rollout.py checkpoint=/path/to/checkpoint.pt output=prior.pt step
 newrl train task=AS2WLocoFlat algo=sac algo.prior_data=prior.pt
 ```
 
-The prior archive contains chronological transitions for each world. Set
+The prior archive contains chronological transitions for each world, oldest
+first, as a `[world, time]` TensorDict. `ReplayBuffer.save` writes it and
+`ReplayBuffer.from_rollout` reads it, and a JSON sidecar beside the archive
+records its worlds, steps, action width, reward groups and field shapes for a
+reader who has the file but not the run. A compact field (see `CompactField`)
+is stored as its frame table, one row per refresh, with the per-step indices
+into it, so an archive of camera data is as small as the buffer was and
+loading never materializes a grid per step. The archive carries its own
+layout, so `from_rollout` takes no layout option. Set
 `algo.prior_fraction` and `algo.prior_fraction_seed` to select a reproducible
 subset of worlds, and `algo.prior_data_ratio` to set their fraction in each
 training minibatch. SAC computes discounted returns to each recorded episode

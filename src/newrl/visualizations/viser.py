@@ -9,7 +9,7 @@ import numpy as np
 import torch
 import warp as wp
 
-from newrl.sensors import DepthCamera, GaussianCamera
+from newrl.sensors import Camera, GaussianCamera
 
 if TYPE_CHECKING:
     import newton
@@ -72,7 +72,7 @@ class ViserPlayback:
             robot: {
                 name: sensor
                 for name, sensor in scene.sensors.items()
-                if isinstance(sensor, (DepthCamera, GaussianCamera)) and sensor.config.entity == robot
+                if isinstance(sensor, (Camera, GaussianCamera)) and sensor.config.entity == robot
             }
             for robot in self._robots
         }
@@ -188,7 +188,7 @@ class ViserPlayback:
         self,
         client: "ClientHandle",
         view: _ClientView,
-        cameras: dict[str, DepthCamera | GaussianCamera],
+        cameras: dict[str, Camera | GaussianCamera],
         world: int,
     ) -> None:
         """Upload a cloud on demand and place it in the selected display world."""

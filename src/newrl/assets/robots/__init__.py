@@ -8,7 +8,7 @@ from .anymal import newton_anymal_c
 from .g1 import MJLAB_G1, build_g1, assetx_g1
 from .spot import (
     MENAGERIE_SPOT, build_spot, build_spot_arm, assetx_spot, assetx_spot_arm, assetx_spot_arm_collision,
-    assetx_spot_arm_manipulation,
+    assetx_spot_arm_manipulation, spot_cameras,
 )
 from .as2 import UNITREE_AS2, build_as2, assetx_as2
 from .as2w import UNITREE_AS2W, build_as2w, build_as2w_sphere, assetx_as2w, assetx_as2w_sphere

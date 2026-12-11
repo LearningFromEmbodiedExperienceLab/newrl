@@ -23,10 +23,13 @@ from newrl.mdp.push import (
 from newrl.mdp.upright import BodyObjectDistance, ObjectUprightness
 from newrl.terrains import PlaneTerrainConfig
 from newrl.utils.config import cs
+from .cameras import mount_cameras
 from .locomotion import SpotArmLoco
 
 
-def SpotArmDrive(*, history: int = 4, episode_steps: int = 500) -> EnvironmentConfig:
+def SpotArmDrive(
+    *, history: int = 4, episode_steps: int = 500, cameras: tuple[str, ...] = (),
+) -> EnvironmentConfig:
     """Steer Spot with arm to a ground target, with the leg policy frozen.
 
     Built from ``SpotArmLoco`` so the controller trained there receives exactly
@@ -49,10 +52,13 @@ def SpotArmDrive(*, history: int = 4, episode_steps: int = 500) -> EnvironmentCo
         "target_distance": TargetDistance(root_body="base_link", weight=1.0),
     })
     mdp.truncations["timeout"] = Timeout(episode_steps)
+    mount_cameras(task, cameras)
     return task
 
 
-def SpotArmPush(*, history: int = 4, episode_steps: int = 600) -> EnvironmentConfig:
+def SpotArmPush(
+    *, history: int = 4, episode_steps: int = 600, cameras: tuple[str, ...] = (),
+) -> EnvironmentConfig:
     """Push a box to a ground goal with Spot, with the leg policy frozen.
 
     The box is passive, so pushing is the only way to move it. The outer loop
@@ -95,6 +101,7 @@ def SpotArmPush(*, history: int = 4, episode_steps: int = 600) -> EnvironmentCon
         "box_speed": BoxSpeed(weight=2.0, cap=2.0),
     })
     mdp.truncations["timeout"] = Timeout(episode_steps)
+    mount_cameras(task, cameras)
     return task
 
 
@@ -113,7 +120,9 @@ CHAIR_MASSES = (3.5, 4.25, 5.0, 5.75, 6.5)
 whole inertia."""
 
 
-def SpotArmChairDrag(*, history: int = 4, episode_steps: int = 1000) -> EnvironmentConfig:
+def SpotArmChairDrag(
+    *, history: int = 4, episode_steps: int = 1000, cameras: tuple[str, ...] = (),
+) -> EnvironmentConfig:
     """Grip a chair with Spot's arm and move it to a ground goal.
 
     The chair stands 1.8 m ahead of the robot at any heading, and the goal is
@@ -157,6 +166,7 @@ def SpotArmChairDrag(*, history: int = 4, episode_steps: int = 1000) -> Environm
         "chair_speed": BoxSpeed(object_entity="chair", weight=1.0, cap=1.0),
     })
     mdp.truncations["timeout"] = Timeout(episode_steps)
+    mount_cameras(task, cameras)
     return task
 
 DOOR = DoorAsset(width=1.1)
@@ -187,7 +197,9 @@ def door_ahead() -> RobotConfig:
     return door(DOOR, position=DOOR_POSITION)
 
 
-def SpotArmDoor(*, history: int = 4, episode_steps: int = 2000) -> EnvironmentConfig:
+def SpotArmDoor(
+    *, history: int = 4, episode_steps: int = 2000, cameras: tuple[str, ...] = (),
+) -> EnvironmentConfig:
     """Open a latched door and walk through it, with the leg policy frozen.
 
     The door (:func:`newrl.assets.robots.door`) stands shut and latched; the
@@ -211,6 +223,7 @@ def SpotArmDoor(*, history: int = 4, episode_steps: int = 2000) -> EnvironmentCo
         "door_joints": JointPosition(entity="door", joint_names=("hinge", "handle")),
     })
     task.mdp.truncations["timeout"] = Timeout(episode_steps)
+    mount_cameras(task, cameras)
     return task
 
 

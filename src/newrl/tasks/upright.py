@@ -8,6 +8,7 @@ from newrl.mdp.episode_ends import Timeout
 from newrl.mdp.external_command import external_command_task
 from newrl.mdp.upright import BodyObjectDistance, ObjectState, ObjectUprightness, UprightMDP
 from newrl.utils.config import cs
+from .cameras import mount_cameras
 from .locomotion import SpotArmLoco
 
 # SUMO weighs uprightness at 100 and gripper proximity at 0.5 per metre. These
@@ -29,6 +30,7 @@ def _upright_task(
     grip_point: tuple[float, float, float],
     tolerance: float,
     proximity_weight: float = _PROXIMITY_WEIGHT,
+    cameras: tuple[str, ...] = (),
 ) -> EnvironmentConfig:
     task = external_command_task(
         SpotArmLoco(history=history),
@@ -54,10 +56,13 @@ def _upright_task(
         "gripper_proximity": BodyObjectDistance(point=grip_point, weight=proximity_weight),
     })
     mdp.truncations["timeout"] = Timeout(episode_steps)
+    mount_cameras(task, cameras)
     return task
 
 
-def SpotArmConeUpright(*, history: int = 4, episode_steps: int = 750) -> EnvironmentConfig:
+def SpotArmConeUpright(
+    *, history: int = 4, episode_steps: int = 750, cameras: tuple[str, ...] = (),
+) -> EnvironmentConfig:
     """Stand a toppled traffic cone back up; SUMO's ``spot_cone_upright``.
 
     The cone lies 0.2-0.5 m from a point 1.5 m ahead of the robot. Proximity
@@ -71,11 +76,13 @@ def SpotArmConeUpright(*, history: int = 4, episode_steps: int = 750) -> Environ
         history=history, episode_steps=episode_steps,
         center=(1.5, 0.0), distance=(0.2, 0.5),
         axis=(0.0, 0.0, 1.0), upright="vertical", grip_point=(0.0, 0.0, 0.24),
-        tolerance=0.5,
+        tolerance=0.5, cameras=cameras,
     )
 
 
-def SpotArmTireUpright(*, history: int = 4, episode_steps: int = 750) -> EnvironmentConfig:
+def SpotArmTireUpright(
+    *, history: int = 4, episode_steps: int = 750, cameras: tuple[str, ...] = (),
+) -> EnvironmentConfig:
     """Stand a 15.3 kg tire on its tread; SUMO's ``spot_tire_upright``.
 
     The tire lies 1-2 m from the robot in any direction. Upright means its
@@ -93,7 +100,7 @@ def SpotArmTireUpright(*, history: int = 4, episode_steps: int = 750) -> Environ
         history=history, episode_steps=episode_steps,
         center=(0.0, 0.0), distance=(1.0, 2.0),
         axis=(0.0, 1.0, 0.0), upright="level", grip_point=(0.0, 0.0, 0.0),
-        tolerance=0.7, proximity_weight=0.6,
+        tolerance=0.7, proximity_weight=0.6, cameras=cameras,
     )
 
 

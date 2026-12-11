@@ -374,7 +374,7 @@ class SuperMimic(nn.Module):
         self.wm.update_normalization(state, action, transition["physical_state"], transition["mdp_state"])
         successor = transition["next"]
         reward = aggregate_reward(transition)
-        self.replay.add(TensorDict({
+        row = TensorDict({
             "state": state,
             "mdp_state": transition["mdp_state"].select(*self.mdp.replay_fields),
             "action": action,
@@ -383,7 +383,10 @@ class SuperMimic(nn.Module):
                 "reward": reward,
                 **{key: successor[key] for key in ("done", "terminated", "truncated")},
             }, transition.batch_size),
-        }, transition.batch_size))
+        }, transition.batch_size)
+        if self.replay.storage is None:
+            self.replay.build(row)
+        self.replay.add(row)
         if self.config.normalize_reward:
             self.return_norm.update(reward.unsqueeze(1), successor["done"].unsqueeze(1))
 

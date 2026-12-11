@@ -5,7 +5,7 @@ from time import monotonic
 
 import numpy as np
 
-from newrl.sensors import DepthCamera
+from newrl.sensors import Camera
 
 
 class CameraPreviews:
@@ -47,7 +47,7 @@ class CameraPreviews:
                 image = sensor.rgb_frame(world).cpu().numpy()
             else:
                 depth = sensor.depth_frame(world).cpu().numpy().astype(np.float32)
-                far = sensor.config.max_depth if isinstance(sensor, DepthCamera) else sensor.config.far
+                far = sensor.config.max_depth if isinstance(sensor, Camera) else sensor.config.far
                 image = np.where(depth > 0, 255 - 223 * np.clip(depth / far, 0, 1), 0).astype(np.uint8)
             payload = image.tobytes()
             with self._lock:

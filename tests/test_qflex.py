@@ -10,6 +10,7 @@ from typing import override
 import torch
 from tensordict import TensorDict
 
+from newrl.algos.common.replay import ARCHIVE_VERSION
 from newrl.algos.qflex import Qflex, QflexConfig
 from tests.helpers import assert_capture_matches_eager
 from newrl.algos.sac import SAC, SACConfig
@@ -322,7 +323,7 @@ class QflexEnvironmentTests(unittest.TestCase):
                          "critic/entropy_value_mean"}.issubset(metrics))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "prior.pt"
-            torch.save({"version": 1, "transitions": batch.to_dict()}, path)
+            torch.save({"version": ARCHIVE_VERSION, "transitions": batch.to_dict()}, path)
             mixed = replace(cfg, prior_data=str(path)).build(env)
             carry, _ = mixed.warmup(env, carry)
             metrics = mixed.train_op()

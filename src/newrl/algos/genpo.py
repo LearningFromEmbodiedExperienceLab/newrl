@@ -347,7 +347,10 @@ class GenPO(nn.Module):
             return self.critic(vector)
 
         record_values(transition, evaluate)
-        self.rollout.add(transition.exclude("observation", "physical_state", ("next", "observation"), ("next", "physical_state"), ("next", "mdp_state"), ("next", "metrics")))
+        row = transition.exclude("observation", "physical_state", ("next", "observation"), ("next", "physical_state"), ("next", "mdp_state"), ("next", "metrics"))
+        if self.rollout.storage is None:
+            self.rollout.build(row)
+        self.rollout.add(row)
 
     def train_op(self) -> dict[str, float]:
         if self.rollout is None or self.rollout.filled != self.rollout.capacity:

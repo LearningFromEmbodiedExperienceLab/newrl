@@ -21,7 +21,7 @@ from newrl.algos.common.modules import hold_out_net, std_ceiling_penalty
 from newrl.algos.common.optimizer import MuonAdamW
 from newrl.tasks.locomotion import AS2WLocoFlat
 from newrl.env import StatefulEnvironment
-from newrl.algos.common.replay import ReplayBuffer, sample_replay_mix
+from newrl.algos.common.replay import ARCHIVE_VERSION, ReplayBuffer, sample_replay_mix
 
 
 class SACCriticTests(unittest.TestCase):
@@ -164,7 +164,7 @@ class SACCriticTests(unittest.TestCase):
         }, batch_size=[worlds, steps])
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "prior.pt"
-            torch.save({"version": 1, "transitions": sample.to_dict()}, path)
+            torch.save({"version": ARCHIVE_VERSION, "transitions": sample.to_dict()}, path)
             learner = SAC(cfg, 1, 1, 1, ("reward",), 1)
             learner.prior = ReplayBuffer.from_rollout(path)
             learner.prior.subsample_envs(cfg.prior_fraction, cfg.prior_fraction_seed)
@@ -174,11 +174,14 @@ class SACCriticTests(unittest.TestCase):
             self.assertEqual(learner.prior.storage["return_complete"][:, 0, 0].tolist(), [True, True, False])
             learner.replay = ReplayBuffer(3, 1, "cpu")
             for row in range(steps):
-                learner.replay.add(sample[:1, row].select(
+                transition = sample[:1, row].select(
                     "observation", "action", ("mdp_state", "episode_step"),
                     ("next", "observation"), ("next", "reward"),
                     ("next", "done"), ("next", "terminated"),
-                ))
+                )
+                if learner.replay.storage is None:
+                    learner.replay.build(transition)
+                learner.replay.add(transition)
             mixed, online = sample_replay_mix(learner.replay, learner.prior, 4, 0.5, 2)
             self.assertEqual(online, 2)
             self.assertEqual(mixed.batch_size, torch.Size([4, 2]))
@@ -346,10 +349,13 @@ class SACCriticTests(unittest.TestCase):
     def test_replay_window_stops_at_episode_boundary(self):
         replay = ReplayBuffer(3, 1, "cpu")
         for step, done in ((0, False), (1, True), (0, False)):
-            replay.add(TensorDict({
+            row = TensorDict({
                 "mdp_state": {"episode_step": torch.tensor([[step]])},
                 "next": {"done": torch.tensor([[done]])},
-            }, batch_size=[1]))
+            }, batch_size=[1])
+            if replay.storage is None:
+                replay.build(row)
+            replay.add(row)
         sample = replay.sample_windows(1, 3)
         self.assertEqual(sample["valid"].flatten().tolist(), [True, True, False])
 
