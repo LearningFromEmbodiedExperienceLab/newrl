@@ -61,6 +61,7 @@ def _upright_task(
         position = History(position, steps=history)
         velocity = History(velocity, steps=history)
     task = EnvironmentConfig(
+        reset_graph=True,
         name=name, num_envs=4096, robots={"robot": assetx_spot_arm_collision},
         collision=MujocoCollisionConfig(),
         sensors={

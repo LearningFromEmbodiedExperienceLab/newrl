@@ -126,6 +126,33 @@ class NormalizationTests(unittest.TestCase):
 
 
 class RolloutTests(unittest.TestCase):
+    def test_masked_collection_matches_indexed_carry_and_terminal_rows(self):
+        def run(masked):
+            env = _ScriptedEnvironment()
+            env.use_reset_graph = masked
+            masks = []
+
+            def reset_masked(mask):
+                masks.append(mask.clone())
+                return env.reset(mask)
+
+            env.reset_masked = reset_masked
+            policy = _RecordingPolicy()
+            policy.rows = []
+            stats = EpisodeStats()
+            carry, _ = collect_rollout(env, policy, 1, env.reset(), stats)
+            torch.testing.assert_close(carry["critic_observation"][0], torch.zeros(2))
+            torch.testing.assert_close(carry["critic_observation"][1], torch.tensor([1., 10.]))
+            carry, _ = collect_rollout(env, policy, 1, carry, stats)
+            return carry, policy.rows, masks
+
+        eager, expected, _ = run(False)
+        captured, actual, masks = run(True)
+        self.assertEqual([mask.tolist() for mask in masks], [[True, False], [False, False]])
+        torch.testing.assert_close(captured, eager)
+        torch.testing.assert_close(actual, expected)
+        self.assertNotIn("done", captured)
+
     def test_successor_is_kept_when_a_world_resets(self):
         env = _ScriptedEnvironment()
         policy = _RecordingPolicy()

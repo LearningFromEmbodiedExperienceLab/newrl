@@ -161,6 +161,11 @@ class HeightMap(Sensor):
             device=self.model.device,
         )
 
+    @override
+    def reset(self, state: newton.State, mask: torch.Tensor) -> None:
+        self.sample(state, reset=True, reset_mask=mask)
+
+    @override
     def checkpoint_views(self) -> dict[str, torch.Tensor]:
         views = {
             "height": self._height_view,

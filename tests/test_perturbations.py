@@ -28,7 +28,7 @@ class ForcePulseTests(unittest.TestCase):
             wait_s=(0.04, 0.04), duration_s=(0.06, 0.06), acceleration=(3.0, 3.0),
         )
         pulse = config.bind(scene, "push")
-        pulse.reset(slice(None), restart=True)
+        pulse.reset(torch.ones(len(entity.body_indices), dtype=torch.bool), restart=True)
         views = pulse.checkpoint_views()
         state = model.state()
         wrench = wp.to_torch(state.body_f)
@@ -63,7 +63,7 @@ class ForcePulseTests(unittest.TestCase):
 
         for name, value in views.items():
             value.copy_(checkpoint[name])
-        pulse.reset(torch.tensor([0]), restart=False)
+        pulse.reset(torch.tensor([True, False]), restart=False)
         for name, value in views.items():
             torch.testing.assert_close(value[1], checkpoint[name][1])
         pulse.begin_step(state)
@@ -82,7 +82,7 @@ class ForcePulseTests(unittest.TestCase):
             contact_points=((1.0, 0.0, 1.0),), direction_spread_deg=0.0,
         ).bind(scene, "push")
         state = model.state()
-        pulse.reset(slice(None), restart=True)
+        pulse.reset(torch.ones(len(entity.body_indices), dtype=torch.bool), restart=True)
         pulse.begin_step(state)
         pulse.begin_step(state)
         pulse.apply_substep(state)
@@ -114,7 +114,7 @@ class ForcePulseTests(unittest.TestCase):
         torch.testing.assert_close(rows[0, 3:], torch.tensor([-0.66, 0., 0.]))
         torch.testing.assert_close(rows[0, :3] + rows[0, 3:], torch.tensor([0., 1., 1.]))
 
-        pulse.reset(slice(None), restart=False)
+        pulse.reset(torch.ones(len(entity.body_indices), dtype=torch.bool), restart=False)
         playback.update()
         rows = viewer.set_marker_vectors.call_args.args[1]
         torch.testing.assert_close(rows[:, 3:], torch.zeros(1, 3))
@@ -133,7 +133,7 @@ class ForcePulseTests(unittest.TestCase):
             collision_contacts=False,
         ).bind(scene, "push")
         state = model.state()
-        pulse.reset(slice(None), restart=True)
+        pulse.reset(torch.ones(len(entity.body_indices), dtype=torch.bool), restart=True)
         pulse.begin_step(state)
         pulse.begin_step(state)
         pulse.apply_substep(state)

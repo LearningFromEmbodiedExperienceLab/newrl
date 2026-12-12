@@ -27,6 +27,7 @@ def G1Tabletop(*, history: int = 1) -> EnvironmentConfig:
     table = TableConfig(position=(x, y, 0))
     top = table.height
     return EnvironmentConfig(
+        reset_graph=True,
         name="G1Tabletop",
         num_envs=4,
         # Full-body contacts can exhaust the default constraint row capacity.

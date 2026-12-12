@@ -178,6 +178,7 @@ def _velocity_task(
         name=name, num_envs=4096, robots={"robot": robot},
         solver=MujocoSimConfig(), collision=MujocoCollisionConfig(),
         terrain=rough_hard() if rough else PlaneTerrainConfig(),
+        reset_graph=True,
         mdp=mdp, sensors=sensors,
     )
 

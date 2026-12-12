@@ -137,7 +137,7 @@ class UprightMDP(ExternalCommandMDP):
         q = quat[:, None, :].expand(-1, len(shapes["type"]), 4)
         center = quat_rotate(q, shapes["position"].expand_as(q[..., :3]))[..., 2]
         world = quat_mul(q, shapes["rotation"].expand_as(q))
-        up = quat_rotate_inverse(world, quat.new_tensor((0.0, 0.0, 1.0)).expand_as(world[..., :3]))
+        up = quat_rotate_inverse(world, self._reset_vector(quat, (0.0, 0.0, 1.0)).expand_as(world[..., :3]))
         scale, kind = shapes["scale"].expand_as(up), shapes["type"]
         along = up[..., 2].abs()
         box = (scale * up.abs()).sum(-1)
@@ -170,13 +170,12 @@ class UprightMDP(ExternalCommandMDP):
         heading = 2 * pi * u[:, 1]
         across = (1 - height.square()).clamp_min(0).sqrt()
         target = torch.stack((across * heading.cos(), across * heading.sin(), height), -1)
-        axis = target.new_tensor(self.upright_axis).expand_as(target)
+        axis = self._reset_vector(target, self.upright_axis).expand_as(target)
         # Shortest rotation taking the body axis to the target direction; a
         # half turn about a fixed perpendicular when they are opposite.
         w = 1 + (axis * target).sum(-1, keepdim=True)
-        perpendicular = torch.linalg.cross(
-            axis, target.new_tensor((1.0, 0.0, 0.0) if abs(self.upright_axis[0]) < 0.9 else (0.0, 1.0, 0.0)).expand_as(axis)
-        )
+        basis = (1.0, 0.0, 0.0) if abs(self.upright_axis[0]) < 0.9 else (0.0, 1.0, 0.0)
+        perpendicular = torch.linalg.cross(axis, self._reset_vector(target, basis).expand_as(axis))
         perpendicular = perpendicular / perpendicular.norm(dim=-1, keepdim=True)
         align = torch.where(
             w > 1e-6,
@@ -199,7 +198,7 @@ class UprightMDP(ExternalCommandMDP):
         state["reset_rng"][ids] = rng
 
         yaw = quat_yaw(spawn[:, 3:7])
-        center = yaw_rotate(yaw, spawn.new_tensor((*self.object_center, 0.0)).expand(count, 3))
+        center = yaw_rotate(yaw, self._reset_vector(spawn, (*self.object_center, 0.0)).expand(count, 3))
         low, high = self.object_distance
         distance = low + (high - low) * samples[:, 0]
         bearing = 2 * pi * samples[:, 1]

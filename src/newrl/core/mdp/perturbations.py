@@ -21,8 +21,11 @@ class PerturbationConfig(ABC):
 
 class Perturbation(ABC):
     @abstractmethod
-    def reset(self, ids: torch.Tensor | slice, *, restart: bool) -> None:
-        """Reset selected worlds. Restart from the seed without a prior checkpoint."""
+    def reset(self, mask: torch.Tensor, *, restart: bool) -> None:
+        """Reset mask-selected rows and their RNG without host synchronization.
+
+        Restart from the seed when there is no prior checkpoint.
+        """
 
     @abstractmethod
     def begin_step(self, state: newton.State) -> None:

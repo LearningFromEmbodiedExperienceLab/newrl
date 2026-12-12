@@ -34,9 +34,9 @@ class FrameCamera(Sensor, ABC):
     ) -> None:
         """Refresh due worlds or the worlds selected for an immediate reset frame."""
 
-    @abstractmethod
-    def checkpoint_views(self) -> dict[str, torch.Tensor]:
-        """Live buffers that replay must restore."""
+    @override
+    def reset(self, state: newton.State, mask: torch.Tensor) -> None:
+        self.sample(state, reset=True, reset_mask=mask)
 
 
 def camera_refresh_mask(

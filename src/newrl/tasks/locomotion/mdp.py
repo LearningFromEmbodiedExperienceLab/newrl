@@ -212,12 +212,14 @@ class VelocityMDP(MDP):
         """Set commands and hold counters for selected worlds at reset or resampling."""
         previous = mdp_state["velocity_command"]
         samples, rng = self._uniform(mdp_state["command_rng"], 8, previous.dtype)
-        lo = previous.new_tensor((self.vx[0], self.vy[0], self.yaw_rate[0]))
-        hi = previous.new_tensor((self.vx[1], self.vy[1], self.yaw_rate[1]))
         mdp_state["command_rng"] = torch.where(selected, rng, mdp_state["command_rng"])
         xy_selected = selected & ((samples[..., 3:4] < self.xy_resample_probability) | reset)
         yaw_selected = selected & ((samples[..., 4:5] < self.yaw_resample_probability) | reset)
-        sampled = lo + (hi - lo) * samples[..., :3]
+        # Scalar bounds avoid host-to-device copies during reset capture.
+        sampled = torch.stack([
+            low + (high - low) * samples[..., axis]
+            for axis, (low, high) in enumerate((self.vx, self.vy, self.yaw_rate))
+        ], dim=-1)
         mdp_state["velocity_command"] = torch.cat((
             torch.where(xy_selected, sampled[..., :2], previous[..., :2]),
             torch.where(yaw_selected, sampled[..., 2:3], previous[..., 2:3]),

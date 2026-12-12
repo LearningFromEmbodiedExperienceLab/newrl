@@ -138,11 +138,14 @@ class MujocoSim:
     def capacity_overflow(self) -> torch.Tensor | None:
         return (wp.to_torch(self._overflow) & _capacity_bits()) != 0
 
-    def reset(self, state: newton.State, ids: torch.Tensor | slice, mask: torch.Tensor) -> None:
+    def reset(self, state: newton.State, mask: torch.Tensor) -> None:
         self.solver.reset(state, world_mask=wp.from_torch(mask, dtype=wp.bool))
-        wp.to_torch(self.solver.mjw_data.time)[ids] = 0
+        worlds = mask[:-1]
+        wp.to_torch(self.solver.mjw_data.time).view(-1).masked_fill_(worlds, 0)
         for name, defaults in self._reset_defaults.items():
-            wp.to_torch(getattr(self.solver.mjw_data, name))[ids] = defaults[ids]
+            target = wp.to_torch(getattr(self.solver.mjw_data, name))
+            selected = worlds.view(-1, *([1] * (target.ndim - 1)))
+            torch.where(selected, defaults, target, out=target)
 
     def checkpoint_views(self) -> dict[str, torch.Tensor]:
         return {
@@ -276,11 +279,11 @@ class SteelSim:
     def capacity_overflow(self) -> torch.Tensor | None:
         return wp.to_torch(self.solver.constraint_overflow)[: self.num_envs]
 
-    def reset(self, state: newton.State, ids: torch.Tensor | slice, mask: torch.Tensor) -> None:
+    def reset(self, state: newton.State, mask: torch.Tensor) -> None:
         self.solver.reset(state, world_mask=wp.from_torch(mask, dtype=wp.bool))
         for name, worlds in (("joint_q", self._q_world), ("joint_qd", self._dof_world)):
             target = wp.to_torch(getattr(state, name))
-            target[mask[worlds]] = wp.to_torch(getattr(self.model, name))[mask[worlds]]
+            torch.where(mask[worlds], wp.to_torch(getattr(self.model, name)), target, out=target)
 
     def checkpoint_views(self) -> dict[str, torch.Tensor]:
         return {

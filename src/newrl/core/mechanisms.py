@@ -55,8 +55,8 @@ class Mechanism(ABC):
         """Return the live per-world buffer for one field. The scene copies it."""
 
     @abstractmethod
-    def reset(self, ids: torch.Tensor | slice) -> None:
-        """Restore the initial state of selected worlds."""
+    def reset(self, mask: torch.Tensor) -> None:
+        """Restore rows selected by the device bool vector without host synchronization."""
 
     @abstractmethod
     def apply_substep(self, state: newton.State, control: newton.Control) -> None:

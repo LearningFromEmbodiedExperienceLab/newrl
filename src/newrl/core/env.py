@@ -134,18 +134,16 @@ class _EnvironmentCore:
     def _profile_stage(self, name: str) -> AbstractContextManager[None]:
         return nullcontext() if self.profiler is None else self.profiler.stage(name)
 
-    def _sample_cameras(
-        self,
-        *,
-        reset: bool = False,
-        reset_mask: torch.Tensor | None = None,
-    ) -> None:
+    def _refit_camera_bvh(self) -> None:
         if self.scene.camera_bvh_refit:
             self.model.bvh_refit_shapes(self.state)
             self.model.bvh_refit_particles(self.state)
+
+    def _sample_cameras(self) -> None:
+        self._refit_camera_bvh()
         for name, sensor in (*self.scene.cameras.items(), *self.scene.height_maps.items()):
             with self._profile_stage(f"sensor/{name}"):
-                sensor.sample(self.state, reset=reset, reset_mask=reset_mask)
+                sensor.sample(self.state)
 
     def _simulate(
         self,
@@ -243,6 +241,7 @@ class _EnvironmentCore:
         mdp_state: TensorDict | None,
         *,
         restart_perturbations: bool = False,
+        world_mask: torch.Tensor | None = None,
     ) -> tuple[TensorDict, TensorDict]:
         if env_ids is not None and mdp_state is None:
             raise ValueError("A selective reset requires the previous MDP state")
@@ -256,20 +255,29 @@ class _EnvironmentCore:
                 self.num_envs, self.action_dim, self.device
             )
         next_mdp_state, poses = self.mdp.prepare_reset(mdp_state, ids)
+        if world_mask is None:
+            mask = torch.zeros(self.num_envs + 1, dtype=torch.bool, device=self.device)
+            mask[:-1][ids] = True
+        else:
+            # The captured path generates full-batch candidates. Newton uses an
+            # extra false entry for joints without an owning world.
+            mask = torch.cat((world_mask, world_mask.new_zeros(1)))
+            # Pose writers accept indexed rows. Preserve untouched coordinates
+            # while generating fixed-size candidates for graph replay.
+            positions = wp.to_torch(self.state.joint_q).view(self.num_envs, -1)
+            velocities = wp.to_torch(self.state.joint_qd).view(self.num_envs, -1)
+            prior_q, prior_qd = positions.clone(), velocities.clone()
+        worlds = mask[:-1]
         for perturbation in self.perturbations.values():
-            perturbation.reset(ids, restart=restart_perturbations)
+            perturbation.reset(worlds, restart=restart_perturbations)
         for mechanism in self.scene.mechanisms.values():
-            mechanism.reset(ids)
-        mask = torch.zeros(self.num_envs + 1, dtype=torch.bool, device=self.device)
-        mask[:-1][ids] = True
-        self._solver.reset(self.state, ids, mask)
+            mechanism.reset(worlds)
+        self._solver.reset(self.state, mask)
         reset_dofs = mask[self._dof_world]
         if self.observables is not None:
-            wp.to_torch(self.observables.qfrc_actuator)[reset_dofs] = 0
-        for sensor in self.scene.contact_sensors.values():
-            sensor.reset(ids)
+            wp.to_torch(self.observables.qfrc_actuator).masked_fill_(reset_dofs, 0)
         # Reset velocities default to zero, independently of model defaults.
-        wp.to_torch(self.state.joint_qd)[reset_dofs] = 0
+        wp.to_torch(self.state.joint_qd).masked_fill_(reset_dofs, 0)
         for name, pose in poses.items():
             entity = self.scene.entities[name]
             entity.write_joint_state(
@@ -278,6 +286,9 @@ class _EnvironmentCore:
             entity.write_root_state(
                 self.state, ids, root_pose=pose.get("root_pose"), root_twist=pose.get("root_twist")
             )
+        if world_mask is not None:
+            torch.where(worlds[:, None], positions, prior_q, out=positions)
+            torch.where(worlds[:, None], velocities, prior_qd, out=velocities)
         joint_mask = mask[self._joint_world]
         newton.eval_fk(
             self.model,
@@ -286,19 +297,21 @@ class _EnvironmentCore:
             self.state,
             joint_mask=wp.from_torch(joint_mask, dtype=wp.bool),
         )
-        self.scene.actions.reset(self.control, self.state, ids)
-        self._sample_cameras(
-            reset=True, reset_mask=None if env_ids is None else mask[:-1]
-        )
+        self.scene.actions.reset(self.control, self.state, worlds)
+        self._refit_camera_bvh()
+        for sensor in self.scene.active_sensors.values():
+            sensor.reset(self.state, worlds)
         physical_state = self.scene.read(self.state, self.observables)
         next_mdp_state = self.mdp.finalize_reset(physical_state, next_mdp_state, ids)
+        if world_mask is not None:
+            next_mdp_state = next_mdp_state.where(world_mask, mdp_state)
         result = TensorDict(
             {"observation": self.mdp.compute_observation(physical_state, next_mdp_state)},
             batch_size=[self.num_envs],
             device=self.device,
         )
         result = self._transition(physical_state, next_mdp_state, result)
-        if self.nan_guard:
+        if self.nan_guard and world_mask is None:
             check_finite(result, "environment reset")
         return next_mdp_state, result
 
@@ -490,10 +503,51 @@ class StatefulEnvironment(_EnvironmentCore):
     ) -> None:
         super().__init__(config, mdp, nan_guard=nan_guard)
         self.mdp_state: TensorDict | None = None
+        self._reset_graphs: dict[
+            int, tuple[torch.cuda.CUDAGraph, torch.Tensor, TensorDict, TensorDict, TensorDict]
+        ] = {}
+
+    @property
+    def use_reset_graph(self) -> bool:
+        return self.config.graph_capture and self.config.reset_graph and all(
+            sensor.supports_reset_graph for sensor in self.scene.active_sensors.values()
+        )
+
+    @torch.no_grad()
+    def reset_masked(self, mask: torch.Tensor) -> TensorDict:
+        """Explicitly reset worlds selected by a device boolean vector, including none."""
+        if not self.use_reset_graph or self.mdp_state is None:
+            raise RuntimeError("Masked reset requires an initialized environment with reset graphs enabled")
+        if mask.shape != (self.num_envs,) or mask.dtype != torch.bool or mask.device != self.device:
+            raise ValueError("Expected a boolean vector on the environment device, one entry per world")
+        # Odd substep counts alternate the live Newton state buffer.
+        key = id(self.state)
+        if key not in self._reset_graphs:
+            with torch.cuda.device(self.device):
+                graph = torch.cuda.CUDAGraph()
+                stream = torch.cuda.Stream(device=self.device)
+                selected = torch.empty_like(mask)
+                memory = self.mdp_state.clone()
+                # Switch Warp before capture so its stream wait is outside the graph.
+                with wp.ScopedStream(wp.stream_from_torch(stream)), torch.cuda.graph(graph, stream=stream):
+                    state, result = self._reset(None, memory, world_mask=selected)
+            self._reset_graphs[key] = graph, selected, memory, state, result
+        graph, selected, memory, state, result = self._reset_graphs[key]
+        selected.copy_(mask)
+        memory.copy_(self.mdp_state)
+        graph.replay()
+        if self.nan_guard:
+            check_finite(result, "environment reset")
+        self.mdp_state = state.clone()
+        return result.clone()
 
     @torch.no_grad()
     def reset(self, env_ids: torch.Tensor | None = None) -> TensorDict:
         with self._stream(), self._profile_stage("reset"):
+            if env_ids is not None and self.use_reset_graph and self.mdp_state is not None:
+                mask = torch.zeros(self.num_envs, device=self.device, dtype=torch.bool)
+                mask[env_ids.to(device=self.device, dtype=torch.long)] = True
+                return self.reset_masked(mask)
             self.mdp_state, transition = self._reset(env_ids, self.mdp_state)
             return transition
 

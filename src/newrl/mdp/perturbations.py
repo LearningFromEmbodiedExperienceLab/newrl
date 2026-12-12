@@ -165,13 +165,14 @@ class _ForcePulse(Perturbation):
         return torch.nextafter(steps, torch.zeros_like(steps)).ceil().long().clamp_min(1)
 
     @override
-    def reset(self, ids: torch.Tensor | slice, *, restart: bool) -> None:
-        rng, sample = self._uniform((self._initial_rng if restart else self._rng)[ids])
-        self._rng[ids] = rng
-        self._wait[ids] = self._steps(sample, self.config.wait_s)
-        self._remaining[ids] = 0
-        self._force[ids] = 0
-        self._point[ids] = 0
+    def reset(self, mask: torch.Tensor, *, restart: bool) -> None:
+        selected = mask[:, None]
+        rng, sample = self._uniform(self._initial_rng if restart else self._rng)
+        torch.where(selected, rng, self._rng, out=self._rng)
+        torch.where(selected, self._steps(sample, self.config.wait_s), self._wait, out=self._wait)
+        self._remaining.masked_fill_(selected, 0)
+        self._force.masked_fill_(selected, 0)
+        self._point.masked_fill_(selected, 0)
 
     @override
     def begin_step(self, state: newton.State) -> None:

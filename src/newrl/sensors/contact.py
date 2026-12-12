@@ -244,6 +244,7 @@ class ContactSensor(Sensor):
     def force_view(self) -> torch.Tensor:
         return wp.to_torch(self.force).reshape(*self.body_ids.shape, 3)
 
+    @override
     def checkpoint_views(self) -> dict[str, torch.Tensor]:
         views = {
             "force": self.force_view(),
@@ -257,9 +258,10 @@ class ContactSensor(Sensor):
         )
         return views
 
-    def reset(self, ids: torch.Tensor | slice) -> None:
+    @override
+    def reset(self, state: newton.State, mask: torch.Tensor) -> None:
         for view in self.checkpoint_views().values():
-            view[ids] = 0
+            view.masked_fill_(mask[:, None, None], 0)
 
     def begin_step(self) -> None:
         self.force.zero_()

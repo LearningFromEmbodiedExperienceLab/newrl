@@ -129,6 +129,15 @@ state in the carry instead of inside the module: `act` reads the state from
 the root and writes the successor under `next`, which `step_` preserves.
 Fields a learner does not claim are zeroed for reset worlds instead.
 
+With [captured partial resets](simulation.md#captured-partial-resets), the
+collector passes the device `done` mask directly after recording the true
+successor. With the NaN guard enabled, the collector checks for an empty
+mask asynchronously during the record guard. If the result is ready and
+empty it skips reset. Otherwise it replays the graph without waiting for
+an index count. With the guard disabled, even an empty mask goes through
+the graph. Learner reset hooks should compute fresh carry fields without
+mutating learner state.
+
 `discard_unused_obs` (on by default) builds the task with only the observation
 groups the learner declares: its actor and critic keys, its spatial keys, and
 any group named by an optional `extra_obs_keys` on the learner config. A

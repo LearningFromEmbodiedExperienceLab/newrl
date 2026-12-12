@@ -140,8 +140,8 @@ class BoundLatch(Mechanism):
         return self._locked
 
     @override
-    def reset(self, ids: torch.Tensor | slice) -> None:
-        self._locked[ids] = self.config.initially_locked
+    def reset(self, mask: torch.Tensor) -> None:
+        self._locked.masked_fill_(mask[:, None], self.config.initially_locked)
 
     @override
     def apply_substep(self, state: newton.State, control: newton.Control) -> None:
@@ -246,7 +246,7 @@ class BoundSnap(Mechanism):
         raise KeyError(field)
 
     @override
-    def reset(self, ids: torch.Tensor | slice) -> None:
+    def reset(self, mask: torch.Tensor) -> None:
         pass
 
     @override

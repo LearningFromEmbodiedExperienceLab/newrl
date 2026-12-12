@@ -392,12 +392,14 @@ class Scene:
             "joint_torque" in self.physical_read_plan.get(name, ())
             for name in self.entities
         )
+        self.active_sensors: dict[str, Sensor] = {}
         self.contact_sensors: dict[str, ContactSensor] = {}
         self.cameras: dict[str, FrameCamera] = {}
         self.height_maps: dict[str, HeightMap] = {}
         for name, sensor in self.sensors.items():
             if name in self.physical_read_plan:
                 sensor.initialize(self)
+                self.active_sensors[name] = sensor
                 if isinstance(sensor, ContactSensor):
                     self.contact_sensors[name] = sensor
                 if isinstance(sensor, FrameCamera):
@@ -416,17 +418,14 @@ class Scene:
         for name, sensor in self.sensors.items():
             if name not in self.cameras and isinstance(sensor, FrameCamera):
                 sensor.initialize(self)
+                self.active_sensors[name] = sensor
                 self.cameras[name] = sensor
                 self.camera_bvh_refit |= sensor.requires_bvh_refit
 
     def checkpoint_views(self) -> dict[str, torch.Tensor]:
         """Live buffers that replay must restore for initialized sensors."""
         views = {}
-        for name, sensor in (
-            *self.contact_sensors.items(),
-            *self.cameras.items(),
-            *self.height_maps.items(),
-        ):
+        for name, sensor in self.active_sensors.items():
             for field, view in sensor.checkpoint_views().items():
                 views[f"{name}:{field}"] = view
         for name, mechanism in self.mechanisms.items():

@@ -139,9 +139,10 @@ class ArmLocomotionMDP(VelocityMDP):
         stand = selected & (samples[..., :1] < self.stand_probability)
         mdp_state["velocity_command"] = torch.where(stand, 0.0, mdp_state["velocity_command"])
         mdp_state["heading_mode"] = mdp_state["heading_mode"] & ~stand
-        lo = samples.new_tensor((self.height[0], self.pitch[0]))
-        hi = samples.new_tensor((self.height[1], self.pitch[1]))
-        body = lo + (hi - lo) * samples[..., 1:3]
+        body = torch.stack([
+            lo + (hi - lo) * samples[..., i + 1]
+            for i, (lo, hi) in enumerate((self.height, self.pitch))
+        ], dim=-1)
         mdp_state["body_command"] = torch.where(selected, body, mdp_state["body_command"])
 
     def _sample_arm_goal(self, state: TensorDict, selected: torch.Tensor) -> None:

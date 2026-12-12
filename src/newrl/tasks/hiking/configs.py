@@ -70,6 +70,7 @@ def AnymalHikingTrack(*, history: int = 1) -> EnvironmentConfig:
         "finish": HikingFinish(),
     }
     return EnvironmentConfig(
+        reset_graph=True,
         name="AnymalHikingTrack", num_envs=4096, robots={"robot": newton_anymal_c}, mdp=mdp,
         terrain=HikingTrackTerrainConfig(),
         # The custom terrain-mesh collider: 25% faster steps than Newton's on the trail.
