@@ -9,6 +9,7 @@ import { LineSegments2 } from "three/addons/lines/webgpu/LineSegments2.js";
 import { GaussianSplatRenderer, SplatMesh } from "gaussian-splat-lite";
 import { Axis3d, Camera, createIcons, Layers3 } from "lucide";
 import { buildGhost, buildMeshBatches, buildTerrainWireframes, instanceUpdater } from "./batches.js";
+import { setupOffice } from "./office.js";
 import { setupCameraPreview } from "./camera-preview.js";
 import { setupRecording } from "./recording.js";
 import { setupTimeline } from "./timeline.js";
@@ -386,7 +387,7 @@ async function main() {
     document.querySelector("#scene-transfer").textContent =
       `${(sceneTiming.encodedBodySize / 1048576).toFixed(2)} MiB / ${(sceneTiming.duration / 1000).toFixed(2)} s`;
   }
-  if (manifest.protocol !== 8) {
+  if (manifest.protocol !== 10) {
     throw new Error("Viewer protocol mismatch. Rebuild the viewer on the simulation host and reload.");
   }
   recordingActive = setupRecording(renderer.domElement, resize);
@@ -412,7 +413,7 @@ async function main() {
     for (const name of batch.layers.flat()) layers.set(name, null);
   }
   for (const name of [...layers.keys()].sort()) {
-    layers.set(name, visibilityControl(name, !name.endsWith(" collision")).input);
+    layers.set(name, visibilityControl(name, !name.endsWith(" collision") && !(manifest.office && name === "Scan mesh")).input);
   }
   const shadows = visibilityControl("Shadows", true);
   const gridInput = visibilityControl("1 m grid", true).input;
@@ -423,7 +424,8 @@ async function main() {
       categories.includes("Ground") || categories.includes("Scan mesh")));
   const tessellation = hasTerrainMesh ? visibilityControl("Terrain triangles", false).input : null;
   let terrainWireframes;
-  const batches = buildMeshBatches(scene, manifest.instances, geometries, layers, gridEnabled);
+  const batches = buildMeshBatches(scene, manifest.instances, geometries, layers, gridEnabled, !!manifest.office);
+  const office = manifest.office && setupOffice(scene, manifest.office, layers.get("Ground"), gridEnabled);
   const offsets = [];
   for (const target of manifest.targets) {
     offsets[target.world] ??= new THREE.Vector3().fromArray(target.offset);
@@ -800,17 +802,20 @@ async function main() {
         const next = Object.hasOwn(to.markerPoses, spec.name) ? to.markerPoses[spec.name] : spec.pose;
         interpolatePose(geometry, previous, next, alpha);
       }
-      if (follow.checked && to.targets[target]) {
+      if (to.targets[target]) {
         followTarget.fromArray(from.targets[target]);
         position.fromArray(to.targets[target]);
         followTarget.lerp(position, followTarget.distanceToSquared(position) > 1 ? 1 : alpha);
-        delta.subVectors(followTarget, orbit.target).multiplyScalar(1 - Math.exp(-12 * dt));
-        orbit.target.add(delta);
-        camera.position.add(delta);
+        if (follow.checked) {
+          delta.subVectors(followTarget, orbit.target).multiplyScalar(1 - Math.exp(-12 * dt));
+          orbit.target.add(delta);
+          camera.position.add(delta);
+        }
       }
     }
     moveFreeCamera(dt);
     orbit.update(dt);
+    office?.(camera.position, followTarget);
     const gaussianVisible = Array.from(clouds.values()).some(cloud => cloud.parent === scene);
     if (shadows.input.disabled !== gaussianVisible) {
       shadows.input.disabled = gaussianVisible;

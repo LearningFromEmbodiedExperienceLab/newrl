@@ -13,7 +13,7 @@ from newrl.assets.robots import (
     door,
 )
 from newrl.core.robots import RobotConfig
-from newrl.collision import MujocoCollisionConfig
+from newrl.collision import MujocoCollisionConfig, NewrlCollisionConfig
 from newrl.core.configs import EnvironmentConfig
 from newrl.core.mdp import History, ObservationGroup, RewardGroup
 from newrl.mdp.actions import CommandedJointPosition
@@ -33,7 +33,7 @@ from newrl.mdp.observations import (
 )
 from newrl.sensors import ContactSensorConfig
 from newrl.tasks.locomotion.arm import ArmCommandObservation, BodyCommandObservation
-from newrl.tasks.locomotion.terms import velocity_command
+from newrl.tasks.locomotion.terms import TrackVelocity, velocity_command
 from newrl.tasks.manipulation.drive import (
     DriveToTargetMDP,
     TargetDistance,
@@ -49,7 +49,7 @@ from newrl.tasks.manipulation.push import (
     PushPointDistance,
 )
 from newrl.tasks.manipulation.upright import BodyObjectDistance, ObjectUprightness
-from newrl.terrains import PlaneTerrainConfig
+from newrl.terrains import OfficeTerrainConfig, PlaneTerrainConfig
 from newrl.utils.config import cs
 
 from .cameras import mount_cameras
@@ -108,6 +108,26 @@ def _spot_arm(
             **fields,
         ),
     )
+    return task
+
+
+def SpotArmOffice(
+    *, history: int = 4, episode_steps: int = 2000, cameras: tuple[str, ...] = (),
+) -> EnvironmentConfig:
+    """Explore the two-storey office with an externally commanded Spot Arm."""
+    task = _spot_arm("SpotArmOffice", history, assetx_spot_arm_collision, ExternalCommandMDP)
+    task.terrain = OfficeTerrainConfig()
+    task.collision = NewrlCollisionConfig()
+    task.mdp.rewards["tracking"] = RewardGroup({
+        "track_xy_velocity": TrackVelocity(
+            BodyLinearVelocity("robot", "base_link", frame="yaw"), slice(0, 2), weight=2.0, sigma=0.5,
+        ),
+        "track_yaw_rate": TrackVelocity(
+            BodyAngularVelocity("robot", "base_link", frame="yaw"), slice(2, 3), weight=1.2, sigma=0.5,
+        ),
+    })
+    task.mdp.truncations["timeout"] = Timeout(episode_steps)
+    mount_cameras(task, cameras)
     return task
 
 
@@ -299,5 +319,5 @@ def SpotArmDoor(
     return task
 
 
-for factory in (SpotArmDrive, SpotArmPush, SpotArmChairDrag, SpotArmDoor):
+for factory in (SpotArmOffice, SpotArmDrive, SpotArmPush, SpotArmChairDrag, SpotArmDoor):
     cs.store(factory.__name__, factory, group="task", factory=True)

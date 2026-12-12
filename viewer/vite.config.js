@@ -13,7 +13,7 @@ export default defineConfig({
           writeFileSync(path + ".gz", gzipSync(readFileSync(path)));
         }
       }
-      writeFileSync(resolve(options.dir, "protocol.txt"), "8\n");
+      writeFileSync(resolve(options.dir, "protocol.txt"), "10\n");
       const dir = resolve(options.dir, "assets/licenses");
       mkdirSync(dir, {recursive: true});
       for (const [name, files] of [

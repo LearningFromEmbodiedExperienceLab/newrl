@@ -2,7 +2,7 @@ import * as THREE from "three";
 import { MeshStandardNodeMaterial } from "three/webgpu";
 import { color as nodeColor, Fn, If, materialColor, mix, normalWorld, positionWorld, smoothstep, vec2, vec4 } from "three/tsl";
 
-function groundGridColor(enabled) {
+export function groundGridColor(enabled) {
   return Fn(() => {
     const albedo = vec4(materialColor);
     const base = albedo.rgb.toVar();
@@ -37,7 +37,7 @@ function uploadVisible(attribute, count, width) {
   attribute.needsUpdate = true;
 }
 
-export function buildMeshBatches(scene, specifications, geometries, layers, gridEnabled) {
+export function buildMeshBatches(scene, specifications, geometries, layers, gridEnabled, replaceGround) {
   const opaqueMaterials = new Map();
   const groundMaterials = new Map();
   const gridColor = groundGridColor(gridEnabled);
@@ -56,6 +56,7 @@ export function buildMeshBatches(scene, specifications, geometries, layers, grid
       const scale = spec.scales ? new THREE.Vector3(...spec.scales[i]) : new THREE.Vector3(1, 1, 1);
       const controls = spec.layers[i].map(layer => layers.get(layer));
       const ground = spec.layers[i].includes("Ground");
+      if (ground && replaceGround) continue;
       if (opacity < 1 || hasAlpha) {
         if (opacity <= 0) continue;
         const Material = ground ? MeshStandardNodeMaterial : THREE.MeshStandardMaterial;

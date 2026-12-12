@@ -99,7 +99,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
                 "Build the browser viewer with npm --prefix viewer ci and npm --prefix viewer run build"
             )
         protocol = assets / "protocol.txt"
-        if not protocol.is_file() or protocol.read_text().strip() != "8":
+        if not protocol.is_file() or protocol.read_text().strip() != "10":
             raise RuntimeError(
                 "Browser viewer assets are out of date. "
                 "Run npm --prefix viewer run build in the NewRL checkout."
@@ -148,6 +148,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
             ))
         self.gpu_stats = b"null"
         self._stop_stats = Event()
+        self._office = scene.terrain.meta.get("office")
         self._terrain_shapes = set(scene.terrain_shapes)
         self._scan_mesh = scene.terrain.mesh if terrain_scan_mesh else None
         self._body_names = {
@@ -716,7 +717,8 @@ class BrowserViewer(newton.viewer.ViewerNull):
         if self.manifest is None:
             manifest = json.dumps(
                 {
-                    "protocol": 8,
+                    "protocol": 10,
+                    "office": asdict(self._office) if self._office else None,
                     "meshes": self.meshes,
                     "instances": self.instances,
                     "clouds": self.clouds,

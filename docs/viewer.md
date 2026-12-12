@@ -79,6 +79,16 @@ independently. Generated terrains keep native boxes and heightfields on
 mesh-only terrains show the same triangles in both items so you can toggle
 them apart. The viewer builds the overlay the first time it is enabled.
 Hide the scan overlay with `viewer.terrain_scan_mesh=false`.
+
+For `SpotArmOffice`, the **Building** panel controls a visual copy of the
+static terrain. **Auto** follows the selected target's elevation even in free
+camera mode. It hides the storey above and fades geometry between the camera
+and the target. Select a floor manually to inspect it, or **Full building**
+to see both levels without fading. Workstations fade as a unit when they
+obstruct the target. Uncheck **Show workstations** to inspect the floor plan.
+These controls affect only the browser. Physics and camera sensors always use the
+complete building. **Scan mesh** starts off for the office. Enabling it or
+**Terrain triangles** shows the full mesh through the cutaway.
 Gaussian clouds load the first time they are enabled. Pass
 `viewer.splat_path=/path/to/scene.ply` (or `.spz`) to add a cloud already aligned to
 simulation coordinates.

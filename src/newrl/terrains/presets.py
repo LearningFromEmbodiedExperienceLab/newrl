@@ -4,12 +4,14 @@ from newrl.utils.config import cs
 from .core import BorderConfig, GeneratedTerrainConfig, PlaneTerrainConfig, ReconstructedTerrainConfig
 from .heightfields import HfPyramidSlope, HfRandomUniform, HfWave
 from .hiking import HikingTrackTerrainConfig
+from .office import OfficeTerrainConfig
 from .primitives import BoxFlat, BoxGrid, BoxSpread, BoxStairs, BoxSteppingStones
 
 
 cs.store("wall", BorderConfig(), group="terrain.border")
 cs.store("apron", BorderConfig(kind="apron", width=5.0), group="terrain.border")
 cs.store("plane", PlaneTerrainConfig(), group="terrain")
+cs.store("office", OfficeTerrainConfig(), group="terrain")
 cs.store("recon", ReconstructedTerrainConfig, group="terrain")
 cs.store("hiking_track", HikingTrackTerrainConfig(), group="terrain")
 cs.store(

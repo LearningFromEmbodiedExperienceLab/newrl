@@ -471,6 +471,43 @@ per-world keys; each reset advances the reset worlds' keys, so every episode
 draws new noise. Wrapped in `History`, samples keep the noise of the step they
 were observed at.
 
+## Two-storey office
+
+`SpotArmOffice` places Spot Arm in a furnished 24 × 16 m office. For a wider
+layout, run
+
+```sh
+newrl play task=SpotArmOffice task.terrain.width=20 num_envs=1
+```
+
+The preset accepts external velocity, posture and arm commands and scores
+planar velocity and yaw-rate tracking. Commands start at rest. A controller
+or planner must drive the robot to navigate the building.
+
+Use `task.terrain=office task.collision=newrl` to reuse the mesh with a
+compatible robot and task. The scene builds one static surface across both
+storeys. The two switchback stairs each rise 3.2 m in two flights of ten
+risers. The landing and upper floor supply the last riser of each flight.
+Changing `floor_height` or `stair_steps_per_flight` recomputes the rise.
+
+Each floor has 20 fixed workstations by default. Rows alternate orientation
+and mix widescreen, dual-monitor and laptop desks. The chairs, cabinets and
+equipment share the static collision mesh. The default 3.9 m centre spacing
+leaves at least 2.2 m between stations. Adjust `task.terrain.workstation_spacing`
+(minimum 3.5 m) or use `task.terrain.workstations=false` for the empty shell.
+The generator omits stations near stairwells and spawn points. Smaller layouts
+or wider spacing can leave some rows empty.
+
+There are nine spawn anchors per level by default. Pass XYZ triples
+in `spawn_locations` to restrict spawning to specific places or a single level.
+
+`scene.terrain.meta["office"]` contains the floor elevations, stair entrances,
+landings, exits, solid parts and spawn anchors in world coordinates.
+Its `workstations` tuple records each station's floor, centre, variant and
+component bounds.
+A downward ray from above the entire building will hit the upper floor first.
+Use a ray origin on the robot's current storey when measuring local ground.
+
 ## Procedural locomotion terrain
 
 ```sh

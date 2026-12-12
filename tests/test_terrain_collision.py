@@ -7,7 +7,7 @@ import numpy as np
 import torch
 import warp as wp
 
-from newrl.terrains import flat_ground_mesh
+from newrl.terrains import OfficeTerrainConfig, flat_ground_mesh
 from newrl.terrain_collision import HybridTerrainCollision, TerrainCollision
 
 
@@ -84,6 +84,29 @@ class TestTerrainCollision(unittest.TestCase):
             if previous is not None:
                 np.testing.assert_array_equal(pairs, previous)
             previous = pairs
+
+    def test_office_support_on_both_floors_and_every_tread(self):
+        layout = OfficeTerrainConfig().layout()
+        pipeline, state = setup(layout.mesh(), (0, 0, 0.09))
+        anchors = list(layout.spawn_locations)
+        for part in layout.parts:
+            if part.kind in ("step", "landing"):
+                x, y, _ = (np.array(part.low) + part.high) / 2
+                anchors.append((x, y, part.high[2]))
+        for station in layout.workstations:
+            # Probe the front corner of each desk, away from the equipment.
+            top = next(part for part in station.parts if part.kind == "desktop")
+            front = np.sign((top.low[1] + top.high[1]) / 2 - station.center[1])
+            anchors.append((top.low[0] + 0.15, station.center[1] + front * 0.08, top.high[2]))
+            seat = next(part for part in station.parts if part.kind == "seat")
+            anchors.append((station.center[0], (seat.low[1] + seat.high[1]) / 2, seat.high[2]))
+        for x, y, z in anchors:
+            with self.subTest(x=x, y=y, z=z):
+                state.body_q.assign(np.asarray([pose(x, y, z + 0.09)], dtype=np.float32))
+                points, normals = contacts(pipeline, state)
+                self.assertGreater(len(points), 0)
+                np.testing.assert_allclose(points[:, 2], z, atol=1e-5)
+                np.testing.assert_allclose(normals[:, 2], 1, atol=1e-5)
 
     def test_edge_vertex_and_teleport(self):
         p, s = setup(triangle(), (-0.06, 0.3, 0.06))
