@@ -23,7 +23,7 @@ to choose the parent directory.
 
 `project install` clones the repository, creates its own Python 3.13 `.venv`,
 and installs the project with `uv pip install -e .`. The repository must declare
-a `newrl.projects` entry point. Use its `.venv/bin/newrl` for train and play.
+a `newrl.projects` entry point.
 If environment setup fails, the checkout is retained so its dependency sources
 can be adjusted before retrying setup.
 `project list` shows project checkouts under the selected parent.
@@ -33,18 +33,62 @@ All project commands accept `--dir` to select their parent directory.
 
 Follow the generated README to create the project's own environment and
 install the package. Each project chooses its dependency sources and indexes
-and can use `uv pip install` without a lockfile. NewRL's train and play
-commands discover presets from projects installed in the active environment
-through the `newrl.projects` entry-point group.
+and can use `uv pip install` without a lockfile.
+
+## Run project presets
+
+Run `train`, `play` and `play-timeline` from the NewRL checkout. The launcher
+recognizes project namespaces in `task=`, `algo=` and `task.robots.<entity>=`,
+including factory calls. No project activation or directory change is needed.
 
 ```sh
-.venv/bin/newrl train task=foo_project:AnymalLocoFlat algo=ppo
+uv run newrl train task=AnymalLocoFlat algo=newrl-algos:ppo_symaug
+uv run newrl play 'task=newrl-atec:LYM1LocoFlat(history=2)' num_envs=1
 ```
 
-Run the commands from the project directory to keep outputs and downloads
-there. Projects can provide their own training and playback scripts when the
-built-in commands don't fit their workflow.
+If the active environment provides all requested namespaces, NewRL uses it.
+Otherwise it matches the `newrl.projects` entry points declared by local
+checkouts and checks their installed `.venv` metadata before launching.
+Only the selected environment loads plugins. NewRL keeps the caller's working
+directory for relative checkpoints, downloads and training outputs. It does
+not install or synchronize packages at launch.
 
+For checkpoint-only playback, multiple matching environments, or a checkout
+outside the default parent, put `--project` before the overrides. Use a
+directory name from `newrl project list` or a path to the checkout.
+
+```sh
+uv run newrl play --project newrl-algos checkpoint=path/to/policy.pt
+uv run newrl play-timeline --project ../other/foo_project checkpoint=path/to/policy.pt
+```
+
+A task and algorithm from different projects must be installed together in
+one environment. Select that environment explicitly with `--project` if
+needed. The launcher never combines separate environments' import paths.
+Custom scripts can still call `newrl.projects.load_projects()` to load the
+projects installed in their own interpreter.
+
+## Zsh completion
+
+From the NewRL checkout, run `source scripts/install_zsh_completion.sh`.
+The installer queries each local checkout with its own `.venv/bin/python`.
+A missing environment or failed registration produces a warning and leaves
+other projects available. The generated table lives in
+`~/.local/share/newrl/newrl-completion.zsh` unless you set `NEWRL_COMPLETION`.
+
+- Use Tab after `newrl train algo=`, `newrl play task=` or
+  `newrl play-timeline --project ` to browse available choices.
+- `task.robots.robot=` offers built-in and namespaced robot presets. A
+  project's unqualified robots appear after selecting that project by
+  name or choosing one of its namespaced tasks or algorithms.
+- `newrl project update` and `newrl project remove` complete checkout
+  names, including checkouts that still need environment setup.
+
+Once installed, successful `project install`, `project update` and
+`project remove` operations in the default project directory rebuild the
+table. A partially successful bulk update refreshes it once. Open shells
+pick up a replaced table on the next Tab without starting Python. Rerun
+the installer after local edits to preset registrations or manual installs.
 
 ## Project robots and assets
 

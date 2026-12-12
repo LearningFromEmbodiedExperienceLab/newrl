@@ -15,6 +15,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("play-timeline", "Play, rewind, and branch a single world", "play_timeline", "TimelinePlayConfig"),
     ):
         command = commands.add_parser(name, help=description)
+        command.add_argument("--project", metavar="NAME_OR_PATH", help="Use a specific project environment")
         command.add_argument("overrides", nargs=argparse.REMAINDER, metavar="key=value")
         command.set_defaults(config_command=f"newrl.commands.{module}", config_schema=schema)
     assets = commands.add_parser('assets', help='Manage cached robot assets')
@@ -51,15 +52,23 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     if hasattr(args, "config_command"):
+        from newrl.projects import project_environment, run_in_project
         from newrl.utils.config import ConfigError
+
+        try:
+            environment = project_environment(args.overrides, args.project)
+            if environment is not None:
+                return run_in_project(environment, args.command, args.overrides)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
 
         try:
             import_module(args.config_command).main(args.overrides)
         except ConfigError as error:
             parser.error(str(error))
     elif args.command in ("assets", "robots"):
-        from newrl.projects import load_projects
         from newrl.assets.cooking import cooked_robot, robot_model_dir
+        from newrl.projects import load_projects
         from newrl.utils.config import cs
 
         load_projects()
@@ -75,7 +84,14 @@ def main(argv: list[str] | None = None) -> None:
             for name in dict.fromkeys(args.names):
                 print(f"Rebuilt {name}: {cooked_robot(name, robot_model_dir(), rebuild=True)}")
     else:
-        from newrl.projects import create_project, install_project, list_projects, remove_project, update_projects
+        from newrl.projects import (
+            create_project,
+            install_project,
+            list_projects,
+            refresh_zsh_completion,
+            remove_project,
+            update_projects,
+        )
 
         try:
             if args.project_command == "create":
@@ -85,7 +101,8 @@ def main(argv: list[str] | None = None) -> None:
             elif args.project_command == "install":
                 root = install_project(args.url, args.dir)
                 print(f"Installed project {root}")
-                print(f"Use {root / '.venv/bin/newrl'} for its train and play commands.")
+                print("Use namespaced task or algo presets with newrl train or newrl play.")
+                refresh_zsh_completion(args.dir)
             elif args.project_command == "list":
                 roots = list_projects(args.dir)
                 for root in roots:
@@ -101,6 +118,8 @@ def main(argv: list[str] | None = None) -> None:
                             print(output.rstrip())
                 if not results:
                     print("No local projects found.")
+                if any(not result.returncode for _, result in results):
+                    refresh_zsh_completion(args.dir)
                 if any(result.returncode for _, result in results):
                     raise SystemExit(1)
             else:
@@ -116,6 +135,7 @@ def main(argv: list[str] | None = None) -> None:
                         print("Removal cancelled.")
                         return
                 print(f"Removed project {remove_project(args.name, args.dir)}")
+                refresh_zsh_completion(args.dir)
         except (OSError, ValueError, subprocess.CalledProcessError, EOFError) as error:
             parser.error(str(error))
 

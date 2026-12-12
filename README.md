@@ -25,10 +25,11 @@ npm --prefix viewer ci
 npm --prefix viewer run build
 ```
 
-To install zsh completion, run `scripts/install_zsh_completion.sh` from the
-checkout and open a new zsh. Activate a project's environment before running the
-installer if you want its presets included. Refresh the generated completion
-after changing NewRL or installing projects.
+To install zsh completion, from the checkout run
+`source scripts/install_zsh_completion.sh` (enables this shell and later ones).
+The installer collects presets from each installed project in its own environment.
+Tab reads a local cache. Project installation, updates and removal refresh it
+automatically. See [zsh completion](docs/projects.md#zsh-completion).
 
 ## Basic usage
 
@@ -39,12 +40,20 @@ uv run newrl play task=AnymalLocoFlat
 # Train a policy
 uv run newrl train task=AnymalLocoFlat algo=ppo task.num_envs=4096
 
+# Use an installed sibling project's algorithm from this checkout
+uv run newrl train task=AnymalLocoFlat algo=newrl-algos:ppo_symaug
+
 # Play a checkpoint in the custom viewer
 uv run newrl play checkpoint=path/to/policy.pt num_envs=1
 
 # Rewind and branch a stochastic rollout in one world
 uv run newrl play-timeline checkpoint=path/to/policy.pt deterministic=false
 ```
+
+Namespaced tasks and algorithms automatically select their installed project
+environment. Relative paths stay anchored in the directory you launched from.
+See the [project guide](docs/projects.md#run-project-presets) for checkpoint
+playback and combining projects.
 
 Playback opens the custom viewer with the 1 m grid enabled. Open the URL it
 prints. Use `viewer=none steps=100` for a short headless run, `viewer=gl`
@@ -79,8 +88,10 @@ for Newton GL, `viewer=viser` for Viser, or `viewer.port=0` to request a free po
   image can compile gsplat's CUDA extension. For a static scene preview with a
   policy that has no camera inputs, use `discard_unused_obs=true`.
   [Gaussian camera setup](docs/viewer.md#gaussian-camera-sensors)
-- **Completion is missing a command or preset.** Rerun the zsh installer in the
-  environment that supplies your presets, then open a new shell.
+- **Completion is missing a command or preset.** Rerun
+  `source scripts/install_zsh_completion.sh` from the NewRL checkout after
+  editing registrations or creating a project environment manually. Check the
+  installer output for skipped projects.
 
 ## Citation
 
