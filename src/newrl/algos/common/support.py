@@ -24,7 +24,10 @@ class ValueSupport(nn.Module):
     The support extends ``margin`` core widths beyond each end, so targets on
     an anchored end keep their HL-Gauss tails.
 
-    Terminal targets are never outliers. Every core contains zero, the value
+    With ``adaptive=False``, the initial grid stays fixed. Updates measure
+    clipping, including terminal targets, without sorting or moving the grid.
+
+    In adaptive mode terminal targets are never outliers. Every core contains zero, the value
     after termination: bounds must contain it, and adaptive ends never cross
     it. ``update`` also takes the rows whose targets do not bootstrap, and an
     adaptive end widens at once to cover every one of them, then narrows at
@@ -44,6 +47,7 @@ class ValueSupport(nn.Module):
         shrink_rate: float,
         initial_span: float,
         min_width: float = 1e-4,
+        adaptive: bool = True,
     ) -> None:
         super().__init__()
         if atoms < 3 or margin < 0 or not 0 <= quantile < 0.5 or initial_span <= 0 or min_width <= 0:
@@ -66,6 +70,7 @@ class ValueSupport(nn.Module):
                 cores.append((low, max(low + initial_span, 0.0)))
             else:
                 cores.append((-initial_span, initial_span))
+        self.adaptive = adaptive
         self.margin, self.quantile = margin, quantile
         self.expand_rate, self.shrink_rate, self.min_width = expand_rate, shrink_rate, min_width
         self.register_buffer("core", torch.tensor(cores, dtype=torch.float32))
@@ -99,6 +104,8 @@ class ValueSupport(nn.Module):
             raise ValueError("terminal must mark each target row")
         edges = self.edges()
         clipped = ((targets < edges[:, 0]) | (targets > edges[:, 1])).float().mean()
+        if not self.adaptive:
+            return clipped
         ordered = targets.sort(dim=0).values
         index = round(self.quantile * (targets.shape[0] - 1))
         observed = torch.stack((ordered[index], ordered[-1 - index]), dim=-1)
