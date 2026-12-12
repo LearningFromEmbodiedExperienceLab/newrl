@@ -59,6 +59,13 @@ def collect_rollout(
     collection = CollectionStats(0)
     frames_per_step = carry.numel() * world_size()
     sampler = getattr(env, "rollout_profiler", None)
+    masked = getattr(env, "use_reset_graph", False)
+    # Overlap a one-bit empty-mask check with the existing record guard.
+    # Without a ready result, replay the mask rather than waiting on the GPU.
+    probe = masked and env.nan_guard and env.device.type == "cuda"
+    if probe:
+        any_done = torch.empty((), dtype=torch.bool, pin_memory=True)
+        ready = torch.cuda.Event()
     for _ in range(steps):
         profile = sampler is not None and sampler.begin_step()
         with sampler.stage("policy_act") if profile else nullcontext():
@@ -77,6 +84,11 @@ def collect_rollout(
             transition = env.step_(step)
         with sampler.stage("record") if profile else nullcontext():
             policy.record(transition)
+        done = transition["next", "done"].squeeze(-1)
+        if probe:
+            with sampler.stage("reset_selection") if profile else nullcontext():
+                any_done.copy_(done.any(), non_blocking=True)
+                ready.record(torch.cuda.current_stream(env.device))
         if env.nan_guard:
             with sampler.stage("record_guard") if profile else nullcontext():
                 check_finite(transition, "recorded transition")
@@ -89,17 +101,23 @@ def collect_rollout(
             successor = transition["next"]
             carry = successor.exclude(*_ENDING_FIELDS)
         with sampler.stage("reset_selection") if profile else nullcontext():
-            finished = successor["done"].squeeze(-1).nonzero(as_tuple=True)[0]
-        if finished.numel():
+            finished = None if masked else done.nonzero(as_tuple=True)[0]
+            if finished is None:
+                needs_reset = not probe or not ready.query() or bool(any_done)
+            else:
+                needs_reset = finished.numel() > 0
+        if needs_reset:
             with sampler.stage("reset") if profile else nullcontext():
-                reset = learner_reset(policy, env.reset(finished))
+                reset = env.reset_masked(done) if finished is None else env.reset(finished)
+                reset = learner_reset(policy, reset)
             with sampler.stage("carry") if profile else nullcontext():
-                carry = carry.clone()
-                for key in carry.keys():
-                    if key in reset:
-                        carry[key][finished] = reset[key][finished]
-                    else:
-                        carry[key][finished] = 0
+                # Only carry successor fields. Explicit device zeros avoid host
+                # scalar transfers for learner fields without a reset hook.
+                initial = reset.select(*carry.keys(), strict=False)
+                for key, value in carry.items():
+                    if key not in initial:
+                        initial[key] = torch.zeros_like(value)
+                carry = initial.where(done, carry)
         if profile:
             sampler.end_step()
     return carry, collection

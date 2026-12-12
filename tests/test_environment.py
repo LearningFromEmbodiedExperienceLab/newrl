@@ -20,7 +20,10 @@ from newrl.core.configs import EnvironmentConfig
 from newrl.tasks.locomotion.configs import G1LocoFlat
 from newrl.tasks.locomotion.configs import M20SLocoFlat
 from newrl.tasks.locomotion.configs import SpotLocoFlat
+from newrl.tasks.drive import SpotArmDoor
+from newrl.tasks.locomotion.configs import SpotLocoRough
 from newrl.sensors import ContactSensorConfig
+from newrl.sensors.camera import CameraConfig
 from newrl.core.mdp import RewardGroup
 from newrl.mdp.rewards.gait import FeetAirTimeInRange
 from newrl.core.env import StatefulEnvironment, StatelessEnvironment
@@ -46,6 +49,53 @@ def _reward_term(env, transition, group, term):
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class EnvironmentTests(unittest.TestCase):
+    def test_masked_reset_reuses_each_physics_buffer_and_matches_indexed_reset(self):
+        config = replace(
+            AS2LocoFlat(history=3), num_envs=4090, substeps=3, graph_capture=True,
+            output_physical_fields=(("robot", "joint_pos"), ("robot", "body_pose_w")),
+            output_mdp_fields=("velocity_command", "noise_key"),
+        )
+        config.mdp.actions["position"] = replace(config.mdp.actions["position"], alpha=0.9)
+        config.mdp.perturbations = {
+            "push": RandomForcePulse(body=config.mdp.root_body, wait_s=(0.01, 0.01), duration_s=(0.2, 0.2)),
+        }
+        self._check_reset_graph(config, (0, 1, 8, config.num_envs, 17, 0))
+
+    def test_masked_reset_with_height_map(self):
+        self._check_reset_graph(replace(SpotLocoRough(), num_envs=4090), (100, 585))
+
+    def test_masked_reset_with_latch_and_cameras(self):
+        config = replace(SpotArmDoor(cameras=("depth",)), num_envs=4090)
+        for name, sensor in config.sensors.items():
+            if isinstance(sensor, CameraConfig):
+                config.sensors[name] = replace(sensor, width=8, height=6, update_every=3)
+        self._check_reset_graph(config, (100, 585))
+
+    def _check_reset_graph(self, config, counts):
+        env = StatefulEnvironment(config)
+        self.assertTrue(env.use_reset_graph)
+        env.reset()
+        action = torch.zeros(env.num_envs, env.action_dim, device=env.device)
+        held = None
+        for count in counts:
+            env.step_(TensorDict({"action": action}, [env.num_envs]))
+            before = env.snapshot()
+            ids = torch.randperm(env.num_envs, device=env.device)[:count]
+            mask = torch.zeros(env.num_envs, device=env.device, dtype=torch.bool)
+            mask[ids] = True
+            env.restore(*before)
+            with patch.object(env.config, "reset_graph", False):
+                expected = env.reset(ids)
+            reference = env.snapshot()
+            env.restore(*before)
+            actual = env.reset_masked(mask) if count != 8 else env.reset(ids)
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+            torch.testing.assert_close(env.snapshot(), reference, atol=0, rtol=0)
+            if held is None:
+                held = actual, actual.clone()
+            torch.testing.assert_close(*held, atol=0, rtol=0)
+        self.assertEqual(len(env._reset_graphs), 1 + config.substeps % 2)
+
     def test_force_pulses_replay_with_capture_and_selective_reset(self):
         for solver in (MujocoSimConfig(), SteelSimConfig()):
             with self.subTest(solver=type(solver).__name__):
@@ -355,8 +405,8 @@ class EnvironmentTests(unittest.TestCase):
                 self.total.add_(action)
 
             @override
-            def reset(self, state, ids):
-                self.total[ids] = 0
+            def reset(self, state, mask):
+                self.total.masked_fill_(mask[:, None], 0)
 
             @override
             def checkpoint_views(self):

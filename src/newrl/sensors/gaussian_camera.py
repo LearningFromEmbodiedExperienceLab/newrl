@@ -101,6 +101,7 @@ def _view_matrices(
 
 
 class GaussianCamera(FrameCamera):
+    supports_reset_graph = False
     requires_bvh_refit = False
 
     def __init__(

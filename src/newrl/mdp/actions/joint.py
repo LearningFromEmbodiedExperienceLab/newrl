@@ -15,7 +15,7 @@ from newrl.utils.string import resolve_scene_names
 
 from newrl.core.mdp.actions import (
     Action, ActionChannel, ActionConfig, JointOutput, RobotTemplates,
-    SymmetryChannel, Target, WorldIds,
+    SymmetryChannel, Target,
 )
 
 if TYPE_CHECKING:
@@ -228,11 +228,12 @@ class _JointAction(Action):
     def _initialize(self, scene: "Scene", outputs: Mapping[Target, torch.Tensor]) -> None:
         self.robot = scene.robots[self.entity]
         self.outputs = outputs
+        self._reset_indices = self.robot.joint_q_indices[:, self.joints]
         self.nominal = self.robot.default_position[:, self.joints]
         self.scale = self.nominal.new_tensor([channel.scale for channel in self.channels])
 
-    def _reset_position(self, state: newton.State, ids: WorldIds) -> torch.Tensor:
-        return wp.to_torch(state.joint_q)[self.robot.joint_q_indices[ids][:, self.joints]]
+    def _reset_position(self, state: newton.State) -> torch.Tensor:
+        return wp.to_torch(state.joint_q)[self._reset_indices]
 
     def _symmetry_offsets(self) -> list[float]:
         return [0.0] * len(self.joints)
@@ -299,7 +300,7 @@ class _FilteredJointTarget(_JointAction):
         ))
 
     @abstractmethod
-    def _filter_reset_value(self, state: newton.State, ids: WorldIds) -> torch.Tensor | float:
+    def _filter_reset_value(self, state: newton.State) -> torch.Tensor | float:
         """Initial value of the filtered target in the selected worlds."""
 
     @override
@@ -308,11 +309,11 @@ class _FilteredJointTarget(_JointAction):
                   inputs=[*self.kernel_inputs, self.alpha], device=state.joint_q.device)
 
     @override
-    def reset(self, state: newton.State, ids: WorldIds) -> None:
+    def reset(self, state: newton.State, mask: torch.Tensor) -> None:
         if not self.every_substep:
             return
-        self.filtered[ids] = self._filter_reset_value(state, ids)
-        self.output[ids] = self.filtered[ids]
+        self.filtered.copy_(torch.where(mask[:, None], self._filter_reset_value(state), self.filtered))
+        self.restore_outputs()
 
     @override
     def checkpoint_views(self) -> Mapping[str, torch.Tensor]:
@@ -331,8 +332,8 @@ class _JointPosition(_FilteredJointTarget):
         torch.addcmul(self.nominal, self.scale, action, out=self.command)
 
     @override
-    def _filter_reset_value(self, state: newton.State, ids: WorldIds) -> torch.Tensor:
-        return self._reset_position(state, ids)
+    def _filter_reset_value(self, state: newton.State) -> torch.Tensor:
+        return self._reset_position(state)
 
     @override
     def _symmetry_offsets(self) -> list[float]:
@@ -353,7 +354,7 @@ class _JointVelocity(_FilteredJointTarget):
         torch.mul(self.scale, action, out=self.command)
 
     @override
-    def _filter_reset_value(self, state: newton.State, ids: WorldIds) -> float:
+    def _filter_reset_value(self, state: newton.State) -> float:
         return 0.0
 
 
@@ -405,9 +406,9 @@ class _JointPositionDelta(_JointAction):
         )
 
     @override
-    def reset(self, state: newton.State, ids: WorldIds) -> None:
-        self.position[ids] = self._reset_position(state, ids)
-        self.rate[ids] = 0
+    def reset(self, state: newton.State, mask: torch.Tensor) -> None:
+        torch.where(mask[:, None], self._reset_position(state), self.position, out=self.position)
+        self.rate.masked_fill_(mask[:, None], 0)
 
     @override
     def checkpoint_views(self) -> Mapping[str, torch.Tensor]:
@@ -470,11 +471,10 @@ class _ReferenceJointAction(_JointAction):
                   inputs=[*self.kernel_inputs, self.sim_dt], device=state.joint_q.device)
 
     @override
-    def reset(self, state: newton.State, ids: WorldIds) -> None:
-        self.position[ids] = self._reset_position(state, ids)
-        self.velocity[ids] = 0
-        self.outputs["position"][ids] = self.position[ids]
-        self.outputs["velocity"][ids] = self.velocity[ids]
+    def reset(self, state: newton.State, mask: torch.Tensor) -> None:
+        torch.where(mask[:, None], self._reset_position(state), self.position, out=self.position)
+        self.velocity.masked_fill_(mask[:, None], 0)
+        self.restore_outputs()
 
     @override
     def checkpoint_views(self) -> Mapping[str, torch.Tensor]:

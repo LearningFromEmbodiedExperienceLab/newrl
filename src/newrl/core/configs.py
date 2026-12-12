@@ -24,6 +24,7 @@ class EnvironmentConfig:
     substeps: int = 4
     solver: MujocoSimConfig | SteelSimConfig = field(default_factory=MujocoSimConfig)
     graph_capture: bool = True
+    reset_graph: bool = False
     compile_mdp: bool = True
     deterministic: bool = False
     terrain: TerrainConfig | str | Callable[[newton.ModelBuilder], None] = field(

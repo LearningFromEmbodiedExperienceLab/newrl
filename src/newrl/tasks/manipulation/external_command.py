@@ -78,9 +78,14 @@ class ExternalCommandMDP(VelocityMDP):
     def arm_width(self) -> int:
         return 0 if self._arm_indices is None else len(self._arm_indices)
 
+    @staticmethod
+    def _reset_vector(reference: torch.Tensor, values: tuple[float, ...]) -> torch.Tensor:
+        """Build a short constant on device without a host copy during capture."""
+        return torch.stack([reference.new_full((), value) for value in values])
+
     def _defaults(self, state: TensorDict) -> dict[str, torch.Tensor]:
         """The command values a reset returns to, for every world."""
-        posture = state["velocity_command"].new_tensor((self.height, self.pitch))
+        posture = self._reset_vector(state["velocity_command"], (self.height, self.pitch))
         commands = {"body_command": posture.expand(state.batch_size[0], 2)}
         if self._arm_nominal is not None:
             commands["arm_command"] = self._arm_nominal.expand(

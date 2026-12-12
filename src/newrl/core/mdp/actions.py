@@ -16,7 +16,6 @@ if TYPE_CHECKING:
     from newrl.core.scene import Scene
 
 Target = Literal["position", "velocity"]
-WorldIds = torch.Tensor | slice
 RobotTemplates = Mapping[str, tuple[newton.ModelBuilder, list[int]]]
 
 
@@ -69,8 +68,8 @@ class Action(ABC):
         must be CUDA graph safe.
         """
 
-    def reset(self, state: newton.State, ids: WorldIds) -> None:
-        """Reset selected runtime rows and refresh their stateful outputs."""
+    def reset(self, state: newton.State, mask: torch.Tensor) -> None:
+        """Reset rows selected by the device bool vector and refresh outputs without host synchronization."""
 
     def checkpoint_views(self) -> Mapping[str, torch.Tensor]:
         """Expose persistent state tensors with stable storage for replay."""
@@ -263,20 +262,23 @@ class ActionLayout:
     def restore_outputs(self, control: newton.Control) -> None:
         for component in self._stateful_components:
             component.restore_outputs()
-        self._publish_stateful_targets(control, slice(None))
+        self._publish_stateful_targets(control)
 
-    def _publish_stateful_targets(self, control: newton.Control, ids: WorldIds) -> None:
+    def _publish_stateful_targets(self, control: newton.Control, mask: torch.Tensor | None = None) -> None:
         for field, indices, values in self._stateful_targets:
-            wp.to_torch(getattr(control, field))[indices[ids]] = values[ids]
+            target = wp.to_torch(getattr(control, field))
+            target[indices] = values if mask is None else torch.where(mask[:, None], values, target[indices])
 
-    def reset(self, control: newton.Control, state: newton.State, ids: WorldIds) -> None:
+    def reset(self, control: newton.Control, state: newton.State, mask: torch.Tensor) -> None:
         for robot in self._robots.values():
-            robot.write_joint_target(
-                control, ids, joint_pos=robot.default_position[ids], joint_vel=0.0,
-            )
+            position = wp.to_torch(control.joint_target_q)
+            velocity = wp.to_torch(control.joint_target_qd)
+            q, qd = robot.joint_target_indices, robot.joint_qd_indices
+            position[q] = torch.where(mask[:, None], robot.default_position, position[q])
+            velocity[qd] = torch.where(mask[:, None], 0.0, velocity[qd])
         for component in self._components.values():
-            component.reset(state, ids)
-        self._publish_stateful_targets(control, ids)
+            component.reset(state, mask)
+        self._publish_stateful_targets(control, mask)
 
     def symmetry_transform(self) -> SymmetryTransform:
         channels = []

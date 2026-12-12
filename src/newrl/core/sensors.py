@@ -3,6 +3,7 @@
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING
 
+import torch
 from tensordict import TensorDict
 
 if TYPE_CHECKING:
@@ -13,6 +14,16 @@ if TYPE_CHECKING:
 
 class Sensor(ABC):
     """Expose named fields from the current simulator state."""
+
+    supports_reset_graph = True
+
+    @abstractmethod
+    def reset(self, state: "newton.State", mask: torch.Tensor) -> None:
+        """Refresh only rows selected by a device bool vector after forward kinematics."""
+
+    @abstractmethod
+    def checkpoint_views(self) -> dict[str, torch.Tensor]:
+        """Expose persistent per-world buffers for replay."""
 
     @property
     @abstractmethod

@@ -88,6 +88,7 @@ def G1LAFAN1Tracking(*, history: int = 1) -> EnvironmentConfig:
         truncations={"timeout": Timeout(1000), "clip_end": ClipEnd()},
     )
     return EnvironmentConfig(
+        reset_graph=True,
         name="G1LAFAN1Tracking", num_envs=4096, robots={"robot": _g1_lafan1},
         mdp=mdp, solver=MujocoSimConfig(), collision=MujocoCollisionConfig(),
     )

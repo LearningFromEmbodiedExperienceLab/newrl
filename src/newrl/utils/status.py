@@ -126,6 +126,14 @@ class StatusBoard:
     def _tty(self) -> bool:
         return bool(getattr(self.stream, "isatty", lambda: False)())
 
+    @property
+    def size(self) -> tuple[int, int] | None:
+        """Usable columns and rows, leaving space for the cursor."""
+        if not self._tty:
+            return None
+        width, height = shutil.get_terminal_size(fallback=(80, 24))
+        return max(1, width - 1), max(1, height - 1)
+
     def __enter__(self) -> StatusBoard:
         return self
 
@@ -133,7 +141,11 @@ class StatusBoard:
         self.close()
 
     def update(self, rows: list[str]) -> None:
-        rows = [self._clip(row) for row in rows]
+        size = self.size
+        if size is not None:
+            width, height = size
+            rows = [row[:width] for row in rows[:height]]
+            self._drawn = min(self._drawn, height)
         if not rows:
             return
         if not self._tty:
@@ -172,9 +184,3 @@ class StatusBoard:
             self.stream.write("\n")
             self.stream.flush()
         self._drawn = 0
-
-    def _clip(self, row: str) -> str:
-        if not self._tty:
-            return row
-        width = shutil.get_terminal_size(fallback=(80, 24)).columns
-        return row[:width]

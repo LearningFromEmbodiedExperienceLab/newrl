@@ -66,6 +66,7 @@ def _spot_arm(
         position = History(position, steps=history)
         velocity = History(velocity, steps=history)
     task = EnvironmentConfig(
+        reset_graph=True,
         name=name, num_envs=4096, robots={"robot": robot},
         collision=MujocoCollisionConfig(),
         sensors={

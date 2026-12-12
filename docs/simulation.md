@@ -60,6 +60,35 @@ snapshots. The internal physical read plan also includes fields required by MDP
 terms. The stateless API additionally returns complete simulator and MDP
 checkpoints for replay or branching.
 
+### Captured partial resets
+
+Built-in task presets enable `task.reset_graph=true` with physics
+graph capture. Stateful `reset(env_ids)` still accepts any number of world
+indices. After the initial full reset, `env.reset_masked(mask)` accepts a
+device boolean vector of shape `[num_envs]` when `env.use_reset_graph` is true.
+Each live physics buffer owns one lazily captured graph. Odd substep counts
+use two graphs. Changing the number or identity of selected worlds reuses them.
+
+The reset graph computes candidates for every world. Only selected rows
+advance RNG streams, update task memory and change simulator state. Outputs
+own their storage across replays. The initial full reset and stateless resets
+use the ordinary reset path.
+
+Runtime actions, mechanisms, perturbations and sensors receive a boolean
+device mask of shape `[num_envs]` on both paths. Keep tensor shapes fixed
+and preserve unselected rows, including RNG counters, sensor refresh clocks
+and filtered targets. Resolve indices during scene binding. Sensors reset
+after forward kinematics and expose their replay buffers via `checkpoint_views`.
+Newton cameras and height maps support capture. A sensor that requires
+host work can set `supports_reset_graph = False`. The optional Gaussian
+renderer opts out while active, so those environments use indexed resets.
+
+Custom tasks default to `reset_graph=false`. Opt in only when reset stages
+and observation terms are CUDA-capturable, use per-world randomness and
+produce the same selected rows when evaluated over the full batch. Keep
+perturbation state in stable per-world checkpoint views. Set
+`task.reset_graph=false` to disable reset capture independently of physics.
+
 Task reset has two explicit stages shared by both environment APIs:
 
 ```python

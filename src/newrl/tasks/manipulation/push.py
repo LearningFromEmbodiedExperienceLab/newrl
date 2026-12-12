@@ -86,7 +86,7 @@ class BoxPushMDP(ExternalCommandMDP):
         state, poses = super().prepare_reset(mdp_state, ids)
         spawn = poses[self.entity]["root_pose"]
         yaw = quat_yaw(spawn[:, 3:7])
-        offset = spawn.new_tensor(self.spawn_offset).expand(len(yaw), 3)
+        offset = self._reset_vector(spawn, self.spawn_offset).expand(len(yaw), 3)
         box = spawn[:, :3] + yaw_rotate(yaw, offset)
         # The spawn anchor sets the ground height; the offset's Z is the box's
         # own center height above it, not above the robot's base.
