@@ -63,6 +63,7 @@ from newrl.mdp.rewards import (
     JointVel2,
     SoftLandingForce,
     SoftLandingSpeed,
+    StanceFootTilt,
     Survival,
     UndesiredContact,
 )
@@ -403,7 +404,7 @@ def AS2LocoRough(*, history: int = 1, contact_observation: bool = False, foot_sl
     )
 
 
-def _g1_terms(task: EnvironmentConfig) -> None:
+def _g1_terms(task: EnvironmentConfig, *, foot_tilt_deg: float) -> None:
     task.mdp.terminations["height"] = HeightTermination(BodyHeight("robot", "pelvis"), min_height=0.45)
     task.sensors["legs_ground"] = ContactSensorConfig(
         "robot", r"(left|right)_(hip_.*|knee|ankle_pitch)_link",
@@ -420,7 +421,8 @@ def _g1_terms(task: EnvironmentConfig) -> None:
     ))
     task.mdp.rewards["gait"] = RewardGroup((
         *task.mdp.rewards["gait"].terms,
-        ("soft_landing", SoftLandingForce("feet_ground", weight=0.02, threshold=50.0)),
+        ("stance_foot_tilt", StanceFootTilt("feet_ground", weight=1.0, tolerance_deg=foot_tilt_deg)),
+        ("soft_landing", SoftLandingForce("feet_ground", weight=0.01, threshold=100.0)),
     ))
 
 
@@ -430,7 +432,7 @@ def G1LocoFlat(*, history: int = 1, contact_observation: bool = False, foot_slip
         feet=r"(left|right)_ankle_roll_link", calves=None,
         history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight,
     )
-    _g1_terms(task)
+    _g1_terms(task, foot_tilt_deg=10.0)
     return task
 
 
@@ -440,7 +442,7 @@ def G1LocoRough(*, history: int = 1, contact_observation: bool = False, foot_sli
         feet=r"(left|right)_ankle_roll_link", calves=None,
         rough=True, history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight,
     )
-    _g1_terms(task)
+    _g1_terms(task, foot_tilt_deg=20.0)
     return task
 
 

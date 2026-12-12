@@ -2,7 +2,7 @@
 
 from .body import BodyAngularVelocity2, BodyLinearVelocity2, BodyUpright
 from .common import ActionRate, JointTerm, Survival, weighted_range
-from .contact import FootSlip, SoftLandingForce, SoftLandingSpeed, UndesiredContact
+from .contact import FootSlip, SoftLandingForce, SoftLandingSpeed, StanceFootTilt, UndesiredContact
 from .gait import (
     FeetAirTimeInRange,
     FeetAirTimeOnContact,
@@ -37,6 +37,7 @@ __all__ = (
     "RaibertHeuristic",
     "SoftLandingForce",
     "SoftLandingSpeed",
+    "StanceFootTilt",
     "Survival",
     "UndesiredContact",
     "_JointTerm",

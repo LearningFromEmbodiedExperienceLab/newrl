@@ -49,6 +49,38 @@ def _reward_term(env, transition, group, term):
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class EnvironmentTests(unittest.TestCase):
+    def test_velocity_reset_joint_offsets_and_world_velocity(self):
+        cfg = replace(G1LocoFlat(), num_envs=4090)
+        cfg.mdp.uniform_joint_position = {".*_knee_joint": (0.02, 0.1), "left_hip_roll_joint": (10., 10.)}
+        cfg.mdp.uniform_root_linear_velocity = {"x": (-0.4, 0.2), "z": (0.1, 0.1)}
+        env = StatelessEnvironment(cfg)
+        sim, state, _ = env.reset()
+        robot = env.scene.entities["robot"]
+        knees, _ = robot.find_joints(".*_knee_joint")
+        hips, _ = robot.find_joints("left_hip_roll_joint")
+        joints = wp.to_torch(env.state.joint_q)[robot.joint_q_indices]
+        delta = joints - robot.default_position
+        self.assertTrue(((delta[:, knees] >= 0.02 - 1e-6) & (delta[:, knees] <= 0.1 + 1e-6)).all())
+        self.assertGreater(float(delta[:, knees].std()), 0.01)
+        torch.testing.assert_close(joints[:, hips], env.mdp._joint_limits[1][:, hips])
+        delta[:, knees + hips] = 0
+        self.assertFalse(delta.any())
+        qd = wp.to_torch(env.state.joint_qd)
+        twist = qd[robot.root_qd_indices]
+        self.assertTrue(((twist[:, 0] >= -0.4) & (twist[:, 0] <= 0.2)).all())
+        self.assertGreater(float(twist[:, 0].std()), 0.1)
+        torch.testing.assert_close(twist[:, 2], torch.full_like(twist[:, 2], 0.1))
+        self.assertFalse(twist[:, [1, 3, 4, 5]].any())
+        self.assertFalse(qd[robot.joint_qd_indices].any())
+
+        ids = torch.tensor([3, 1], device=env.device)
+        first = env.reset(sim, state, env_ids=ids)
+        second = env.reset(sim, state, env_ids=ids.flip(0))
+        torch.testing.assert_close(first, second, atol=0, rtol=0)
+        updated = wp.to_torch(env.state.joint_qd)[robot.root_qd_indices]
+        torch.testing.assert_close(updated[::2], twist[::2], atol=0, rtol=0)
+        self.assertTrue((updated[ids, 0] != twist[ids, 0]).all())
+
     def test_masked_reset_reuses_each_physics_buffer_and_matches_indexed_reset(self):
         config = replace(
             AS2LocoFlat(history=3), num_envs=4090, substeps=3, graph_capture=True,
@@ -471,7 +503,8 @@ class EnvironmentTests(unittest.TestCase):
                     graph_capture=False,
                     deterministic=True,
                 )
-                cfg.mdp.joint_position_noise = 0.0
+                cfg.mdp.uniform_joint_position = {}
+                cfg.mdp.uniform_root_linear_velocity = {}
                 cfg.mdp.root_xy_noise = 0.0
                 cfg.mdp.root_yaw_noise = 0.0
                 cfg.mdp.heading_probability = 0.0
@@ -897,7 +930,7 @@ class EnvironmentTests(unittest.TestCase):
         displacement = initial["physical_state", "robot", "joint_pos"] - nominal
         self.assertTrue((displacement.abs() > 0).any())
         self.assertTrue(
-            (displacement.abs() <= cfg.mdp.joint_position_noise + 1e-6).all()
+            (displacement.abs() <= 0.05 + 1e-6).all()
         )
         replay_sim, replay_mdp, _ = env.reset()
         torch.testing.assert_close(replay_sim, sim, atol=0, rtol=0)

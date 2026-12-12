@@ -36,6 +36,27 @@ class _Holder:
 
 
 class ConfigTests(unittest.TestCase):
+    def test_velocity_reset_ranges(self):
+        from newrl.tasks.locomotion.mdp import VelocityMDP
+        from newrl.utils.config import dump, load, resolve
+
+        mdp = resolve(VelocityMDP, [
+            'uniform_joint_position={".*_knee_joint":[-0.1,0.2]}',
+            'uniform_root_linear_velocity={"x":[0,1]}',
+        ])
+        self.assertEqual(mdp.uniform_joint_position, {".*_knee_joint": (-0.1, 0.2)})
+        self.assertEqual(mdp.uniform_root_linear_velocity, {"x": (0.0, 1.0)})
+        self.assertEqual(load(dump(mdp)), mdp)
+        self.assertEqual(resolve(VelocityMDP, ["uniform_joint_position={}"]).uniform_joint_position, {})
+        self.assertEqual(VelocityMDP().uniform_root_linear_velocity,
+                         {"x": (-0.5, 0.5), "y": (-0.5, 0.5), "z": (-0.1, 0.1)})
+        with self.assertRaisesRegex(ValueError, "uniform_root_linear_velocity"):
+            VelocityMDP(uniform_root_linear_velocity={"yaw": (0.0, 1.0)})
+        with self.assertRaisesRegex(ValueError, "uniform_root_linear_velocity"):
+            VelocityMDP(uniform_root_linear_velocity={"y": (0.0, float("inf"))})
+        with self.assertRaisesRegex(ValueError, "uniform_joint_position"):
+            VelocityMDP(uniform_joint_position={".*": (1.0, -1.0)})
+
     def test_term_group_config_preserves_order_and_named_overrides(self):
         from newrl.core.configs import EnvironmentConfig
         from newrl.core.mdp import MDP, ObservationGroup, RewardGroup

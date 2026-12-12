@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from math import inf, isfinite
+from math import cos, inf, isfinite, radians
 from typing import Self, TYPE_CHECKING
 
 import torch
@@ -50,6 +50,48 @@ class FootSlip:
         loaded = physical_state[self.sensor, "loaded"]
         speed_sq = velocity[..., :2].square().sum(-1)
         return -self.weight * (speed_sq * loaded).sum(-1, keepdim=True)
+
+
+@dataclass(frozen=True)
+class StanceFootTilt:
+    """Penalize loaded feet whose local +Z tilts away from world up.
+
+    Sum the cosine shortfall beyond the tolerance. Yaw and swing are free.
+    The sensor must select foot bodies whose +Z is normal to the sole.
+    """
+
+    sensor: str
+    weight: float
+    tolerance_deg: float = 10.0
+    entity: str = "robot"
+    _indices: torch.Tensor | None = runtime_field()
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.tolerance_deg <= 90:
+            raise ValueError("StanceFootTilt tolerance_deg must be between 0 and 90")
+
+    @property
+    def range(self) -> tuple[float, float]:
+        maximum = 1.0 + cos(radians(self.tolerance_deg))
+        return weighted_range(-self.weight, inf if self._indices is None else len(self._indices) * maximum)
+
+    @property
+    def physical_fields(self) -> frozenset[tuple[str, str]]:
+        return frozenset({(self.sensor, "loaded"), (self.entity, "projected_gravity")})
+
+    def _initialize(self, scene: "Scene") -> Self:
+        scene.resolve_physical_fields(self.physical_fields)
+        sensor = scene.sensors[self.sensor]
+        if sensor.config.entity != self.entity:
+            raise ValueError(f"StanceFootTilt sensor {self.sensor!r} must observe {self.entity!r}")
+        indices = torch.tensor(sensor.local_indices, device=sensor.body_ids.device, dtype=torch.long)
+        return replace(self, _indices=indices)
+
+    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
+        gravity_z = physical_state[self.entity, "projected_gravity"][..., 2].index_select(-1, self._indices)
+        loaded = physical_state[self.sensor, "loaded"]
+        excess = (cos(radians(self.tolerance_deg)) + gravity_z.clamp(-1.0, 1.0)).relu()
+        return -self.weight * (loaded * excess).sum(-1, keepdim=True)
 
 
 @dataclass(frozen=True)

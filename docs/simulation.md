@@ -106,6 +106,30 @@ It must not sample randomness or modify physics. Subclasses extend either
 stage through `super()`. Both stages preserve their inputs and unselected worlds.
 The reset observation uses the same physical snapshot passed to finalization.
 
+### Locomotion reset ranges
+
+`VelocityMDP` samples a new physical state per reset world, using the
+checkpointed `reset_rng` stream independently of the velocity command.
+
+- `uniform_joint_position` maps joint names or full-match regular expressions
+  to uniform offset ranges in joint units. The default `{".*": (-0.2, 0.2)}`
+  perturbs every joint independently. Offsets are added to the robot's default
+  positions and clamped to joint limits. Unmatched joints receive zero offset.
+  Each pattern must match at least one joint and patterns must be disjoint.
+- `uniform_root_linear_velocity` maps world axes to uniform root center-of-mass
+  velocities in m/s. All `VelocityMDP` tasks default to ±0.5 on X and Y and
+  ±0.1 on Z. Omitted axes, root angular velocity and joint velocities start at zero.
+  Other `LocomotionMDP` tasks default to zero root velocity.
+
+Each override replaces its entire map. An empty map disables that randomization.
+For example, perturb only the knees and start with forward world-X velocity.
+
+```sh
+newrl train task=G1LocoFlat algo=sac \
+  'task.mdp.uniform_joint_position={".*_knee_joint":[-0.1,0.1]}' \
+  'task.mdp.uniform_root_linear_velocity={"x":[0.2,0.6]}'
+```
+
 Built-in tasks are registered as factories. Set joint position/velocity history
 at construction time, for example:
 
@@ -215,6 +239,15 @@ that assignment, so the caller must ensure it. Solver settings that leave the
 checkpoint fields unchanged, such as iteration counts or substeps of the same
 backend, may differ: a planner can branch an executor's checkpoint with a
 cheaper, approximate model of the executor's dynamics.
+
+G1 locomotion uses `gait/stance_foot_tilt` to discourage walking on the toes.
+For each loaded ankle-roll link, `StanceFootTilt` subtracts
+`weight * max(0, cos(tolerance) - cos(tilt))`, where tilt is the angle between
+the sole's local +Z and world up. The default weight is 1.0. Swing feet and
+yaw contribute nothing. The tolerance is 10° on flat ground and 20° on rough
+terrain. The rough preset allows more tilt because the reference is world up,
+even on a slope. Adjust `task.mdp.rewards.gait.terms.stance_foot_tilt.tolerance_deg`
+or the term's `weight` to tune it.
 
 In Python, use `AnymalLocoFlat(contact_observation=True, foot_slip_weight=0.1)`
 to add privileged foot load flags and a horizontal foot slip penalty.

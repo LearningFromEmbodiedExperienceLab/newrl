@@ -18,7 +18,7 @@ so an override can appear before the selection that supplies its field.
 Mapping fields may declare callable item presets using metadata
 ``{"item_preset_group": "group_name"}``.
 
-Values accept strings, numbers, booleans, ``None``, lists, tuples,
+Values accept strings, numbers, booleans, ``None``, lists, tuples, JSON objects,
 ``Literal`` choices, and ``slice(start, stop, step)``. Quote the entire shell argument when it
 contains parentheses or spaces. Quote individual factory arguments inside
 that shell argument when they contain commas or parentheses.
@@ -461,6 +461,8 @@ def coerce(value: Any, hint: Any) -> Any:
 
 def parse_literal(text: str) -> Any:
     text = text.strip()
+    if text.startswith("{") and text.endswith("}"):
+        return json.loads(text)
     if text.startswith("slice(") and text.endswith(")"):
         args = [_slice_bound(part) for part in _split_args(text[len("slice(") : -1])]
         return slice(*args)

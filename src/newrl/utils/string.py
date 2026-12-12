@@ -61,11 +61,15 @@ def resolve_matching_names_values(
     list_of_strings: Sequence[str],
     preserve_order: bool = False,
     strict: bool = True,
+    *,
+    scene_labels: bool = False,
 ) -> tuple[list[int], list[str], list[Any]]:
     """Resolve dictionary patterns with the same ordering and ambiguity rules."""
     if not isinstance(data, dict):
         raise TypeError(f'data must be a dictionary, got {type(data).__name__}')
-    indices, queries = _resolve_names(tuple(data), list_of_strings, preserve_order, strict=strict)
+    indices, queries = _resolve_names(
+        tuple(data), list_of_strings, preserve_order, strict=strict, scene_labels=scene_labels,
+    )
     values = tuple(data.values())
     return indices, [list_of_strings[index] for index in indices], [values[query] for query in queries]
 

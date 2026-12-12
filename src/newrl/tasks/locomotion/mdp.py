@@ -1,6 +1,7 @@
 """Shared locomotion resets and velocity tracking."""
 
 from dataclasses import dataclass, field
+from math import isfinite
 from typing import TYPE_CHECKING, Self, override
 
 import torch
@@ -9,6 +10,7 @@ from tensordict import TensorDict
 
 from newrl.core.mdp import MDP
 from newrl.utils.math import quat_from_yaw, quat_mul, wrap_to_pi
+from newrl.utils.string import resolve_matching_names_values
 
 if TYPE_CHECKING:
     from newrl.core.scene import Scene
@@ -22,19 +24,34 @@ class LocomotionMDP(MDP):
     entity: str = "robot"
     root_body: str = "base"
     seed: int = 0
-    joint_position_noise: float = 0.05
+    # Additive offsets from the default position, keyed by joint name or regex.
+    uniform_joint_position: dict[str, tuple[float, float]] = field(
+        default_factory=lambda: {".*": (-0.2, 0.2)}
+    )
+    # World-frame COM velocity in m/s. Unspecified axes start at rest.
+    uniform_root_linear_velocity: dict[str, tuple[float, float]] = field(default_factory=dict)
     root_xy_noise: float = 0.10
     root_yaw_noise: float = 0.15
     _nominal_pose: TensorDict | None = field(default=None, init=False, repr=False)
     _spawn_locations: torch.Tensor | None = field(default=None, init=False, repr=False)
+    _reset_bounds: tuple[torch.Tensor, torch.Tensor] = field(init=False, repr=False, compare=False)
     _pose_multipliers: torch.Tensor = field(init=False, repr=False, compare=False)
     _joint_limits: tuple[torch.Tensor, torch.Tensor] | None = field(
         default=None, init=False, repr=False
     )
 
     def __post_init__(self) -> None:
-        if min(self.joint_position_noise, self.root_xy_noise, self.root_yaw_noise) < 0:
+        if min(self.root_xy_noise, self.root_yaw_noise) < 0:
             raise ValueError("Reset noise amplitudes must be nonnegative")
+        if self.uniform_root_linear_velocity.keys() - {"x", "y", "z"}:
+            raise ValueError("uniform_root_linear_velocity accepts only x, y and z")
+        for name, ranges in (
+            ("uniform_joint_position", self.uniform_joint_position),
+            ("uniform_root_linear_velocity", self.uniform_root_linear_velocity),
+        ):
+            for key, (lo, hi) in ranges.items():
+                if not (isfinite(lo) and isfinite(hi) and lo <= hi):
+                    raise ValueError(f"{name}[{key!r}] must be a finite, ordered range")
 
     @override
     def _initialize(self, scene: "Scene") -> Self:
@@ -51,8 +68,21 @@ class LocomotionMDP(MDP):
             device=robot.joint_q_indices.device,
         )
         bound._spawn_locations = scene.spawn_locations
+        # Keep draws in scene order regardless of dictionary order or selection.
+        offsets = [(0.0, 0.0)] * len(robot.joint_names)
+        indices, _, ranges = resolve_matching_names_values(
+            self.uniform_joint_position, robot.joint_names, scene_labels=True,
+        )
+        for index, bounds in zip(indices, ranges, strict=True):
+            offsets[index] = bounds
+        xy = (-self.root_xy_noise, self.root_xy_noise)
+        bounds = [xy, xy, (-self.root_yaw_noise, self.root_yaw_noise), *offsets]
+        if self.uniform_root_linear_velocity:
+            bounds.extend(self.uniform_root_linear_velocity.get(axis, (0.0, 0.0)) for axis in "xyz")
+        low, high = robot.default_position.new_tensor(bounds).unbind(-1)
+        bound._reset_bounds = (low.contiguous(), high.contiguous())
         bound._pose_multipliers = torch.tensor(
-            [pow(48271, draw, 2147483647) for draw in range(1, 4 + robot.default_position.shape[-1])],
+            [pow(48271, draw, 2147483647) for draw in range(1, len(bounds) + 1)],
             device=robot.joint_q_indices.device, dtype=torch.long,
         )
         bound._joint_limits = (
@@ -106,14 +136,16 @@ class LocomotionMDP(MDP):
         draws = (rng * self._pose_multipliers) % 2147483647
         noise = (draws >> 7).to(joints.dtype) * (1.0 / (1 << 24))
         next_mdp_state["reset_rng"][ids] = draws[:, -1:]
-        noise = 2 * noise - 1
-        root[:, :2] += self.root_xy_noise * noise[:, :2]
-        yaw = self.root_yaw_noise * noise[:, 2]
+        samples = torch.lerp(*self._reset_bounds, noise)
+        root[:, :2] += samples[:, :2]
+        yaw = samples[:, 2]
         root[:, 3:7] = quat_mul(quat_from_yaw(yaw), root[:, 3:7])
         lower, upper = self._joint_limits
-        pose["joint_pos"] = (joints + self.joint_position_noise * noise[:, 3:]).clamp(
-            min=lower[ids], max=upper[ids]
-        )
+        end = 3 + joints.shape[-1]
+        pose["joint_pos"] = (joints + samples[:, 3:end]).clamp(min=lower[ids], max=upper[ids])
+        if self.uniform_root_linear_velocity:
+            linear = samples[:, end:]
+            pose["root_twist"] = torch.cat((linear, torch.zeros_like(linear)), dim=-1)
         poses[self.entity] = pose
         return next_mdp_state, poses
 
@@ -133,6 +165,9 @@ class LocomotionMDP(MDP):
 
 @dataclass
 class VelocityMDP(LocomotionMDP):
+    uniform_root_linear_velocity: dict[str, tuple[float, float]] = field(
+        default_factory=lambda: {"x": (-0.5, 0.5), "y": (-0.5, 0.5), "z": (-0.1, 0.1)}
+    )
     vx: tuple[float, float] = (-1.0, 1.0)
     vy: tuple[float, float] = (-0.8, 0.8)
     yaw_rate: tuple[float, float] = (-1.0, 1.0)

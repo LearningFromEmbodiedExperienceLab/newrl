@@ -111,7 +111,8 @@ class WheelTerrainTests(unittest.TestCase):
                             graph_capture=False,
                             output_physical_fields=(("feet_ground", "loaded"),),
                         )
-                        cfg.mdp.joint_position_noise = 0.0
+                        cfg.mdp.uniform_joint_position = {}
+                        cfg.mdp.uniform_root_linear_velocity = {}
                         cfg.mdp.root_xy_noise = 0.0
                         cfg.mdp.root_yaw_noise = 0.0
                         env = StatefulEnvironment(cfg)

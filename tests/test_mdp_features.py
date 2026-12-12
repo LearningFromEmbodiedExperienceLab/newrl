@@ -21,6 +21,7 @@ from newrl.mdp.rewards import (
     RaibertHeuristic,
     SoftLandingForce,
     SoftLandingSpeed,
+    StanceFootTilt,
     FeetAirTimeInRange,
     FeetAirTimeOnContact,
     FootSlip,
@@ -48,6 +49,28 @@ class MDPTests(unittest.TestCase):
         torch.testing.assert_close(ending(physical, state), torch.tensor([[False], [True]]))
         self.assertEqual(penalty.physical_fields, frozenset({("calves", "loaded")}))
         self.assertEqual(ending.physical_fields, penalty.physical_fields)
+
+    def test_stance_foot_tilt_uses_sensor_order_and_ignores_swing(self):
+        sensor = SimpleNamespace(
+            config=SimpleNamespace(entity="robot"), local_indices=(2, 0),
+            body_ids=torch.zeros(1, 2, dtype=torch.long),
+        )
+        scene = SimpleNamespace(sensors={"feet": sensor}, resolve_physical_fields=lambda _: None)
+        term = StanceFootTilt("feet", weight=2.0, tolerance_deg=10.0)._initialize(scene)
+        # Gravity in each foot frame. Body 1 is outside the sensor.
+        angles = torch.deg2rad(torch.tensor([
+            [80., 90., 0.], [0., 90., 8.], [0., 90., 30.], [30., 90., -30.], [60., 90., 60.],
+        ]))
+        gravity = torch.stack((angles.sin(), torch.zeros_like(angles), -angles.cos()), -1)
+        loaded = torch.tensor([[True, False], [True, True], [True, False], [True, True], [False, False]])
+        physical = TensorDict({"robot": {"projected_gravity": gravity}, "feet": {"loaded": loaded}}, [5])
+        penalty = -2.0 * (math.cos(math.radians(10)) - math.cos(math.radians(30)))
+        expected = torch.tensor([0., 0., penalty, 2 * penalty, 0.])
+        torch.testing.assert_close(term(physical, TensorDict({}, [5])), expected[:, None])
+        self.assertEqual(term.range, (-4.0 * (1.0 + math.cos(math.radians(10))), 0.0))
+        self.assertEqual(term.physical_fields, frozenset({("robot", "projected_gravity"), ("feet", "loaded")}))
+        with self.assertRaises(ValueError):
+            StanceFootTilt("feet", weight=1.0, tolerance_deg=-1.0)
 
     def test_soft_landing_penalizes_excess_over_threshold(self):
         sensor = SimpleNamespace(
