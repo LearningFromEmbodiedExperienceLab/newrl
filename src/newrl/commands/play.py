@@ -2,7 +2,7 @@
 
 import json
 from pathlib import Path
-from time import perf_counter
+from time import perf_counter, sleep
 
 import warp as wp
 from dataclasses import dataclass, field
@@ -26,6 +26,7 @@ class PlayConfig(PlaybackConfig):
     trajectory_log: str | None = None
 
     def __post_init__(self) -> None:
+        super().__post_init__()
         if self.steps is not None and self.steps < 1:
             raise ValueError("steps must be positive")
         if self.num_envs is not None and self.num_envs < 1:
@@ -56,6 +57,10 @@ def play(cfg: PlayConfig) -> None:
         actions = torch.zeros((env.num_envs, env.action_dim), device=env.device)
         if cfg.viewer is not None:
             viewer = cfg.viewer.build(env)
+        if isinstance(cfg.viewer, BrowserViewerConfig):
+            viewer.speed = cfg.speed
+        # Browser playback has its own adjustable clock. File exports use viewer.fps.
+        slow_live = cfg.speed < 1 and (cfg.viewer is None or isinstance(cfg.viewer, (GLViewerConfig, ViserViewerConfig)))
         viser_playback = None
         task_playback = None
         if viewer is not None:
@@ -133,6 +138,8 @@ def play(cfg: PlayConfig) -> None:
         while (cfg.steps is None or steps < cfg.steps) and (
             viewer is None or viewer.is_running()
         ):
+            if slow_live:
+                deadline = perf_counter() + env.control_dt / cfg.speed
             requested = take_reset(env.device) if take_reset is not None else None
             if viewer is None or viewer.should_step():
                 decision = carry.clone()
@@ -189,6 +196,8 @@ def play(cfg: PlayConfig) -> None:
                 show(force=True)
             publish(jump=requested is not None)
             show()
+            if slow_live and finished is not None and (remaining := deadline - perf_counter()) > 0:
+                sleep(remaining)
         show(force=True)
         summary = f"worlds={env.num_envs} control_steps={steps} world_resets={resets}"
         if board is None:

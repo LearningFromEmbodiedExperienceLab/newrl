@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import entry_points
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -63,6 +64,28 @@ def list_projects(directory: Path | None = None) -> list[Path]:
         if config.get("project", {}).get("entry-points", {}).get(PROJECT_ENTRY_POINTS):
             projects.append(root)
     return projects
+
+
+def update_projects(name: str | None, directory: Path | None = None) -> list[tuple[Path, subprocess.CompletedProcess]]:
+    """Pull selected checkouts concurrently and retain each command's output."""
+    roots = list_projects(directory)
+    if name is not None:
+        roots = [root for root in roots if root.name == name]
+        if not roots:
+            raise ValueError("Choose a project name shown by newrl project list")
+
+    def pull(root: Path) -> tuple[Path, subprocess.CompletedProcess]:
+        try:
+            result = subprocess.run(
+                ["git", "pull"], cwd=root, capture_output=True, text=True,
+                stdin=subprocess.DEVNULL,
+            )
+        except OSError as error:
+            result = subprocess.CompletedProcess(["git", "pull"], 1, "", str(error))
+        return root, result
+
+    with ThreadPoolExecutor(max_workers=min(len(roots), 32) or 1) as executor:
+        return list(executor.map(pull, roots))
 
 
 def install_project(url: str, directory: Path | None = None) -> Path:

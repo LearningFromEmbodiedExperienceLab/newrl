@@ -19,6 +19,15 @@ If it is unavailable, they request a free port from the operating system and
 print the resulting URL. Set `viewer.port` to choose a different preferred
 port. A value of `0` always requests an OS-assigned port. `viewer.host` changes
 Viser's listen address.
+Both `play` and `play-timeline` accept `speed=0.25`, `speed=0.5`, or
+`speed=1` (default). For example, run
+`newrl play task=SpotArmOffice num_envs=1 speed=0.5`.
+Change **Speed** in the browser during live playback or timeline history.
+The selection also applies when returning to live simulation or branching.
+Playback speed changes wall-clock pacing only. Physics steps and trajectory
+timestamps stay in simulation time. Headless runs remain unrestricted at
+the default speed. Set `viewer.fps` for MP4 or USD exports.
+
 In the browser's **Robot view** panel, choose a world and robot, then enable
 **Follow robot**. Enable **Camera frustums** to see the selected robot's
 camera mount and field of view. Use **Camera** if the robot has several

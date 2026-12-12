@@ -1,4 +1,4 @@
-export function setupTimeline({setPaused, showFrame, showLive, onViewModeChange}) {
+export function setupTimeline({getSpeed, setPaused, showFrame, showLive, onViewModeChange}) {
   document.querySelector("#timeline").hidden = false;
   const branches = document.querySelector("#history-branch");
   const slider = document.querySelector("#history-position");
@@ -180,7 +180,7 @@ export function setupTimeline({setPaused, showFrame, showLive, onViewModeChange}
     }
     timer = setTimeout(
       () => advance(id + 1, false),
-      Math.max(0, index.controlDt * 1000 - (performance.now() - start))
+      Math.max(0, index.controlDt * 1000 / getSpeed() - (performance.now() - start))
     );
   }
 

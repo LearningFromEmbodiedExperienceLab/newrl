@@ -20,6 +20,11 @@ if TYPE_CHECKING:
     from .timeline import Timeline
 
 
+def validate_playback_speed(speed: float) -> None:
+    if isinstance(speed, bool) or speed not in (0.25, 0.5, 1.0):
+        raise ValueError("Playback speed must be 0.25, 0.5 or 1")
+
+
 def viewer_world_offsets(terrain: Terrain | None, num_envs: int) -> tuple[float, float, float]:
     """Viewing offset applied on top of each world's simulated pose.
 

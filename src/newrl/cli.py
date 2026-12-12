@@ -34,6 +34,11 @@ def build_parser() -> argparse.ArgumentParser:
     install.add_argument("--dir", type=Path, help="Parent directory for the project")
     listing = project_commands.add_parser("list", help="List local project checkouts")
     listing.add_argument("--dir", type=Path, help="Parent directory containing projects")
+    update = project_commands.add_parser("update", help="Pull project checkouts")
+    selection = update.add_mutually_exclusive_group(required=True)
+    selection.add_argument("name", nargs="?", help="Directory name shown by project list")
+    selection.add_argument("--all", action="store_true", help="Update all projects in parallel")
+    update.add_argument("--dir", type=Path, help="Parent directory containing projects")
     remove = project_commands.add_parser("remove", help="Delete a project checkout and its local data")
     remove.add_argument("name", help="Directory name shown by project list")
     remove.add_argument("--dir", type=Path, help="Parent directory containing projects")
@@ -70,7 +75,7 @@ def main(argv: list[str] | None = None) -> None:
             for name in dict.fromkeys(args.names):
                 print(f"Rebuilt {name}: {cooked_robot(name, robot_model_dir(), rebuild=True)}")
     else:
-        from newrl.projects import create_project, install_project, list_projects, remove_project
+        from newrl.projects import create_project, install_project, list_projects, remove_project, update_projects
 
         try:
             if args.project_command == "create":
@@ -87,6 +92,17 @@ def main(argv: list[str] | None = None) -> None:
                     print(f"{root.name}\t{root}")
                 if not roots:
                     print("No local projects found.")
+            elif args.project_command == "update":
+                results = update_projects(args.name, args.dir)
+                for root, result in results:
+                    print(f"{root.name}: {'failed' if result.returncode else 'updated'}")
+                    for output in (result.stdout, result.stderr):
+                        if output and output.strip():
+                            print(output.rstrip())
+                if not results:
+                    print("No local projects found.")
+                if any(result.returncode for _, result in results):
+                    raise SystemExit(1)
             else:
                 roots = {root.name: root for root in list_projects(args.dir)}
                 if args.name not in roots:

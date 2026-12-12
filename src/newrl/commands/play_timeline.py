@@ -23,6 +23,7 @@ class TimelinePlayConfig(PlaybackConfig):
     history_mib: int = 256
 
     def __post_init__(self) -> None:
+        super().__post_init__()
         if not isinstance(self.viewer, BrowserViewerConfig):
             raise ValueError("Timeline playback requires viewer=browser")
         if self.history_frames < 2 or self.history_mib < 1:
@@ -39,6 +40,7 @@ def play_timeline(cfg: TimelinePlayConfig) -> None:
     timeline = Timeline(cfg.history_frames, cfg.history_mib * 1024**2, env.control_dt)
     actions = torch.zeros((1, env.action_dim), device=env.device)
     viewer = cfg.viewer.build(env, timeline=timeline)
+    viewer.speed = cfg.speed
 
     def publish(tick, carry, *, jump=False, episode_split=False):
         checkpoint = None
@@ -108,7 +110,7 @@ def play_timeline(cfg: TimelinePlayConfig) -> None:
                 show()
                 sleep(0.02)
                 continue
-            deadline = monotonic() + env.control_dt
+            deadline = monotonic() + env.control_dt / viewer.speed
             decision = carry.clone()
             if policy is None:
                 decision["action"] = actions

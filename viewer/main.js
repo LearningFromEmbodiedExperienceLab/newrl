@@ -387,7 +387,7 @@ async function main() {
     document.querySelector("#scene-transfer").textContent =
       `${(sceneTiming.encodedBodySize / 1048576).toFixed(2)} MiB / ${(sceneTiming.duration / 1000).toFixed(2)} s`;
   }
-  if (manifest.protocol !== 10) {
+  if (manifest.protocol !== 11) {
     throw new Error("Viewer protocol mismatch. Rebuild the viewer on the simulation host and reload.");
   }
   recordingActive = setupRecording(renderer.domElement, resize);
@@ -587,7 +587,27 @@ async function main() {
     resetSelectedButton.title = title;
     resetAllButton.title = title;
   }
+  const speed = document.querySelector("#playback-speed");
+  let speedRequest = 0;
+  speed.disabled = false;
+  speed.addEventListener("change", async () => {
+    speed.disabled = true;
+    speedRequest++;
+    try {
+      const response = await fetch("/playback/speed", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({speed: Number(speed.value)}),
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    } catch (error) {
+      status.textContent = `Could not change playback speed. ${error.message}`;
+    } finally {
+      speed.disabled = false;
+    }
+  });
   const timeline = manifest.timeline ? setupTimeline({
+    getSpeed: () => Number(speed.value),
     setPaused,
     showFrame,
     showLive: () => {
@@ -655,8 +675,13 @@ async function main() {
   async function poll() {
     try {
       const request = pauseButton.disabled ? null : pauseRequest;
+      const speedVersion = speed.disabled ? null : speedRequest;
       const requestStart = performance.now();
       const frame = await latest("/frame.json", headers => {
+        if (speedVersion === speedRequest) {
+          const value = String(Number(headers.get("X-Playback-Speed")));
+          if (speed.value !== value) speed.value = value;
+        }
         if (request === pauseRequest) {
           updatePauseButton(headers.get("X-Simulation-Paused") === "1");
         }
@@ -686,7 +711,7 @@ async function main() {
     let poseFrame;
     if (frames.length) {
       // Render behind the newest packet so regular jitter cannot skip poses.
-      const renderTime = now - 60;
+      const renderTime = now - Math.max(60, 30 / Number(speed.value));
       while (frames.length > 1 && frames[1].time <= renderTime) frames.shift();
       const start = frames[0];
       const end = frames[1] ?? start;

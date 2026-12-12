@@ -25,6 +25,7 @@ from newton._src.viewer.utils import prepare_viewer_texture
 from newrl.sensors import Camera, GaussianCamera
 from newrl.utils.gaussian_scene import resolve_gaussian_scene
 from .camera_preview import CameraPreviews
+from .configs import validate_playback_speed
 from newrl.core.markers import Marker, Pose, RobotGhost, check_pose
 
 if TYPE_CHECKING:
@@ -99,7 +100,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
                 "Build the browser viewer with npm --prefix viewer ci and npm --prefix viewer run build"
             )
         protocol = assets / "protocol.txt"
-        if not protocol.is_file() or protocol.read_text().strip() != "10":
+        if not protocol.is_file() or protocol.read_text().strip() != "11":
             raise RuntimeError(
                 "Browser viewer assets are out of date. "
                 "Run npm --prefix viewer run build in the NewRL checkout."
@@ -114,7 +115,8 @@ class BrowserViewer(newton.viewer.ViewerNull):
         self.frame = None
         self.frame_id = 0
         self.frame_epoch = 0
-        self.started_at = None
+        self.speed = 1.0
+        self._deadline = 0.0
         self._last_frame_time = None
         self._paused = Event()
         if paused:
@@ -217,6 +219,11 @@ class BrowserViewer(newton.viewer.ViewerNull):
                     if parts in (["playback", "pause"], ["playback", "resume"]):
                         viewer.set_paused(parts[1] == "pause")
                         result = {"paused": viewer.is_paused()}
+                    elif parts == ["playback", "speed"]:
+                        speed = self._json_body().get("speed")
+                        validate_playback_speed(speed)
+                        viewer.speed = float(speed)
+                        result = {"speed": viewer.speed}
                     elif parts == ["playback", "reset"]:
                         result = viewer._apply_reset_request(self._json_body())
                     elif parts == ["playback", "view"]:
@@ -330,7 +337,10 @@ class BrowserViewer(newton.viewer.ViewerNull):
                         "/frame.json": viewer.frame,
                         "/gpu.json": viewer.gpu_stats,
                     }[route]
-                    headers = {"X-Simulation-Paused": str(int(viewer.is_paused()))} if route == "/frame.json" else {}
+                    headers = {
+                        "X-Simulation-Paused": str(int(viewer.is_paused())),
+                        "X-Playback-Speed": str(viewer.speed),
+                    } if route == "/frame.json" else {}
                     if route == "/scene.json" and payload is not None and self._accepts_gzip():
                         payload = viewer.manifest_gzip
                         headers["Content-Encoding"] = "gzip"
@@ -700,8 +710,6 @@ class BrowserViewer(newton.viewer.ViewerNull):
         if jump:
             self.frame_epoch += 1
             self._last_frame_time = None
-        if self.started_at is None or jump:
-            self.started_at = monotonic() - time
 
     @override
     def end_frame(self, *, pace=True):
@@ -709,15 +717,20 @@ class BrowserViewer(newton.viewer.ViewerNull):
         if self.time == self._last_frame_time:
             sleep(0.02)
             # Keep playback paced after a pause instead of catching up to wall time.
-            self.started_at = monotonic() - self.time
+            self._deadline = monotonic()
             return
+        # Scale only the next interval so speed changes never retime earlier frames.
+        if self._last_frame_time is None:
+            self._deadline = monotonic()
+        else:
+            self._deadline += (self.time - self._last_frame_time) / self.speed
         self._last_frame_time = self.time
         offsets = self.world_offsets.numpy() if self.manifest is None else self._offsets
         self._offsets = offsets
         if self.manifest is None:
             manifest = json.dumps(
                 {
-                    "protocol": 10,
+                    "protocol": 11,
                     "office": asdict(self._office) if self._office else None,
                     "meshes": self.meshes,
                     "instances": self.instances,
@@ -772,9 +785,12 @@ class BrowserViewer(newton.viewer.ViewerNull):
             },
             separators=(",", ":"),
         ).encode()
-        remaining = self.started_at + self.time - monotonic()
-        if pace and remaining > 0:
-            sleep(remaining)
+        if pace:
+            now = monotonic()
+            if self._deadline > now:
+                sleep(self._deadline - now)
+            else:
+                self._deadline = now
 
     def is_running(self):
         return self.running

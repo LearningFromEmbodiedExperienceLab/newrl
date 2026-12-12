@@ -11,6 +11,7 @@ import newrl.tasks.presets  # Register built-in task presets.
 from newrl.core.env import StatefulEnvironment
 from newrl.tasks.hiking.mdp import HikingMDP
 from newrl.sensors.contact import ContactSensorConfig
+from newrl.visualizations.configs import validate_playback_speed
 from newrl.utils.config import load
 from newrl.utils.wandb import CHECKPOINT_CACHE_DIR, resolve_checkpoint
 
@@ -27,6 +28,10 @@ class PlaybackConfig:
     discard_unused_obs: bool = False
     randomize_hiking_spawns: bool = False
     status: bool = True
+    speed: float = 1.0
+
+    def __post_init__(self) -> None:
+        validate_playback_speed(self.speed)
 
 
 def build_playback(

@@ -11,6 +11,8 @@ newrl project create foo_project
 newrl project install https://github.com/team/foo_project.git
 newrl project install git@github.com:team/foo_project.git
 newrl project list
+newrl project update --all
+newrl project update foo_project
 newrl project remove foo_project
 ```
 

@@ -317,6 +317,19 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(cfg.task.solver.iterations, iterations)
         self.assertEqual(defaults, {"task.solver.iterations": 7, "task.num_envs": 4})
 
+    def test_playback_speeds(self):
+        from newrl.commands.play import PlayConfig
+        from newrl.commands.play_timeline import TimelinePlayConfig
+        from newrl.utils.config import resolve
+
+        for config in (PlayConfig, TimelinePlayConfig):
+            self.assertEqual(config().speed, 1.0)
+            for speed in (0.25, 0.5, 1):
+                self.assertEqual(resolve(config, [f"speed={speed}"]).speed, speed)
+            for speed in (0, -1, 0.75, 2, float("nan")):
+                with self.assertRaisesRegex(ValueError, "speed"):
+                    config(speed=speed)
+
     def test_play_defaults_skip_absent_task_and_save_resolved_values(self):
         from newrl.commands.play import PlayConfig
 
