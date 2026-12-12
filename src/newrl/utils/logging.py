@@ -87,6 +87,8 @@ class RunLogger:
         self._run.define_metric("performance/*", step_metric="iteration", step_sync=False)
         self._run.define_metric("diagnostics/*", step_metric="iteration", step_sync=False)
         self._run.define_metric("diagnostics/reward_terms/*", step_metric="env_frames", step_sync=False)
+        self._run.define_metric("timing/*", step_metric="env_frames", step_sync=False)
+        self._run.define_metric("timing_share/*", step_metric="env_frames", step_sync=False)
         print("W&B initialized.", flush=True)
 
     @property
@@ -108,7 +110,9 @@ class RunLogger:
         for key, value in metrics.items():
             if key == "env_frames":
                 continue
-            if key in _PERFORMANCE_METRICS:
+            if key.startswith(("timing/", "timing_share/")):
+                row[key] = value
+            elif key in _PERFORMANCE_METRICS:
                 name, scale = _PERFORMANCE_METRICS[key]
                 row[name] = value * scale
             elif key.startswith("memory/"):

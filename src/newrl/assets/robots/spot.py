@@ -25,7 +25,7 @@ from newrl.sensors import CameraConfig
 from newrl.utils.symmetry import mirrored
 
 from ..cooking import cooked_robot, cooked_usd, robot_model_dir
-from .config import ActuatorGroup, RobotConfig, legged_foot_contact
+from newrl.core.robots import ActuatorGroup, RobotConfig, legged_foot_contact
 
 MENAGERIE_SPOT = (
     "https://github.com/google-deepmind/mujoco_menagerie/tree/"

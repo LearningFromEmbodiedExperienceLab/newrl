@@ -2,10 +2,11 @@
 
 from dataclasses import replace
 
-from newrl.assets.robots import assetx_g1, legged_foot_contact
+from newrl.assets.robots import assetx_g1
+from newrl.core.robots import legged_foot_contact
 from newrl.assets.robots.g1 import g1_action_scales
 from newrl.collision import MujocoCollisionConfig
-from newrl.configs import EnvironmentConfig
+from newrl.core.configs import EnvironmentConfig
 from newrl.core.mdp import History, ObservationGroup, RewardGroup
 from newrl.mdp.actions import JointPosition
 from newrl.mdp.episode_ends import Timeout
@@ -88,7 +89,7 @@ def G1LAFAN1Tracking(*, history: int = 1) -> EnvironmentConfig:
     )
     return EnvironmentConfig(
         name="G1LAFAN1Tracking", num_envs=4096, robots={"robot": _g1_lafan1},
-        mdp=mdp, compile_mdp=True, solver=MujocoSimConfig(), collision=MujocoCollisionConfig(),
+        mdp=mdp, solver=MujocoSimConfig(), collision=MujocoCollisionConfig(),
     )
 
 

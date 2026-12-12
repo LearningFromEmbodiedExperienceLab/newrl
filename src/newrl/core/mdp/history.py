@@ -10,7 +10,7 @@ from newrl.utils.symmetry import SymmetryTransform
 from .terms import ObservationTerm
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
+    from newrl.core.scene import Scene
 
 
 @dataclass(frozen=True)

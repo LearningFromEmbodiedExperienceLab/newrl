@@ -9,13 +9,13 @@ import warp as wp
 from tensordict import TensorDict
 
 from newrl.assets.robots import DoorAsset, DrawerAsset, door, drawer
-from newrl.assets.robots.config import RobotConfig
+from newrl.core.robots import RobotConfig
 from newrl.collision import NewtonCollisionConfig
-from newrl.configs import EnvironmentConfig
-from newrl.env import StatelessEnvironment
+from newrl.core.configs import EnvironmentConfig
+from newrl.core.env import StatelessEnvironment
 from newrl.mdp.actions import JointPosition, JointVelocity
 from newrl.mechanisms import Latch, Snap
-from newrl.scene import Scene
+from newrl.core.scene import Scene
 from newrl.solver_adapters import SteelSimConfig
 from newrl.tasks.locomotion.configs import AS2LocoFlat
 from newrl.utils.config import dump, load

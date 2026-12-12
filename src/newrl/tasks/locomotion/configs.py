@@ -4,8 +4,8 @@ from collections.abc import Callable
 from dataclasses import replace
 from math import pi
 
+from newrl.core.robots import RobotConfig
 from newrl.assets.robots import (
-    RobotConfig,
     assetx_as2,
     assetx_as2w,
     assetx_as2w_sphere,
@@ -17,7 +17,7 @@ from newrl.assets.robots import (
 )
 from newrl.assets.robots.g1 import g1_action_scales
 from newrl.collision import MujocoCollisionConfig, NewrlCollisionConfig
-from newrl.configs import EnvironmentConfig
+from newrl.core.configs import EnvironmentConfig
 from newrl.core.mdp import (
     ActionConfig,
     History,

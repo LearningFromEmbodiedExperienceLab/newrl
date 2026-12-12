@@ -13,7 +13,7 @@ from tensordict import TensorDict
 from newrl.utils.symmetry import SymmetryTransform
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
+    from newrl.core.scene import Scene
 
 Target = Literal["position", "velocity"]
 WorldIds = torch.Tensor | slice

@@ -22,8 +22,8 @@ from .perturbations import PerturbationConfig
 from .terms import EpisodeEndTerm, MetricTerm, ObservationTerm
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
-    from newrl.visualizations.task import TaskVisualization
+    from newrl.core.scene import Scene
+    from newrl.core.visualization import TaskVisualization
 
 
 @dataclass

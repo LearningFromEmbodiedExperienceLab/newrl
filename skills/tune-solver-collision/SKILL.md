@@ -28,7 +28,7 @@ throughput.
 | newrl face cache | `task.collision.max_cached_faces`, `cache_skin` | see `collision.py` |
 
 Code: `src/newrl/solver_adapters.py`, `src/newrl/collision.py`,
-`src/newrl/env.py` (`_EnvironmentCore.__init__` applies `contact_gap`).
+`src/newrl/core/env.py` (`_EnvironmentCore.__init__` applies `contact_gap`).
 Background: `docs/simulation.md` ("Solvers, state, and contact sensors" and
 "Contact detection gap").
 

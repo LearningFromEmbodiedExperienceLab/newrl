@@ -266,7 +266,7 @@ class HikingExteroTests(unittest.TestCase):
     def test_hiking_scan_is_a_compact_spatial_group(self):
         from newrl.commands import with_used_observations
         from newrl.tasks.hiking.configs import AnymalHikingTrack
-        from newrl.env import StatefulEnvironment
+        from newrl.core.env import StatefulEnvironment
 
         task = replace(AnymalHikingTrack(), num_envs=2)
         kept = with_used_observations(task, PPOConfig())

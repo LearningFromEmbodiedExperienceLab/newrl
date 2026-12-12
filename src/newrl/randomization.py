@@ -9,7 +9,7 @@ import torch
 import warp as wp
 
 if TYPE_CHECKING:
-    from .scene import Entity, Scene
+    from newrl.core.scene import Entity, Scene
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -12,7 +12,7 @@ from newrl.mdp.rewards.common import weighted_range
 from newrl.utils.symmetry import SymmetryTransform
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
+    from newrl.core.scene import Scene
 
 
 def command_error(

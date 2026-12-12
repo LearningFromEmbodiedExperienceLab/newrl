@@ -9,7 +9,7 @@ from tensordict import TensorDict
 from newrl.tasks.locomotion.mdp import VelocityMDP
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
+    from newrl.core.scene import Scene
 
 
 @dataclass

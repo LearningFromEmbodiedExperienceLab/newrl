@@ -1,5 +1,21 @@
 # Simulation and task design
 
+## Package layout
+
+Import `EnvironmentConfig` from `newrl.core.configs`, the stateful and stateless
+environments from `newrl.core.env`, and scene entities from `newrl.core.scene`.
+The contracts in `newrl.core.mdp` define the task lifecycle. Reusable actions,
+perturbations and terms live in `newrl.mdp`. Task-specific terms and factories
+live in `newrl.tasks`. Keep each configuration template private to its file.
+Register a factory directly to expose it under a project namespace.
+
+Sensor, terrain, robot and object contracts live in `newrl.core.sensors`,
+`newrl.core.terrain`, `newrl.core.robots` and `newrl.core.objects`.
+Import concrete sensors, terrain generators and asset factories from
+`newrl.sensors`, `newrl.terrains` and `newrl.assets`. Learner protocols and
+collection results live in `newrl.core.learners`.
+
+
 ## Solvers, state, and contact sensors
 
 The environment defaults to Newton's MuJoCo Warp solver. Set
@@ -487,7 +503,7 @@ Python, pass `collision=NewrlCollisionConfig(...)` and so on.
 
 Foot sink and bounce are **MuJoCo `solref` / `solimp`**, applied in
 `RobotConfig` after USD import (`legged_foot_contact` in
-`newrl.assets.robots.config`). Legged robots currently use `solref=(0.01, 1)`
+`newrl.core.robots`). Legged robots currently use `solref=(0.01, 1)`
 on every collision geom and foot `solimp=(0.9, 0.95, 0.003)` (impedance reaches
 ~full stiffness in 3 mm). That **overrides** imported MJCF (Spot's menagerie
 foot used `solimp` width = 36 mm sphere radius, so the pad looked like it

@@ -7,7 +7,8 @@ from math import ceil, isfinite
 import newton
 import numpy as np
 
-from .core import Terrain, TerrainConfig, merge_meshes
+from newrl.core.terrain import Terrain, TerrainConfig
+from .core import merge_meshes
 
 
 @dataclass(frozen=True)

@@ -11,21 +11,20 @@ import torch
 import warp as wp
 from tensordict import TensorDict
 
-from .core.mdp import ActionLayout
-from .assets.objects import ObjectVariants
-from .randomization import DomainRandomization
-from .assets.robots.config import scalar_joints
-from .sensors import FrameCamera, HeightMap, Sensor, ContactSensor
-from .terrains import (
-    TERRAIN_CONTACT_DAMPING, TERRAIN_CONTACT_STIFFNESS, PlaneTerrainConfig, Terrain, TerrainConfig,
-    static_terrain_warp_mesh, warp_mesh,
-)
-from .mechanisms import Mechanism, apply_mechanisms
-from .utils.symmetry import SymmetryTransform
-from .utils.string import resolve_scene_names
+from newrl.core.mdp import ActionLayout
+from newrl.core.objects import ObjectVariants
+from newrl.randomization import DomainRandomization
+from newrl.core.robots import scalar_joints
+from newrl.sensors import FrameCamera, HeightMap, ContactSensor
+from newrl.core.sensors import Sensor
+from newrl.core.terrain import TERRAIN_CONTACT_DAMPING, TERRAIN_CONTACT_STIFFNESS, Terrain, TerrainConfig
+from newrl.terrains import PlaneTerrainConfig, static_terrain_warp_mesh, warp_mesh
+from newrl.core.mechanisms import Mechanism, apply_mechanisms
+from newrl.utils.symmetry import SymmetryTransform
+from newrl.utils.string import resolve_scene_names
 
 if TYPE_CHECKING:
-    from newrl.configs import EnvironmentConfig
+    from newrl.core.configs import EnvironmentConfig
     from newrl.core.mdp import MDP
 
 # Physical fields every entity supports, besides its model parameters.

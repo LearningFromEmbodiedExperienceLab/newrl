@@ -25,7 +25,7 @@ import warp as wp
 
 from newrl.mechanisms import Latch
 
-from .config import ActuatorGroup, RobotConfig
+from newrl.core.robots import ActuatorGroup, RobotConfig
 
 
 def _pose(position: tuple[float, float, float], rotation: wp.quat | None = None) -> wp.transform:

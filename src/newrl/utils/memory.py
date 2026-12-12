@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING
 
-from newrl.algos.interfaces import Learner
+from newrl.core.learners import Learner
 
 from collections.abc import Mapping
 from dataclasses import fields, is_dataclass
@@ -13,7 +13,7 @@ import warp as wp
 from tensordict import TensorDictBase, TensorDict
 
 if TYPE_CHECKING:
-    from newrl.env import _EnvironmentCore
+    from newrl.core.env import _EnvironmentCore
 
 _MIB = 1024**2
 

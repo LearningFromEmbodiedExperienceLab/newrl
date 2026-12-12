@@ -3,7 +3,7 @@
 from newrl.assets.objects import TireConfig, TrafficConeConfig
 from newrl.assets.robots import assetx_spot_arm_collision
 from newrl.collision import MujocoCollisionConfig
-from newrl.configs import EnvironmentConfig
+from newrl.core.configs import EnvironmentConfig
 from newrl.core.mdp import History, ObservationGroup, RewardGroup
 from newrl.mdp.actions import CommandedJointPosition
 from newrl.mdp.actions import JointPosition as PositionAction

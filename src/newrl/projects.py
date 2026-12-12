@@ -177,14 +177,14 @@ where = ["src"]
     (package / "__init__.py").write_text(
         '''"""Project presets for the NewRL commands."""
 
-from dataclasses import replace
 from newrl.tasks.locomotion.configs import AnymalLocoFlat
 
 
 def register(store, project):
     store.store(
         f"{project}:AnymalLocoFlat",
-        replace(AnymalLocoFlat(), name=f"{project}-AnymalLocoFlat", num_envs=64),
+        AnymalLocoFlat,
+        factory=True,
         group="task",
     )
 ''',
@@ -201,7 +201,7 @@ Use your machine's package indexes and adjust the source paths in
 ```sh
 uv venv --python 3.13
 uv pip install -e .
-.venv/bin/newrl train task={name}:AnymalLocoFlat algo=ppo
+.venv/bin/newrl train task={name}:AnymalLocoFlat task.num_envs=64 algo=ppo
 ```
 
 Add task and algorithm presets in `src/{name}/` and register them in

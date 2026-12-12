@@ -16,7 +16,7 @@ from tensordict import TensorDict
 from newrl.utils.config import runtime_field
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
+    from newrl.core.scene import Scene
 
 
 @dataclass(frozen=True)

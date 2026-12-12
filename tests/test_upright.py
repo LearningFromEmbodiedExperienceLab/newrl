@@ -6,7 +6,7 @@ from dataclasses import replace
 import torch
 
 from newrl.assets.objects import TireConfig, TrafficConeConfig
-from newrl.env import StatefulEnvironment
+from newrl.core.env import StatefulEnvironment
 from newrl.tasks.manipulation.upright import axis_height, upright_error
 from newrl.tasks.upright import SpotArmConeUpright, SpotArmTireUpright
 from newrl.utils.config import dump, load

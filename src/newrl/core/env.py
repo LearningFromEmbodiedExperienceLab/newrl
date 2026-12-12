@@ -11,14 +11,14 @@ import torch
 import warp as wp
 from tensordict import TensorDict
 
-from .configs import EnvironmentConfig
-from .core.mdp import MDP
-from .scene import Scene
-from .solver_adapters import MujocoSimConfig
-from .collision import MujocoCollisionConfig
-from .utils.nan_guard import NonFiniteError, check_finite, nonfinite_rows
-from .utils.profiling import StageProfiler
-from .utils.symmetry import SymmetryTransform
+from newrl.core.configs import EnvironmentConfig
+from newrl.core.mdp import MDP
+from newrl.core.scene import Scene
+from newrl.solver_adapters import MujocoSimConfig
+from newrl.collision import MujocoCollisionConfig
+from newrl.utils.nan_guard import NonFiniteError, check_finite, nonfinite_rows
+from newrl.utils.profiling import RolloutProfiler, StageProfiler
+from newrl.utils.symmetry import SymmetryTransform
 
 
 def _describe_values(values, prefix: str = "") -> list[str]:
@@ -97,7 +97,8 @@ class _EnvironmentCore:
         self.control = self.model.control()
         self.action_dim = self.scene.actions.dim
         self.control_dt = self.scene.control_dt
-        self.profiler: StageProfiler | None = None
+        self.profiler: StageProfiler | RolloutProfiler | None = None
+        self.rollout_profiler: RolloutProfiler | None = None
         joint_world = wp.to_torch(self.model.joint_world).long()
         self._joint_world = joint_world
         self._dof_world = torch.repeat_interleave(
@@ -157,6 +158,7 @@ class _EnvironmentCore:
         for sensor in self.scene.contact_sensors.values():
             sensor.begin_step()
         actions = self.scene.actions
+        solver_stage = "solver" if self.collision is not None else "solver_including_collision"
         for substep in range(self.config.substeps):
             with self._profile_stage("action_substep") if profile else nullcontext():
                 actions.apply_substep(
@@ -164,14 +166,16 @@ class _EnvironmentCore:
                 )
             # Contact sensors aggregate their readings over every substep.
             sample_contacts = bool(self.scene.contact_sensors)
-            with self._profile_stage("collision") if profile else nullcontext():
+            with self._profile_stage("forces") if profile else nullcontext():
                 state.clear_forces()
-                if self.collision is not None:
+            if self.collision is not None:
+                with self._profile_stage("collision") if profile else nullcontext():
                     self.collision.collide(state, self.contacts)
-            with self._profile_stage("solver") if profile else nullcontext():
+            with self._profile_stage("forces") if profile else nullcontext():
                 for perturbation in self.perturbations.values():
                     perturbation.apply_substep(state)
                 self.scene.apply_mechanisms(state, self.control)
+            with self._profile_stage(solver_stage) if profile else nullcontext():
                 self._solver.step(
                     state,
                     state_next,
@@ -306,7 +310,8 @@ class _EnvironmentCore:
             next_mdp_state, result = self._mdp_transition(physical_state, mdp_state, action)
             transition = self._transition(physical_state, next_mdp_state, result)
         if self.nan_guard:
-            self._check_step(action, transition)
+            with self._profile_stage("step_guard"):
+                self._check_step(action, transition)
         return next_mdp_state, transition
 
     def _write_command(self, command: TensorDict, mdp_state: TensorDict) -> TensorDict:
@@ -355,7 +360,8 @@ class _EnvironmentCore:
                 perturbation.begin_step(self.state)
         self._advance()
         if self.nan_guard:
-            self._check_capacity()
+            with self._profile_stage("capacity_guard"):
+                self._check_capacity()
         self._sample_cameras()
         with self._profile_stage("state_read"):
             physical_state = self.scene.read(self.state, self.observables)

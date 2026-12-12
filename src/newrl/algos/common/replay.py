@@ -19,7 +19,7 @@ from newrl.utils.nan_guard import check_finite
 
 if TYPE_CHECKING:
     from newrl.datasets import LAFAN1Dataset
-    from newrl.env import StatefulEnvironment
+    from newrl.core.env import StatefulEnvironment
 
 
 ARCHIVE_VERSION = 2

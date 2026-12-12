@@ -15,7 +15,7 @@ from newrl.utils.math import quat_from_yaw, quat_mul, quat_rotate_inverse, yaw_q
 from newrl.utils.symmetry import SymmetryTransform
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
+    from newrl.core.scene import Scene
 
 
 def _track(scene: "Scene") -> HikingTrack:

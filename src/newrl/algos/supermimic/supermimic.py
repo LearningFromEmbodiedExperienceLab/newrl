@@ -4,7 +4,7 @@ import copy
 import math
 from time import perf_counter
 from newrl.algos.rollout import EpisodeStats, collect_rollout
-from newrl.algos.interfaces import CollectionStats
+from newrl.core.learners import CollectionStats
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -33,8 +33,8 @@ from .representations import (
 )
 
 if TYPE_CHECKING:
-    from newrl.env import StatefulEnvironment
-    from newrl.configs import EnvironmentConfig
+    from newrl.core.env import StatefulEnvironment
+    from newrl.core.configs import EnvironmentConfig
 
 
 @dataclass

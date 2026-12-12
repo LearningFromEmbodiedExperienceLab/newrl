@@ -6,10 +6,10 @@ from typing import TYPE_CHECKING, Self
 from tensordict import TensorDict
 from torch import Tensor
 
-from .markers import Marker
+from newrl.core.markers import Marker
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
+    from newrl.core.scene import Scene
 
 
 @dataclass(frozen=True)

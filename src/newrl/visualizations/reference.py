@@ -3,12 +3,12 @@
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .markers import RobotGhost
+from newrl.core.markers import RobotGhost
 
 if TYPE_CHECKING:
     from tensordict import TensorDict
     from torch import Tensor
-    from newrl.scene import Scene
+    from newrl.core.scene import Scene
 
 
 @dataclass(frozen=True)

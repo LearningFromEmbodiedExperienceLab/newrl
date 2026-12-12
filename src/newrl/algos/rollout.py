@@ -8,18 +8,19 @@ NaN guard enabled, non-finite policy outputs raise before they can be stepped
 or recorded.
 """
 
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import torch
 
-from newrl.algos.interfaces import TrainingLearner, CollectionStats
+from newrl.core.learners import TrainingLearner, CollectionStats
 from newrl.utils.distributed import reduce_sum, world_size
 from newrl.utils.nan_guard import check_finite
 
 from tensordict import TensorDict
 
 if TYPE_CHECKING:
-    from newrl.env import StatefulEnvironment
+    from newrl.core.env import StatefulEnvironment
 
 
 _ENDING_FIELDS = ("reward", "terminated", "truncated", "done", "termination_terms", "truncation_terms")
@@ -57,29 +58,50 @@ def collect_rollout(
     carry = carry.exclude(*_ENDING_FIELDS)
     collection = CollectionStats(0)
     frames_per_step = carry.numel() * world_size()
+    sampler = getattr(env, "rollout_profiler", None)
     for _ in range(steps):
-        step = policy.act(carry.copy())
+        profile = sampler is not None and sampler.begin_step()
+        with sampler.stage("policy_act") if profile else nullcontext():
+            step = policy.act(carry.copy())
         if env.nan_guard:
-            check_finite(step, "policy output")
-        transition = env.step_(step)
-        policy.record(transition)
+            with sampler.stage("policy_guard") if profile else nullcontext():
+                check_finite(step, "policy output")
+        if profile:
+            previous = env.profiler
+            env.profiler = sampler
+            try:
+                transition = env.step_(step)
+            finally:
+                env.profiler = previous
+        else:
+            transition = env.step_(step)
+        with sampler.stage("record") if profile else nullcontext():
+            policy.record(transition)
         if env.nan_guard:
-            check_finite(transition, "recorded transition")
-        stats.record(transition)
-        collection.frames += frames_per_step
-        if stats.steps == stats.interval:
-            collection.episode_windows.append((collection.frames, stats.finish(env.mdp.rewards)))
-        successor = transition["next"]
-        carry = successor.exclude(*_ENDING_FIELDS)
-        finished = successor["done"].squeeze(-1).nonzero(as_tuple=True)[0]
+            with sampler.stage("record_guard") if profile else nullcontext():
+                check_finite(transition, "recorded transition")
+        with sampler.stage("episode_stats") if profile else nullcontext():
+            stats.record(transition)
+            collection.frames += frames_per_step
+            if stats.steps == stats.interval:
+                collection.episode_windows.append((collection.frames, stats.finish(env.mdp.rewards)))
+        with sampler.stage("carry") if profile else nullcontext():
+            successor = transition["next"]
+            carry = successor.exclude(*_ENDING_FIELDS)
+        with sampler.stage("reset_selection") if profile else nullcontext():
+            finished = successor["done"].squeeze(-1).nonzero(as_tuple=True)[0]
         if finished.numel():
-            reset = learner_reset(policy, env.reset(finished))
-            carry = carry.clone()
-            for key in carry.keys():
-                if key in reset:
-                    carry[key][finished] = reset[key][finished]
-                else:
-                    carry[key][finished] = 0
+            with sampler.stage("reset") if profile else nullcontext():
+                reset = learner_reset(policy, env.reset(finished))
+            with sampler.stage("carry") if profile else nullcontext():
+                carry = carry.clone()
+                for key in carry.keys():
+                    if key in reset:
+                        carry[key][finished] = reset[key][finished]
+                    else:
+                        carry[key][finished] = 0
+        if profile:
+            sampler.end_step()
     return carry, collection
 
 

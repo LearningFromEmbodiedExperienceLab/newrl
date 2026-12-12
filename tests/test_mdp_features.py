@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import torch
 from tensordict import TensorDict
 
-from newrl.scene import RobotEntity
+from newrl.core.scene import RobotEntity
 from newrl.core.mdp import MDP, ObservationGroup, RewardGroup
 from newrl.mdp.metrics import BodyContactCount
 from newrl.mdp.episode_ends import HeightTermination, TiltTermination, Timeout

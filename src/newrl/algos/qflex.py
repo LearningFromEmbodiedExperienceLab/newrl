@@ -46,7 +46,7 @@ from newrl.algos.common.optimizer import build_optimizer
 from newrl.algos.common.policy_evaluation import (
     CRITIC_AGGREGATIONS, CriticAggregation, aggregate_critics, n_step_return,
 )
-from newrl.algos.interfaces import CollectionStats
+from newrl.core.learners import CollectionStats
 from newrl.algos.rollout import EpisodeStats, collect_rollout
 from newrl.algos.common.replay import ReplayBuffer, compact_observations, sample_replay_mix
 from newrl.algos.common.support import ValueSupport
@@ -54,7 +54,7 @@ from newrl.utils.config import cs
 from newrl.utils.distributed import average_gradients
 
 if TYPE_CHECKING:
-    from newrl.env import StatefulEnvironment
+    from newrl.core.env import StatefulEnvironment
 
 
 @dataclass

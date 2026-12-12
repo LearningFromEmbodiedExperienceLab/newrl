@@ -4,11 +4,11 @@ from dataclasses import dataclass, field, replace
 
 import torch
 
-from newrl.algos.interfaces import LearnerConfig
+from newrl.core.learners import LearnerConfig
 from newrl.commands import with_used_observations
-from newrl.configs import EnvironmentConfig
+from newrl.core.configs import EnvironmentConfig
 import newrl.tasks.presets  # Register built-in task presets.
-from newrl.env import StatefulEnvironment
+from newrl.core.env import StatefulEnvironment
 from newrl.tasks.hiking.mdp import HikingMDP
 from newrl.sensors.contact import ContactSensorConfig
 from newrl.utils.config import load

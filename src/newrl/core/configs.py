@@ -5,14 +5,15 @@ from dataclasses import dataclass, field
 
 import newton
 
-from .assets.objects import ObjectConfig, ObjectVariants
-from .assets.robots import RobotConfig
-from .collision import CollisionConfig, NewtonCollisionConfig
-from .core.mdp import MDP
-from .randomization import DomainRandomizationConfig
-from .sensors import SensorConfig
-from .solver_adapters import MujocoSimConfig, SteelSimConfig
-from .terrains import PlaneTerrainConfig, TerrainConfig
+from newrl.core.objects import ObjectConfig, ObjectVariants
+from newrl.core.robots import RobotConfig
+from newrl.collision import CollisionConfig, NewtonCollisionConfig
+from newrl.core.mdp import MDP
+from newrl.randomization import DomainRandomizationConfig
+from newrl.core.sensors import SensorConfig
+from newrl.solver_adapters import MujocoSimConfig, SteelSimConfig
+from newrl.terrains import PlaneTerrainConfig
+from newrl.core.terrain import TerrainConfig
 
 
 @dataclass
@@ -23,7 +24,7 @@ class EnvironmentConfig:
     substeps: int = 4
     solver: MujocoSimConfig | SteelSimConfig = field(default_factory=MujocoSimConfig)
     graph_capture: bool = True
-    compile_mdp: bool = False
+    compile_mdp: bool = True
     deterministic: bool = False
     terrain: TerrainConfig | str | Callable[[newton.ModelBuilder], None] = field(
         default_factory=PlaneTerrainConfig

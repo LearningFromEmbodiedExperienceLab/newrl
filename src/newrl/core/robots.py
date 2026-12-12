@@ -42,7 +42,7 @@ import warp as wp
 from newton._src.core.types import vec5
 from newton._src.solvers.mujoco.constants import SOLREF_MODE_RAW
 
-from newrl.mechanisms import MechanismConfig
+from newrl.core.mechanisms import MechanismConfig
 from newrl.utils.string import resolve_scene_names
 
 

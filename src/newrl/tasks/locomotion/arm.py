@@ -19,7 +19,7 @@ from newrl.utils.config import runtime_field
 from newrl.utils.symmetry import SymmetryTransform
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
+    from newrl.core.scene import Scene
 
 
 @dataclass

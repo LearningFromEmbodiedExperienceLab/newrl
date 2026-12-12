@@ -47,9 +47,12 @@ def nonfinite_rows(data: TensorDict) -> dict[str, torch.Tensor | None]:
     }
     if not leaves:
         return {}
-    flags = torch.stack([~torch.isfinite(value).all() for value in leaves.values()])
-    if not bool(flags.any()):
-        return {}
+    values = list(leaves.values())
+    if len(values) > 1 and values[0].is_cuda:
+        norms = torch._foreach_norm(values, 2)
+        if bool(torch.isfinite(torch.stack(norms)).all()):
+            return {}
+    flags = torch.stack([~torch.isfinite(value).all() for value in values])
     found = {}
     for (key, value), bad in zip(leaves.items(), flags.tolist(), strict=True):
         if bad:

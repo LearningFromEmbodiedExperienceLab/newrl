@@ -11,7 +11,7 @@ from tensordict import TensorDict
 from newrl.utils.config import runtime_field
 
 if TYPE_CHECKING:
-    from newrl.scene import Entity, Scene
+    from newrl.core.scene import Entity, Scene
 
 
 def weighted_range(weight: float, maximum: float = inf) -> tuple[float, float]:

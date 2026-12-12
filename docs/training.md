@@ -47,6 +47,40 @@ statistics, and the update, excluding W&B logging and checkpoint saves.
 Off-policy learners also log `performance/replay_mib` on every iteration: the
 GPU memory held by the online replay buffer and any GPU-resident prior archive.
 
+### Rollout timing
+
+Overall rollout and update timing is always on. With physics graph capture,
+rank zero also samples 16 control steps every 500 steps, starting after learner
+warmup and 32 settling steps. Set `rollout_profile_interval=0` to disable
+sampling. Eager simulation defaults to off; set `rollout_profile_interval=500`
+to opt in. Change `rollout_profile_steps=16` to adjust the sample length.
+
+W&B plots `timing/*_ms` (milliseconds per batched control step) and
+`timing_share/*` (percent of sampled rollout time) against `env_frames`.
+CUDA events span policy action selection through carry preparation, including
+stream idle time while waiting for the host. These are not kernel utilization
+figures. Events are reused and read after the existing rollout synchronization.
+Samples accumulate across collections and are reported at the update boundary.
+The full rollout wall timer also includes work outside the control loop.
+
+- `policy_act` includes policy input processing and sampling. PPO's successor
+  critic evaluation is part of `record`.
+- `physics_graph` includes all captured substeps, including collision, solver,
+  actuation, applied forces and contact sensing. In eager mode, external
+  detectors expose `collision` and `solver` separately. Native MuJoCo reports
+  `solver_including_collision` because detection runs inside the solver.
+  Eager timings cannot be used to partition a graph measurement.
+- `mdp` covers the MDP transition and output assembly. Environment transitions
+  use `torch.compile` by default; set `task.compile_mdp=false` for eager mode.
+  This is independent of physics graph capture and policy compilation.
+- `policy_guard`, `step_guard` and `record_guard` check policy outputs, environment
+  inputs and outputs, and recorded transitions for non-finite values.
+  `capacity_guard` checks for dropped constraints.
+- `reset_selection` finds finished worlds. `reset` resets the simulator, MDP and
+  learner carry for them. `carry` prepares the next decision and copies reset
+  rows. Rare resets and periodic sensors can skew short windows. `other` is
+  the residual time between measured regions.
+
 In the Performance section, you can overlay `rollout_ms` and `update_ms`
 in one panel. Use separate panels for the `*_peak_allocated_mib` series
 (PyTorch allocator peaks) and the `*_device_used_mib` series (whole-device
@@ -495,7 +529,7 @@ and `algo.capture_policy_critic_update=false`. `algo.compile_world_model=false`
 disables model compilation; `algo.amp=none` selects FP32 throughout.
 The CPU path uses eager FP32 computation without capture.
 
-G1 tracking enables `task.compile_mdp=true` for real environment transitions.
+Real environment transitions use `task.compile_mdp=true` by default.
 SuperMimic uses `algo.compile_mdp=true` to compile transitions for its filtered
 imagination MDP on CUDA. Each owner keeps its compiled callable separately
 from the MDP's eager `step` method. Set either option to `false` for eager
@@ -526,7 +560,7 @@ SuperMimic's representation interfaces are available from
 from newrl.algos.supermimic import SuperMimicConfig
 from dataclasses import replace
 from newrl.tasks.motion_tracking.configs import G1LAFAN1Tracking
-from newrl.env import StatefulEnvironment
+from newrl.core.env import StatefulEnvironment
 
 algo = SuperMimicConfig()
 env = StatefulEnvironment(algo.prepare_task(replace(G1LAFAN1Tracking(), num_envs=4)))

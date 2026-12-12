@@ -13,10 +13,10 @@ import warp as wp
 
 from newrl.core.mdp import Perturbation, PerturbationConfig
 from newrl.utils.math import quat_rotate, yaw_quat
-from newrl.visualizations.markers import Marker
+from newrl.core.markers import Marker
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
+    from newrl.core.scene import Scene
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -81,9 +81,12 @@ class RandomForcePulse(PerturbationConfig):
             if (inward.norm(dim=-1) <= 1e-6).any():
                 raise ValueError("Force pulse points need a horizontal offset from the link COM")
             angles = torch.atan2(inward[..., 1], inward[..., 0])
-        return _ForcePulse(
+        pulse = _ForcePulse(
             self, name, body_ids, nominal_mass, scene.control_dt, points, angles, model.body_com,
         )
+        if body_ids.is_cuda and scene.config.compile_mdp:
+            pulse._advance = torch.compile(pulse._advance, fullgraph=True, dynamic=False, isolate_recompiles=True)
+        return pulse
 
 
 def _collision_contact_points(model: newton.Model, body: int) -> torch.Tensor:
@@ -172,6 +175,9 @@ class _ForcePulse(Perturbation):
 
     @override
     def begin_step(self, state: newton.State) -> None:
+        self._advance(wp.to_torch(state.body_q))
+
+    def _advance(self, body_q: torch.Tensor) -> None:
         active = self._remaining > 0
         start = ~active & (self._wait == 0)
         rng, duration = self._uniform(self._rng)
@@ -198,7 +204,7 @@ class _ForcePulse(Perturbation):
         low, high = self.config.acceleration
         magnitude = (low + (high - low) * strength) * self._mass[:, None]
         local_direction = torch.cat((angle.cos(), angle.sin(), torch.zeros_like(angle)), dim=-1)
-        rotation = wp.to_torch(state.body_q)[self._body_ids, 3:]
+        rotation = body_q[self._body_ids, 3:]
         force = magnitude * quat_rotate(yaw_quat(rotation), local_direction)
         self._force.copy_(torch.where(start, force, torch.where(active, self._force, 0.0)))
         self._point.copy_(torch.where(start, point, torch.where(active, self._point, 0.0)))

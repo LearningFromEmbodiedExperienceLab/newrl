@@ -4,12 +4,12 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from newrl.algos.interfaces import LearnerConfig
+from newrl.core.learners import LearnerConfig
 from newrl.utils.config import load
 from newrl.utils.wandb import CHECKPOINT_CACHE_DIR, resolve_checkpoint
 
 if TYPE_CHECKING:
-    from newrl.env import StatefulEnvironment
+    from newrl.core.env import StatefulEnvironment
 
 
 def load_controller(checkpoint: str, env: "StatefulEnvironment") -> torch.nn.Module:

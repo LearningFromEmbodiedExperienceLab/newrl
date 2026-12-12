@@ -19,7 +19,7 @@ from newrl.core.mdp.actions import (
 )
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
+    from newrl.core.scene import Scene
 
 JointValues = float | dict[str, float]
 

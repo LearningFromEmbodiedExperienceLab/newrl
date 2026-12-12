@@ -12,8 +12,8 @@ from newrl.datasets import LAFAN1Dataset
 from newrl.utils.math import quat_rotate
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
-    from newrl.visualizations.task import TaskVisualization
+    from newrl.core.scene import Scene
+    from newrl.core.visualization import TaskVisualization
 
 
 @dataclass

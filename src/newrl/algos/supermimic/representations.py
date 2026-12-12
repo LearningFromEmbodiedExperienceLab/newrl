@@ -14,7 +14,7 @@ from newrl.utils.config import cs
 from newrl.utils.math import normalize, quat_conjugate, quat_mul, quat_rotate, quat_rotate_inverse, quat_to_6d
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
+    from newrl.core.scene import Scene
 
 
 # Per-body width of each predictable contact sensor field.

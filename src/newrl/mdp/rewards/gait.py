@@ -15,7 +15,7 @@ from ..observations import BodyHeight, BodyLinearVelocity
 from .common import weighted_range
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
+    from newrl.core.scene import Scene
 
 
 def _yaw(quat: torch.Tensor) -> torch.Tensor:

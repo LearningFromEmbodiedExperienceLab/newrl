@@ -24,6 +24,8 @@ class WandbLoggingTests(unittest.TestCase):
                 {
                     "env_frames": 128,
                     "train/return": 2.5,
+                    "timing/mdp_ms": 0.5,
+                    "timing_share/mdp": 10.0,
                     "train/reward_terms/task/tracking": 0.6,
                     "actor/kl": 0.01,
                     "performance/rollout_time": 0.02,
@@ -40,6 +42,8 @@ class WandbLoggingTests(unittest.TestCase):
                     "iteration": 1,
                     "env_frames": 128,
                     "learning/return": 2.5,
+                    "timing/mdp_ms": 0.5,
+                    "timing_share/mdp": 10.0,
                     "diagnostics/reward_terms/task/tracking": 0.6,
                     "diagnostics/actor/kl": 0.01,
                     "performance/rollout_ms": 20,

@@ -2,7 +2,7 @@
 
 from newrl.assets.robots import newton_anymal_c
 from newrl.collision import NewrlCollisionConfig
-from newrl.configs import EnvironmentConfig
+from newrl.core.configs import EnvironmentConfig
 from newrl.core.mdp import History, ObservationGroup, RewardGroup
 from newrl.mdp.actions import JointPosition
 from newrl.mdp.episode_ends import TiltTermination, Timeout

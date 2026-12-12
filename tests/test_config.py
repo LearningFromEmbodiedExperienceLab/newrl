@@ -11,11 +11,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from newrl.algos.interfaces import TrainingConfig
+from newrl.core.learners import TrainingConfig
 from newrl.commands import train as _module
 from newrl.commands.train import TrainConfig
-from newrl.configs import EnvironmentConfig
-from newrl.env import StatefulEnvironment
+from newrl.core.configs import EnvironmentConfig
+from newrl.core.env import StatefulEnvironment
 from newrl.assets.robots import newton_anymal_c
 from newrl.solver_adapters import MujocoSimConfig, SteelSimConfig
 from newrl.utils.config import cs, load_config, main, save_config
@@ -37,7 +37,7 @@ class _Holder:
 
 class ConfigTests(unittest.TestCase):
     def test_term_group_config_preserves_order_and_named_overrides(self):
-        from newrl.configs import EnvironmentConfig
+        from newrl.core.configs import EnvironmentConfig
         from newrl.core.mdp import MDP, ObservationGroup, RewardGroup
         from newrl.mdp.observations import PreviousAction
         from newrl.mdp.rewards import ActionRate, Survival
@@ -271,7 +271,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.algo.actor_hidden, (32, 32))
         self.assertIsInstance(cfg.task, EnvironmentConfig)
         self.assertEqual(cfg.task.num_envs, 64)
-        self.assertIn("newrl.configs.EnvironmentConfig", saved)
+        self.assertIn("newrl.core.configs.EnvironmentConfig", saved)
         self.assertIn("newrl.algos.ppo.PPOConfig", saved)
 
     def test_missing_group_fails_before_the_function(self):

@@ -6,7 +6,7 @@ from dataclasses import replace
 import torch
 from tensordict import TensorDict
 
-from newrl.env import StatefulEnvironment, StatelessEnvironment
+from newrl.core.env import StatefulEnvironment, StatelessEnvironment
 from newrl.mdp.episode_ends import Timeout
 from newrl.tasks.locomotion.configs import SpotArmLoco
 

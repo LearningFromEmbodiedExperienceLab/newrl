@@ -1,7 +1,7 @@
 """Give a Spot task its onboard cameras."""
 
 from newrl.assets.robots import spot_cameras
-from newrl.configs import EnvironmentConfig
+from newrl.core.configs import EnvironmentConfig
 from newrl.core.mdp import ObservationGroup
 from newrl.mdp.observations import DepthCameraObservation, RGBCameraObservation
 

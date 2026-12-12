@@ -20,7 +20,7 @@ from newrl.tasks.motion_tracking.mdp import MotionTrackingMDP
 from newrl.tasks.motion_tracking.terms import ReferenceMotion
 from newrl.mdp.rewards import ActionRate
 from newrl.tasks.motion_tracking.terms import TrackBodyMotion
-from newrl.scene import RobotEntity
+from newrl.core.scene import RobotEntity
 from newrl.utils.math import quat_rotate
 
 

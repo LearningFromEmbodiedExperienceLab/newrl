@@ -13,15 +13,16 @@ import torch
 import torch.distributed as dist
 from tensordict import TensorDict
 
-from newrl.algos.interfaces import CollectionStats, TrainingConfig, Learner
+from newrl.core.learners import CollectionStats, TrainingConfig, Learner
 from newrl.algos.rollout import learner_reset
 from newrl.commands import with_used_observations
-from newrl.configs import EnvironmentConfig
+from newrl.core.configs import EnvironmentConfig
 import newrl.tasks.presets  # Register built-in task presets.
-from newrl.env import StatefulEnvironment
+from newrl.core.env import StatefulEnvironment
 from newrl.projects import load_projects
 from newrl.utils.config import dump, main
 from newrl.utils.logging import RunLogger, WandbConfig
+from newrl.utils.profiling import RolloutProfiler
 from newrl.utils.nan_guard import check_metrics_finite, check_module_finite
 from newrl.utils.status import StatusBoard, format_count, format_rate, gpu_memory_row, quiet_simulator_logs
 from newrl.utils.memory import CudaMemoryProfiler, replay_bytes, write_memory_chart
@@ -39,6 +40,8 @@ class TrainConfig:
     logger: WandbConfig = field(default_factory=WandbConfig)
     checkpoint_interval: int = 250
     episode_log_interval: int = 500
+    rollout_profile_interval: int | None = None
+    rollout_profile_steps: int = 16
     compile_policy: bool = True
     memory_profile_iters: int = 5
     memory_profile_warmup: int = 2
@@ -47,6 +50,13 @@ class TrainConfig:
     status: bool = True
 
     def __post_init__(self) -> None:
+        interval = self.rollout_profile_interval
+        if interval is not None and (type(interval) is not int or interval < 0):
+            raise ValueError("rollout_profile_interval must be a nonnegative integer")
+        if type(self.rollout_profile_steps) is not int or self.rollout_profile_steps < 1:
+            raise ValueError("rollout_profile_steps must be a positive integer")
+        if interval and self.rollout_profile_steps > interval:
+            raise ValueError("rollout_profile_steps cannot exceed rollout_profile_interval")
         if type(self.episode_log_interval) is not int or self.episode_log_interval < 1:
             raise ValueError("episode_log_interval must be a positive integer")
         if self.checkpoint_interval < 0:
@@ -189,6 +199,8 @@ def _train(cfg: TrainConfig) -> None:
     if prepare_task is not None:
         # Retain the prepared task in logger/checkpoint config as well as the env.
         cfg = replace(cfg, task=prepare_task(cfg.task))
+    if cfg.rollout_profile_interval is None:
+        cfg = replace(cfg, rollout_profile_interval=500 if cfg.task.graph_capture else 0)
     checkpoint_dir = (
         _task_output_dir(cfg.task.name) / "checkpoints" / run_id
         if cfg.checkpoint_interval
@@ -268,6 +280,10 @@ def _train(cfg: TrainConfig) -> None:
             carry, stats = warmup(env, carry)
             report_collection(stats, 0)
 
+        sampler = None
+        if primary and cfg.rollout_profile_interval and env.device.type == "cuda":
+            sampler = RolloutProfiler(env.device, cfg.rollout_profile_interval, cfg.rollout_profile_steps)
+            env.rollout_profiler = sampler
         loop_start = perf_counter()
         for iteration in range(cfg.iterations):
             sample_memory = profiler is not None and (
@@ -305,6 +321,8 @@ def _train(cfg: TrainConfig) -> None:
                 (rollout_time, training_end - training_start, training_end - iteration_start), env.device
             )
             rollout_frames = stats.frames
+            if sampler is not None:
+                metrics.update(sampler.read())
             report_collection(stats, iteration)
             if (replay := replay_bytes(policy)) is not None:
                 metrics["performance/replay_mib"] = replay / 2**20

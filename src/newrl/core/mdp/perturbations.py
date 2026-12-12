@@ -7,10 +7,10 @@ from typing import TYPE_CHECKING
 import newton
 import torch
 
-from newrl.visualizations.markers import Marker
+from newrl.core.markers import Marker
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
+    from newrl.core.scene import Scene
 
 
 class PerturbationConfig(ABC):

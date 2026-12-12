@@ -15,7 +15,7 @@ from .terrain_collision import CACHE_SKIN, MAX_CACHED_FACES, HybridTerrainCollis
 from .utils.config import cs
 
 if TYPE_CHECKING:
-    from .scene import Scene
+    from newrl.core.scene import Scene
 
 
 @dataclass(frozen=True)

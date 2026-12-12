@@ -82,7 +82,7 @@ a partial reset.
   simulator checkpoint for branching or replay. A partial stateless reset
   requires both prior checkpoints and `env_ids`.
 - Keep both APIs on the shared transition implementation in
-  [env.py](src/newrl/env.py). Preserve ordering between Torch and Warp when
+  [env.py](src/newrl/core/env.py). Preserve ordering between Torch and Warp when
   using shared GPU buffers. CUDA graph capture is opt-in and covers the
   physics loop. Preserve both starting-buffer cases for odd substep counts.
 
@@ -182,6 +182,9 @@ next/
 
 ## Scene, terrain, and task
 
+- Keep environment, scene, learner, asset, sensor, mechanism, solver, terrain,
+  and visualization contracts in `newrl.core`. Put concrete implementations
+  in their domain packages and register presets outside core.
 - Keep MDP contracts and lifecycle machinery in `newrl.core.mdp`, reusable
   components in `newrl.mdp`, and task-specific MDPs and terms in `newrl.tasks`.
   Import `newrl.tasks.presets` to register the built-in task factories.
@@ -200,7 +203,7 @@ next/
   `history=K`, e.g. `task=G1LocoFlat(history=4)`. K=1 preserves single-frame
   terms; larger K wraps existing joint-position/velocity observations only.
 - Define task presets in [tasks](src/newrl/tasks), environment configuration in
-  [configs.py](src/newrl/configs.py), robot
+  [configs.py](src/newrl/core/configs.py), robot
   asset and actuator settings in [robot families](src/newrl/assets/robots/), and
   terrain geometry in [terrains](src/newrl/terrains). The scene builds
   a template world and replicates it with Newton.

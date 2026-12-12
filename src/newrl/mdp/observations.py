@@ -14,7 +14,7 @@ from newrl.utils.symmetry import SymmetryTransform
 from .anchor import vectors_to_anchor
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
+    from newrl.core.scene import Scene
 
 
 _POLAR_SIGNS = (1, -1, 1)

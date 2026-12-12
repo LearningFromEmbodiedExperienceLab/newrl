@@ -1,8 +1,6 @@
 """Terrain configuration and geometry builders."""
 
 from .core import (
-    TERRAIN_CONTACT_DAMPING,
-    TERRAIN_CONTACT_STIFFNESS,
     BorderConfig,
     FlatMeshTerrainConfig,
     GeneratedTerrainConfig,
@@ -10,11 +8,7 @@ from .core import (
     PlaneTerrainConfig,
     ReconstructedTerrainConfig,
     ScalarOrRange,
-    SpawnLocations,
-    Terrain,
-    TerrainConfig,
     TerrainMesh,
-    TerrainTile,
     flat_ground_mesh,
     lerp_param,
     merge_meshes,
@@ -26,8 +20,6 @@ from .hiking import HikingTrackTerrainConfig
 from .primitives import BoxFlat, BoxGrid, BoxSpread, BoxStairs, BoxSteppingStones
 
 __all__ = [
-    "TERRAIN_CONTACT_DAMPING",
-    "TERRAIN_CONTACT_STIFFNESS",
     "BorderConfig",
     "BoxFlat",
     "BoxGrid",
@@ -44,11 +36,7 @@ __all__ = [
     "PlaneTerrainConfig",
     "ReconstructedTerrainConfig",
     "ScalarOrRange",
-    "SpawnLocations",
-    "Terrain",
-    "TerrainConfig",
     "TerrainMesh",
-    "TerrainTile",
     "flat_ground_mesh",
     "lerp_param",
     "merge_meshes",

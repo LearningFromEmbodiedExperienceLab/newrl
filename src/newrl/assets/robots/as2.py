@@ -15,7 +15,7 @@ from assetx import (
 from newrl.utils.symmetry import mirrored
 
 from ..cooking import cooked_robot, cooked_usd, robot_model_dir
-from .config import ActuatorGroup, RobotConfig, legged_foot_contact
+from newrl.core.robots import ActuatorGroup, RobotConfig, legged_foot_contact
 
 
 UNITREE_AS2 = (

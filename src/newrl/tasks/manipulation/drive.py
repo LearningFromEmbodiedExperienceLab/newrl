@@ -13,7 +13,7 @@ from newrl.utils.config import runtime_field
 from .external_command import ExternalCommandMDP
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
+    from newrl.core.scene import Scene
 
 
 def target_offset(

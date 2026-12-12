@@ -9,7 +9,7 @@ from newrl.utils.config import runtime_field
 from .observations import BodyHeight
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
+    from newrl.core.scene import Scene
 
 
 @dataclass(frozen=True)

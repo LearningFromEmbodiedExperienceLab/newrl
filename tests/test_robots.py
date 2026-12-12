@@ -12,10 +12,17 @@ from newrl.tasks.locomotion.configs import G1LocoFlat
 from newrl.tasks.locomotion.configs import SpotLocoFlat
 from newrl.tasks.motion_tracking.configs import G1LAFAN1Tracking
 from newrl.core.mdp import ActionLayout
+from newrl.core.robots import ActuatorGroup, RobotConfig, scalar_joints
 from newrl.assets.robots import (
-    ActuatorGroup, RobotConfig, assetx_as2, assetx_as2w, assetx_as2w_sphere,
-    assetx_g1, assetx_m20s, assetx_spot, assetx_spot_arm, assetx_spot_arm_collision,
-    newton_anymal_c, scalar_joints,
+    assetx_as2,
+    assetx_as2w,
+    assetx_as2w_sphere,
+    assetx_g1,
+    assetx_m20s,
+    assetx_spot,
+    assetx_spot_arm,
+    assetx_spot_arm_collision,
+    newton_anymal_c,
 )
 from newrl.utils.string import resolve_scene_names
 from newrl.utils.symmetry import SymmetryTransform

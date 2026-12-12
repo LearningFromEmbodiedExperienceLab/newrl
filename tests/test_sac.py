@@ -20,7 +20,7 @@ from newrl.algos.common.policy_evaluation import n_step_return
 from newrl.algos.common.modules import hold_out_net, std_ceiling_penalty
 from newrl.algos.common.optimizer import MuonAdamW
 from newrl.tasks.locomotion.configs import AS2WLocoFlat
-from newrl.env import StatefulEnvironment
+from newrl.core.env import StatefulEnvironment
 from newrl.algos.common.replay import ARCHIVE_VERSION, ReplayBuffer, sample_replay_mix
 
 

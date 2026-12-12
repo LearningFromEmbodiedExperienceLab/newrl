@@ -11,10 +11,10 @@ import warp as wp
 from newton.sensors import SensorCamera
 from tensordict import TensorDict
 
-from .base import Sensor, SensorConfig
+from newrl.core.sensors import Sensor, SensorConfig
 
 if TYPE_CHECKING:
-    from newrl.scene import Entity, Scene
+    from newrl.core.scene import Entity, Scene
 
 _MIN_FP16_DEPTH = wp.constant(2.0 ** -24)
 

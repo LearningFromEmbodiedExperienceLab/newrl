@@ -11,8 +11,8 @@ from newrl.core.mdp import MDP
 from newrl.utils.math import quat_from_yaw, quat_mul, wrap_to_pi
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
-    from newrl.visualizations.task import TaskVisualization
+    from newrl.core.scene import Scene
+    from newrl.core.visualization import TaskVisualization
 
 
 @dataclass
@@ -34,6 +34,7 @@ class VelocityMDP(MDP):
     root_yaw_noise: float = 0.15
     _nominal_pose: TensorDict | None = field(default=None, init=False, repr=False)
     _spawn_locations: torch.Tensor | None = field(default=None, init=False, repr=False)
+    _pose_multipliers: torch.Tensor = field(init=False, repr=False, compare=False)
     _root_body_index: int | None = field(default=None, init=False, repr=False)
     _joint_limits: tuple[torch.Tensor, torch.Tensor] | None = field(
         default=None, init=False, repr=False
@@ -70,6 +71,10 @@ class VelocityMDP(MDP):
             device=robot.joint_q_indices.device,
         )
         bound._spawn_locations = scene.spawn_locations
+        bound._pose_multipliers = torch.tensor(
+            [pow(48271, draw, 2147483647) for draw in range(1, 4 + robot.default_position.shape[-1])],
+            device=robot.joint_q_indices.device, dtype=torch.long,
+        )
         bound._joint_limits = (
             wp.to_torch(scene.model.joint_limit_lower)[robot.joint_qd_indices],
             wp.to_torch(scene.model.joint_limit_upper)[robot.joint_qd_indices],
@@ -139,7 +144,9 @@ class VelocityMDP(MDP):
         selected[ids] = True
         self._sample_command(next_mdp_state, selected, reset=True)
 
-        pose = self._nominal_pose[ids].clone()
+        pose = self._nominal_pose[ids]
+        if isinstance(ids, slice):
+            pose = pose.clone()
         root, joints = pose["root_pose"], pose["joint_pos"]
         rng = next_mdp_state["reset_rng"][ids]
         if self._spawn_locations is not None and len(self._spawn_locations):
@@ -148,8 +155,9 @@ class VelocityMDP(MDP):
             anchor = self._spawn_locations[index]
             root[:, :3] += anchor
             next_mdp_state["spawn_height"][ids] = anchor[:, 2:3]
-        noise, rng = self._uniform(rng, 3 + joints.shape[-1], joints.dtype)
-        next_mdp_state["reset_rng"][ids] = rng
+        draws = (rng * self._pose_multipliers) % 2147483647
+        noise = (draws >> 7).to(joints.dtype) * (1.0 / (1 << 24))
+        next_mdp_state["reset_rng"][ids] = draws[:, -1:]
         noise = 2 * noise - 1
         root[:, :2] += self.root_xy_noise * noise[:, :2]
         yaw = self.root_yaw_noise * noise[:, 2]
@@ -232,7 +240,6 @@ class VelocityMDP(MDP):
         dtype: torch.dtype,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Park–Miller with one explicit RNG state per world.
-        # TODO: is there a more efficient way to do this?
         samples = []
         for _ in range(count):
             rng = (rng * 48271) % 2147483647

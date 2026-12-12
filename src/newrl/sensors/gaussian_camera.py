@@ -13,12 +13,12 @@ from tensordict import TensorDict
 
 from newrl.utils.gaussian_scene import resolve_gaussian_scene
 
-from .base import SensorConfig
+from newrl.core.sensors import SensorConfig
 from .camera import FrameCamera, camera_refresh_mask
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
-    from newrl.scene import Entity
+    from newrl.core.scene import Scene
+    from newrl.core.scene import Entity
 
 
 @dataclass(frozen=True)

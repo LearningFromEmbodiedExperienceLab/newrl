@@ -14,7 +14,7 @@ from tensordict import TensorDict
 from newrl.assets.objects import SphereConfig
 from newrl.commands.train import TrainConfig
 from newrl.tasks.hiking.configs import AnymalHikingTrack
-from newrl.env import StatefulEnvironment, StatelessEnvironment
+from newrl.core.env import StatefulEnvironment, StatelessEnvironment
 from newrl.terrains import HikingTrackTerrainConfig, merge_meshes
 from newrl.utils.config import dump, load, resolve
 from tests.helpers import assert_sensor_refresh_cycle, zero_action

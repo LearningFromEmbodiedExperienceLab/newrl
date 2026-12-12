@@ -10,12 +10,13 @@ from typing import TYPE_CHECKING
 
 import newton
 
-from newrl.terrains import PlaneTerrainConfig, Terrain
+from newrl.terrains import PlaneTerrainConfig
+from newrl.core.terrain import Terrain
 from newrl.utils.config import cs
 
 if TYPE_CHECKING:
     from .browser import BrowserViewer
-    from newrl.env import StatefulEnvironment
+    from newrl.core.env import StatefulEnvironment
     from .timeline import Timeline
 
 

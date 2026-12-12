@@ -15,7 +15,7 @@ import warp as wp
 
 from newrl.tasks.locomotion.configs import AS2WLocoFlat
 from newrl.tasks.locomotion.configs import M20SLocoFlat
-from newrl.env import StatefulEnvironment
+from newrl.core.env import StatefulEnvironment
 from newrl.terrains import GeneratedTerrainConfig, HfPyramidSlope
 from newrl.utils.math import quat_mul, quat_rotate, quat_rotate_inverse
 

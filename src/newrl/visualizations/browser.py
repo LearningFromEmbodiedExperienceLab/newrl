@@ -25,7 +25,7 @@ from newton._src.viewer.utils import prepare_viewer_texture
 from newrl.sensors import Camera, GaussianCamera
 from newrl.utils.gaussian_scene import resolve_gaussian_scene
 from .camera_preview import CameraPreviews
-from .markers import Marker, Pose, RobotGhost, check_pose
+from newrl.core.markers import Marker, Pose, RobotGhost, check_pose
 
 if TYPE_CHECKING:
     from torch import Tensor

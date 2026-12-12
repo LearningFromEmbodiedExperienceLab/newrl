@@ -11,11 +11,11 @@ from tensordict import TensorDict
 
 from newrl.utils.string import resolve_scene_names
 
-from .base import Sensor, SensorConfig
+from newrl.core.sensors import Sensor, SensorConfig
 
 if TYPE_CHECKING:
-    from newrl.scene import Entity, Scene
-    from newrl.visualizations.task import TaskVisualization
+    from newrl.core.scene import Entity, Scene
+    from newrl.core.visualization import TaskVisualization
 
 
 

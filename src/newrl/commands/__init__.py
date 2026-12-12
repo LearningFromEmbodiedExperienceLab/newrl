@@ -6,8 +6,8 @@ from typing import TYPE_CHECKING
 from dataclasses import replace
 
 if TYPE_CHECKING:
-    from newrl.algos.interfaces import LearnerConfig
-    from newrl.configs import EnvironmentConfig
+    from newrl.core.learners import LearnerConfig
+    from newrl.core.configs import EnvironmentConfig
 
 
 def with_used_observations(

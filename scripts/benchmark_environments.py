@@ -14,9 +14,9 @@ import torch
 from benchmark_metadata import collect_metadata
 from tensordict import TensorDict
 
-from newrl.terrains import TERRAIN_CONTACT_DAMPING, TERRAIN_CONTACT_STIFFNESS
+from newrl.core.terrain import TERRAIN_CONTACT_DAMPING, TERRAIN_CONTACT_STIFFNESS
 from newrl.tasks.locomotion.configs import AnymalLocoFlat
-from newrl.env import StatefulEnvironment, StatelessEnvironment
+from newrl.core.env import StatefulEnvironment, StatelessEnvironment
 from newrl.solver_adapters import MujocoSimConfig, SteelSimConfig
 from newrl.utils.profiling import StageProfiler
 

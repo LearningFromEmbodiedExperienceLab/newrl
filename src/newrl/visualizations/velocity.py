@@ -5,10 +5,10 @@ from dataclasses import dataclass, replace
 import torch
 from tensordict import TensorDict
 
-from newrl.scene import Scene
+from newrl.core.scene import Scene
 from newrl.utils.math import quat_rotate, yaw_quat
 
-from .markers import Marker
+from newrl.core.markers import Marker
 
 
 @dataclass(frozen=True)

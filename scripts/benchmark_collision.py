@@ -16,16 +16,9 @@ from newrl.collision import MujocoCollisionConfig, NewrlCollisionConfig, NewtonC
 from newrl.tasks.hiking.configs import AnymalHikingTrack
 from newrl.tasks.locomotion.configs import AnymalLocoFlat
 from newrl.utils.config import cs
-from newrl.env import StatefulEnvironment
-from newrl.terrains import (
-    TERRAIN_CONTACT_DAMPING,
-    TERRAIN_CONTACT_STIFFNESS,
-    BorderConfig,
-    FlatMeshTerrainConfig,
-    Terrain,
-    TerrainConfig,
-    flat_ground_mesh,
-)
+from newrl.core.env import StatefulEnvironment
+from newrl.core.terrain import TERRAIN_CONTACT_DAMPING, TERRAIN_CONTACT_STIFFNESS, Terrain, TerrainConfig
+from newrl.terrains import BorderConfig, FlatMeshTerrainConfig, flat_ground_mesh
 from newrl.utils.profiling import StageProfiler
 
 
@@ -231,8 +224,6 @@ def collision_case(args, n, terrain_name, detector, graph):
         time_steps(env, initial, inputs, args.steps, profiler)
         stages = {}
         for name, (stream_ms, host_ms, calls) in profiler.totals().items():
-            if detector == "mujoco":
-                name = {"collision": "clear_forces", "solver": "solver_including_collision"}.get(name, name)
             stages[name] = {
                 "calls": calls,
                 "stream_ms_per_step": stream_ms / args.steps,

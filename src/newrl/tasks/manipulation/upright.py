@@ -24,7 +24,7 @@ from newrl.utils.math import (
 from .external_command import ExternalCommandMDP
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
+    from newrl.core.scene import Scene
 
 UprightMode = Literal["vertical", "level"]
 """``vertical``: the axis should point up. ``level``: the axis should lie flat."""

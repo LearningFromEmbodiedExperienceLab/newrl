@@ -10,7 +10,7 @@ from tensordict import TensorDict
 from torch import nn
 from torch.nn import functional as F
 
-from newrl.algos.interfaces import CollectionStats
+from newrl.core.learners import CollectionStats
 from .common.replay import ReplayBuffer
 from .common.batch import (
     ACTION,
@@ -40,7 +40,7 @@ from newrl.utils.distributed import average_gradients, average_metrics, reduce_s
 from newrl.utils.symmetry import SymmetryTransform
 
 if TYPE_CHECKING:
-    from newrl.env import StatefulEnvironment
+    from newrl.core.env import StatefulEnvironment
 
 _ACTIVATIONS = {
     "mish": nn.Mish,

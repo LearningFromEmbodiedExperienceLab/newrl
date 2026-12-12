@@ -16,15 +16,15 @@ from tensordict import TensorDict
 from newrl.tasks.locomotion.configs import AS2LocoFlat
 from newrl.tasks.locomotion.configs import AS2WLocoFlat
 from newrl.tasks.locomotion.configs import AnymalLocoFlat
-from newrl.configs import EnvironmentConfig
+from newrl.core.configs import EnvironmentConfig
 from newrl.tasks.locomotion.configs import G1LocoFlat
 from newrl.tasks.locomotion.configs import M20SLocoFlat
 from newrl.tasks.locomotion.configs import SpotLocoFlat
 from newrl.sensors import ContactSensorConfig
 from newrl.core.mdp import RewardGroup
 from newrl.mdp.rewards.gait import FeetAirTimeInRange
-from newrl.env import StatefulEnvironment, StatelessEnvironment
-from newrl.assets.robots import ActuatorGroup, RobotConfig
+from newrl.core.env import StatefulEnvironment, StatelessEnvironment
+from newrl.core.robots import ActuatorGroup, RobotConfig
 from newrl.core.mdp import Action, ActionChannel, ActionConfig
 from newrl.mdp.actions import (
     JointPosition, JointPositionDelta, JointReferenceModel, JointVelocity,

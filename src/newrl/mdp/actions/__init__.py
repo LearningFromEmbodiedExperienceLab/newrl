@@ -8,7 +8,6 @@ from .joint import (
 __all__ = [
     "CommandedJointPosition",
     "JointActionChannel",
-    "JointOutput",
     "JointPosition",
     "JointPositionDelta",
     "JointReferenceModel",

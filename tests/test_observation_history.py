@@ -97,7 +97,7 @@ class ObservationHistoryTests(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_environment_checkpoint_replay_and_partial_reset(self):
         from newrl.tasks.locomotion.configs import AS2WLocoFlat
-        from newrl.env import StatefulEnvironment, StatelessEnvironment
+        from newrl.core.env import StatefulEnvironment, StatelessEnvironment
         cfg = replace(AS2WLocoFlat(), num_envs=2, graph_capture=True, substeps=3, deterministic=True)
         cfg.mdp.observations["history"] = ObservationGroup({
             "q": History(JointPosition("robot"), 3),

@@ -86,7 +86,7 @@ simulation coordinates.
 Generated terrains show a coordinate frame at each tile origin by default.
 Toggle **Terrain origins** under **Markers**, or start with
 `viewer.terrain_origin_frames=false` to hide them initially. Custom playback
-scripts can register a `Marker` from `newrl.visualizations.markers` with
+scripts can register a `Marker` from `newrl.core.markers` with
 `viewer.add_marker()` before the first frame. Markers accept world poses or a
 Newton body index and a body-relative pose. Use `viewer.set_marker_pose()`
 to update a marker during playback.

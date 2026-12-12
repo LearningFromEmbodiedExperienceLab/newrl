@@ -246,7 +246,7 @@ class QflexTests(unittest.TestCase):
 class QflexEnvironmentTests(unittest.TestCase):
     def test_capture_matches_eager(self):
         from newrl.tasks.locomotion.configs import AS2WLocoFlat
-        from newrl.env import StatefulEnvironment
+        from newrl.core.env import StatefulEnvironment
 
         env = StatefulEnvironment(replace(AS2WLocoFlat(), num_envs=2, graph_capture=False))
         for entropy in (True, False):
@@ -281,7 +281,7 @@ class QflexEnvironmentTests(unittest.TestCase):
 
     def test_compiled_ascent_acting(self):
         from newrl.tasks.locomotion.configs import AS2WLocoFlat
-        from newrl.env import StatefulEnvironment
+        from newrl.core.env import StatefulEnvironment
 
         cfg = QflexConfig(exploration="ascent", num_atoms=11, actor_hidden=(32,), critic_hidden=(32,),
                           ascent_steps=3, warmup_steps=2, buffer_steps=4, batch_size=8, n_steps=1)
@@ -306,7 +306,7 @@ class QflexEnvironmentTests(unittest.TestCase):
 
     def test_rollout_prior_update_and_checkpoint(self):
         from newrl.tasks.locomotion.configs import AS2WLocoFlat
-        from newrl.env import StatefulEnvironment
+        from newrl.core.env import StatefulEnvironment
 
         cfg = QflexConfig(warmup_steps=4, buffer_steps=12, batch_size=8, n_steps=2, update_every=1,
                           utd_ratio=1, num_atoms=11, actor_hidden=(32,), critic_hidden=(32,),

@@ -7,7 +7,7 @@ import torch
 import warp as wp
 from tensordict import TensorDict
 
-from newrl.scene import RobotEntity
+from newrl.core.scene import RobotEntity
 from newrl.mdp.observations import BodyHeight, BodyLinearVelocity, BodyPose, JointVelocity
 from newrl.mdp.rewards import JointLimit, JointVel2
 from newrl.tasks.motion_tracking.terms import TrackBodyMotion

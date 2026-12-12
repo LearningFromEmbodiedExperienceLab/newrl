@@ -8,7 +8,7 @@ from tensordict import TensorDict
 if TYPE_CHECKING:
     import newton
 
-    from ..scene import Scene
+    from newrl.core.scene import Scene
 
 
 class Sensor(ABC):

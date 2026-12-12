@@ -14,11 +14,11 @@ from tensordict import TensorDict
 
 from newrl.algos.ppo import PPOConfig
 from newrl.algos.rollout import collect_rollout
-from newrl.configs import EnvironmentConfig
+from newrl.core.configs import EnvironmentConfig
 from newrl.tasks.motion_tracking.configs import G1LAFAN1Tracking
 from newrl.datasets import LAFAN1Dataset
 from newrl.datasets.lafan1 import JOINT_NAMES
-from newrl.env import StatefulEnvironment, StatelessEnvironment
+from newrl.core.env import StatefulEnvironment, StatelessEnvironment
 from newrl.core.mdp import MDP
 from newrl.mdp.episode_ends import Timeout
 from newrl.assets.robots import assetx_g1

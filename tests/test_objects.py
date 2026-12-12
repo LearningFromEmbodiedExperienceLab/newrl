@@ -12,13 +12,14 @@ import warp as wp
 from tensordict import TensorDict
 
 from newrl.tasks.locomotion.configs import AS2LocoFlat
-from newrl.configs import EnvironmentConfig
-from newrl.env import StatefulEnvironment, StatelessEnvironment
+from newrl.core.configs import EnvironmentConfig
+from newrl.core.env import StatefulEnvironment, StatelessEnvironment
 from newrl.utils.config import cs
-from newrl.assets.objects import BoxConfig, ChairConfig, ObjectVariants, SphereConfig
+from newrl.assets.objects import BoxConfig, ChairConfig, SphereConfig
+from newrl.core.objects import ObjectVariants
 from newrl.assets.objects.config import _Procedural
 from newrl.randomization import DomainRandomization, DomainRandomizationConfig, ShapeFriction
-from newrl.scene import Scene
+from newrl.core.scene import Scene
 from newrl.sensors import ContactSensorConfig
 from newrl.solver_adapters import MujocoSimConfig, SteelSimConfig
 

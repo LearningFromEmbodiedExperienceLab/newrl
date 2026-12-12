@@ -8,10 +8,9 @@ import torch
 from tensordict import TensorDict
 
 from newrl.visualizations.browser import BrowserViewer
-from newrl.visualizations.markers import Marker
-from newrl.visualizations.task import (
-    VISUALIZATION_INPUTS, TaskVisualizationPlayback, TrajectoryHistory,
-)
+from newrl.core.markers import Marker
+from newrl.core.visualization import VISUALIZATION_INPUTS
+from newrl.visualizations.task import TaskVisualizationPlayback, TrajectoryHistory
 
 
 class _PublishedArrow:

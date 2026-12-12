@@ -15,7 +15,7 @@ from newrl.utils.config import runtime_field
 from newrl.utils.math import quat_rotate_inverse
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
+    from newrl.core.scene import Scene
 
 
 @dataclass(frozen=True)

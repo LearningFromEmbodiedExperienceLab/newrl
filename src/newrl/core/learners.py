@@ -7,7 +7,7 @@ from tensordict import TensorDict
 
 if TYPE_CHECKING:
     from newrl.algos.rollout import EpisodeStats
-    from newrl.env import StatefulEnvironment
+    from newrl.core.env import StatefulEnvironment
 
 
 class Learner(Protocol):

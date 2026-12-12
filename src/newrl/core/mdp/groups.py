@@ -14,7 +14,7 @@ from newrl.utils.symmetry import SymmetryTransform
 from .terms import ObservationTerm, RewardTerm
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
+    from newrl.core.scene import Scene
 
 
 TermT = TypeVar("TermT")

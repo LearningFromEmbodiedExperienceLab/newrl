@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import torch
 from tensordict import TensorDict
 
-from newrl.configs import EnvironmentConfig
+from newrl.core.configs import EnvironmentConfig
 from newrl.core.mdp import History
 from newrl.mdp.observations import JointPosition, JointVelocity
 from newrl.utils.config import ConfigStore, cs, dump, load, resolve
@@ -100,7 +100,7 @@ class TaskFactoryTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_g1_history_shapes_and_rollout(self):
-        from newrl.env import StatefulEnvironment
+        from newrl.core.env import StatefulEnvironment
         config = resolve(TrainConfig, ["task=G1LocoFlat(history=4)", "task.num_envs=2", "algo=ppo"])
         env = StatefulEnvironment(config.task)
         output = env.reset()

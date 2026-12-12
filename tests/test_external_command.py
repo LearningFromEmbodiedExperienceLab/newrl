@@ -8,7 +8,7 @@ import torch
 
 from tensordict import TensorDict
 
-from newrl.env import StatefulEnvironment, StatelessEnvironment
+from newrl.core.env import StatefulEnvironment, StatelessEnvironment
 from newrl.tasks.drive import SpotArmDrive, SpotArmPush
 from newrl.tasks.locomotion.configs import SpotArmLoco
 from newrl.utils.nan_guard import NonFiniteError

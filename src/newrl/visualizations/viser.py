@@ -14,7 +14,7 @@ from newrl.sensors import Camera, GaussianCamera
 if TYPE_CHECKING:
     import newton
     from newton.viewer import ViewerViser
-    from newrl.scene import Scene
+    from newrl.core.scene import Scene
     from viser import ClientHandle
     import viser
 

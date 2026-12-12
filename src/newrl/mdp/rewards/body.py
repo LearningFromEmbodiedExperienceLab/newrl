@@ -14,7 +14,7 @@ from ..observations import BodyAngularVelocity, BodyLinearVelocity
 from .common import weighted_range
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
+    from newrl.core.scene import Scene
 
 
 @dataclass(frozen=True)

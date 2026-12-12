@@ -12,7 +12,7 @@ import torch
 from tensordict import TensorDict
 import warp as wp
 
-from newrl.scene import RobotEntity
+from newrl.core.scene import RobotEntity
 from newrl.algos.supermimic import GeneralizedCoordinatesConfig, SuperMimicConfig
 from newrl.tasks.motion_tracking.configs import G1LAFAN1Tracking
 from newrl.core.mdp import MDP
@@ -228,7 +228,7 @@ class RepresentationTests(unittest.TestCase):
 
     def test_trainer_uses_prepared_task_for_env_logger_and_checkpoint(self):
         from newrl.commands import train as module
-        from newrl.configs import EnvironmentConfig
+        from newrl.core.configs import EnvironmentConfig
 
         policy = Mock()
         policy.train_op.return_value = {}
@@ -243,7 +243,7 @@ class RepresentationTests(unittest.TestCase):
         carry, batch = TensorDict({}, [2]), TensorDict({}, [2, 2])
         env = SimpleNamespace(device=torch.device('cpu'), mdp=SimpleNamespace(rewards={}),
                               reset=lambda: carry, describe=lambda: 'test environment')
-        from newrl.algos.interfaces import CollectionStats
+        from newrl.core.learners import CollectionStats
         warmup = CollectionStats(10, [(4, {"train/episodes": 1}), (8, {"train/episodes": 2})])
         stats = CollectionStats(4, [(2, {"train/episodes": 3})])
         cfg.episode_log_interval = 2

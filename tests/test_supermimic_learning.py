@@ -12,7 +12,7 @@ from newrl.algos.supermimic import SuperMimicConfig
 from newrl.algos.common.replay import ReplayBuffer
 from newrl.algos.common.normalization import RewardNormalization
 from newrl.algos.supermimic.supermimic import lambda_returns
-from newrl.configs import EnvironmentConfig
+from newrl.core.configs import EnvironmentConfig
 from newrl.core.mdp import MDP, ObservationGroup, RewardGroup
 from newrl.mdp.observations import JointPosition, JointTorque, JointVelocity
 from newrl.mdp.episode_ends import Timeout

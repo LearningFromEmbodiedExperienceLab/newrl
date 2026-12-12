@@ -3,17 +3,18 @@
 from dataclasses import replace
 from math import pi
 
-from newrl.assets.objects import BoxConfig, ChairConfig, ObjectVariants
+from newrl.assets.objects import BoxConfig, ChairConfig
+from newrl.core.objects import ObjectVariants
 from newrl.assets.robots import (
     DoorAsset,
-    RobotConfig,
     assetx_spot_arm,
     assetx_spot_arm_collision,
     assetx_spot_arm_manipulation,
     door,
 )
+from newrl.core.robots import RobotConfig
 from newrl.collision import MujocoCollisionConfig
-from newrl.configs import EnvironmentConfig
+from newrl.core.configs import EnvironmentConfig
 from newrl.core.mdp import History, ObservationGroup, RewardGroup
 from newrl.mdp.actions import CommandedJointPosition
 from newrl.mdp.actions import JointPosition as PositionAction

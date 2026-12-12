@@ -98,7 +98,7 @@ robokit uses 0.65.
      not drive standing contact. Otherwise Newton turns `(ke, kd)` into
      `solref = (2/kd, kd / (2 sqrt(ke)))`. MuJoCo's default `(0.02, 1)` is
      `PlaneTerrainConfig(contact_stiffness=2500, contact_damping=100)`.
-     See `newrl.assets.robots.config` and `docs/simulation.md`.
+     See `newrl.core.robots` and `docs/simulation.md`.
    - Contact detection like MuJoCo's own: `MujocoCollisionConfig()`.
    - Solver options: `MujocoSimConfig(cone, integrator, iterations,
      ls_iterations, impratio)`.

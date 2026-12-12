@@ -9,13 +9,13 @@ import torch
 import warp as wp
 from tensordict import TensorDict
 
-from .base import Sensor, SensorConfig
+from newrl.core.sensors import Sensor, SensorConfig
 from .camera import camera_refresh_mask
 
 if TYPE_CHECKING:
-    from newrl.scene import Scene
-    from newrl.scene import Entity
-    from newrl.visualizations.task import TaskVisualization
+    from newrl.core.scene import Scene
+    from newrl.core.scene import Entity
+    from newrl.core.visualization import TaskVisualization
 
 
 @dataclass(frozen=True)
