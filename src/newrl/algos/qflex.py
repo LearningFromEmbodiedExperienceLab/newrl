@@ -37,6 +37,7 @@ from torch import nn
 
 from newrl.algos.common.batch import group_width, stack_groups
 from newrl.algos.common.capture import CapturedUpdate
+from newrl.algos.common.noise import ColoredNoise, ColoredNoiseConfig
 from newrl.algos.common.modules import (
     BODY_ARCHITECTURES, RESIDUAL_NORMS, BodyArchitecture, ResidualNorm, build_body, floored_log_std,
     hold_out_net, std_ceiling_penalty,
@@ -138,6 +139,9 @@ class QflexConfig:
     prior_data_ratio: float = 0.4
     prior_fraction: float = 1.0
     prior_fraction_seed: int = 0
+    # Temporally correlated exploration noise for the Gaussian samples a0, e.g.
+    # algo.noise=pink. None keeps i.i.d. noise.
+    noise: ColoredNoiseConfig | None = None
 
     def __post_init__(self) -> None:
         if min(self.update_every, self.warmup_steps, self.buffer_steps, self.batch_size,
@@ -334,6 +338,7 @@ class Qflex(nn.Module):
         super().__init__()
         self.cfg, self.reward_groups, self.num_envs = cfg, reward_groups, num_envs
         self.action_dim = action_dim
+        self.noise = None if cfg.noise is None else ColoredNoise(cfg.noise, action_dim, num_envs, device)
         self.actor = Actor(policy_dim, action_dim, cfg.actor_hidden, cfg.actor_architecture, cfg.residual_norm,
                            min_std=cfg.min_std,
                            init_std=cfg.max_std if cfg.init_std is None else cfg.init_std)
@@ -436,7 +441,13 @@ class Qflex(nn.Module):
         obs = stack_groups(tensordict["observation"], self.cfg.policy_obs_keys)
         normalized = self.policy_norm.normalize(obs)
         distribution = self.actor.distribution(normalized)
-        action = distribution.mean if deterministic else distribution.sample()
+        if deterministic:
+            action = distribution.mean
+        elif self.noise is None:
+            action = distribution.sample()
+        else:
+            epsilon = self.noise.sample(normalized.shape[0])
+            action = distribution.mean + distribution.stddev * epsilon.to(distribution.mean.dtype)
         if self.flow is not None:
             action = self.flow.integrate(normalized, action, self.cfg.flow_steps)
         elif self.cfg.exploration == "ascent" and not deterministic:
@@ -666,7 +677,8 @@ class Qflex(nn.Module):
         }
         if self.value_support is not None:
             # Fraction of scalar targets outside the support that built them, then the updated ends.
-            metrics["critic/support_clip"] = self.value_support.update(scalar_target)
+            # Windows ending in termination do not bootstrap; the support covers all of them.
+            metrics["critic/support_clip"] = self.value_support.update(scalar_target, discount == 0)
             edges = self.value_support.edges()
             for index, name in enumerate((*self.reward_groups, "entropy")):
                 metrics[f"critic/support_low/{name}"] = edges[index, 0]

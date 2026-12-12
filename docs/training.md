@@ -198,6 +198,35 @@ Logged values (`critic/value_mean`, `critic/value_terminated`, prior
 advantages, `nstep_bias`) are `Q * D * (1 - gamma)` in both modes, comparable
 across runs and with Qflex.
 
+#### Colored exploration noise
+
+SAC and Qflex sample `a = mean + std * epsilon` with i.i.d. `epsilon` by
+default. `algo.noise=pink` replaces it with temporally correlated noise, after
+"Pink Noise Is All You Need" (Eberhard et al., ICLR 2023): each world and
+action dimension plays a unit-variance `1 / f^beta` signal, so the marginal is
+still the policy's Gaussian and only the temporal structure of the replayed
+trajectories changes. The Bellman targets and entropy terms are untouched.
+Qflex applies it to its Gaussian samples `a0`, before the flow or ascent.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `algo.noise.beta` | `(1.0, 1.0)` | Spectral exponent range: 0 white, 1 pink, 2 brown. Drawn uniformly per world |
+| `algo.noise.scale` | `(1.0, 1.0)` | Multiplier on the policy std, drawn log-uniformly per world. Not 1 means std is no longer the marginal |
+| `algo.noise.chunk_steps` | 256 | Control steps per generated chunk, which bounds the longest correlation |
+
+Equal range ends give every world the same value; a wider range gives each
+world its own `beta` and `scale`, redrawn whenever its chunk is regenerated.
+Worlds are staggered, so the draws are spread over time, and the signal
+continues across episode boundaries. Example:
+`newrl train task=AS2WLocoFlat algo=sac algo.noise=pink 'algo.noise.beta=[0.5,1.5]'`.
+
+The noise state is `num_envs * action_dim * chunk_steps` floats in the learner,
+allocated when it is built for `num_envs` worlds. It is not checkpointed, not
+replayed, and runs inside the compiled `act`; stochastic `act` must be called
+with that world count, once per environment step. SAC's n-step returns are not
+off-policy corrected, so correlated noise can bias them more than i.i.d. noise;
+compare `algo.n_steps=1` when tuning.
+
 The actor's own units decide what `alpha` means. SAC's improvement step
 projects the policy onto `exp(Q / alpha)`: where `Q` is locally quadratic with
 curvature `H`, that projection has variance `alpha / H`. Both are in reward
@@ -223,8 +252,15 @@ entropy head, adapt to the scalar Bellman targets of each critic update: an end
 moves toward the `algo.support_quantile` (or `1 - support_quantile`) target at
 `algo.support_expand_rate` when that widens the support and at
 `algo.support_shrink_rate` when it narrows it, so rare outliers are ignored and
-atoms move slowly. Adaptive ends start `algo.support_initial_span` from the
-opposite end. Supports extend `algo.support_margin` core widths beyond each end.
+atoms move slowly. Terminal targets are never outliers: an adaptive end never
+crosses zero, and it widens at once to cover every target that does not
+bootstrap (a window ending in termination), then narrows at the slow rate.
+Terminations are often far rarer than the quantile; without this an adaptive
+end drifts past zero and every terminal target is clipped onto it, so the
+critic gives states that end the episode a living value. Adaptive ends start
+`algo.support_initial_span` from the opposite end, or at zero when that is
+farther. Supports extend `algo.support_margin` core widths beyond each end.
+`critic/value_terminated` reads 0 in a batch without terminated rows.
 `critic/support_clip` logs the fraction of targets outside the support that
 built them, and `critic/support_low/<head>` and `critic/support_high/<head>` the
 current ends. Replay stores

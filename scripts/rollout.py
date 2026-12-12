@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import torch
 
 from newrl.algos.common.replay import ReplayBuffer, compact_observations, rollout_row
+from newrl.algos.rollout import learner_reset
 from newrl.commands.playback import PlaybackConfig, build_playback
 from newrl.projects import load_projects
 from newrl.utils.config import main as config_main
@@ -27,7 +28,7 @@ def rollout(cfg: RolloutConfig) -> None:
     if policy is None or cfg.checkpoint is None:
         raise ValueError("Prior collection requires a trained policy checkpoint")
 
-    carry = env.reset()
+    carry = learner_reset(policy, env.reset())
     replay = None
     with torch.no_grad():
         for _ in range(cfg.steps):
@@ -40,11 +41,16 @@ def rollout(cfg: RolloutConfig) -> None:
                 )
                 replay.build(row)
             replay.add(row)
-            carry = successor.select("observation", "mdp_state")
+            # Carry the learner's successor fields too, and zero those it does not reset.
+            carry = successor.select(*carry.keys())
             finished = successor["done"].squeeze(-1).nonzero(as_tuple=True)[0]
             if finished.numel():
-                reset = env.reset(finished)
-                carry[finished] = reset.select(*carry.keys())[finished]
+                reset = learner_reset(policy, env.reset(finished))
+                initial = reset.select(*carry.keys(), strict=False)
+                for key, value in carry.items():
+                    if key not in initial:
+                        initial[key] = torch.zeros_like(value)
+                carry[finished] = initial[finished]
 
     metadata = replay.save(cfg.output)
     print(f"Saved {metadata['worlds']} worlds and {metadata['steps']} steps to {cfg.output}")

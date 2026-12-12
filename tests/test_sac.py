@@ -530,7 +530,7 @@ class SACCriticTests(unittest.TestCase):
         # Targets far below every head; one outlier above is outside the quantile.
         targets = torch.linspace(-5, -4, 21).unsqueeze(-1).repeat(1, 3)
         targets[-1] = 100.0
-        clipped = support.update(targets)
+        clipped = support.update(targets, torch.zeros(21, dtype=torch.bool))
         torch.testing.assert_close(clipped, torch.tensor(1.0))
         # The 0.1 and 0.9 quantiles of 21 sorted targets are entries 2 and 18.
         low, high = -4.9, -4.1
@@ -540,12 +540,12 @@ class SACCriticTests(unittest.TestCase):
         torch.testing.assert_close(support.core[2], torch.tensor([0.5 * (low - 1), 1 + 0.01 * (high - 1)]))
         # Targets inside the core narrow an adaptive end by the slow rate only.
         before = support.core.clone()
-        support.update(torch.zeros(21, 3))
+        support.update(torch.zeros(21, 3), torch.zeros(21, dtype=torch.bool))
         torch.testing.assert_close(support.core[1, 0], before[1, 0] + 0.01 * (0.0 - before[1, 0]))
         torch.testing.assert_close(support.core[0], before[0])
         # A constant target cannot collapse the support below its minimum width.
         for _ in range(2000):
-            support.update(torch.zeros(21, 3))
+            support.update(torch.zeros(21, 3), torch.zeros(21, dtype=torch.bool))
         self.assertGreaterEqual(float((support.core[:, 1] - support.core[:, 0]).min()), 1e-4 - 1e-7)
         restored = ValueSupport([(0.0, 2.0), (-math.inf, 1.0), (-math.inf, math.inf)], 11, margin=0.1,
                                 quantile=0.1, expand_rate=0.5, shrink_rate=0.01, initial_span=1.0)
@@ -554,6 +554,80 @@ class SACCriticTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "narrower"):
             ValueSupport([(0.0, 0.0)], 11, margin=0.1, quantile=0.1, expand_rate=0.5,
                          shrink_rate=0.01, initial_span=1.0)
+
+    def test_value_support_always_contains_the_terminal_value(self):
+        def make(bounds):
+            return ValueSupport(bounds, 11, margin=0.1, quantile=0.01, expand_rate=0.5,
+                                shrink_rate=0.01, initial_span=1.0)
+
+        # Adaptive cores start around zero even when initial_span would leave it out.
+        torch.testing.assert_close(make([(-5.0, math.inf), (-math.inf, 3.0)]).core,
+                                   torch.tensor([[-5.0, 0.0], [0.0, 3.0]]))
+        for bounds in ([(0.5, 2.0)], [(-2.0, -0.5)], [(1.0, math.inf)], [(-math.inf, -1.0)]):
+            with self.subTest(bounds=bounds), self.assertRaisesRegex(ValueError, "contain zero"):
+                make(bounds)
+        # Living targets far from zero and no terminations: the ends track them but keep zero.
+        support = make([(-math.inf, 4.0), (-math.inf, math.inf), (-math.inf, math.inf)])
+        living = torch.tensor([2.5, 1.5, -0.05]).expand(2048, 3).clone()
+        living += 0.3 * torch.randn(2048, 3) * torch.tensor([1.0, 1.0, 0.1])
+        none = torch.zeros(2048, dtype=torch.bool)
+        for _ in range(3000):
+            support.update(living, none)
+        self.assertTrue(bool((support.core[:, 0] <= 0).all() & (support.core[:, 1] >= 0).all()))
+        self.assertLess(float(support.core[1, 1]), 3.0)
+        self.assertLess(float(support.core[2, 0]), -0.05)
+        # A support restored from before the invariant regains zero on its next update.
+        support.core.copy_(torch.tensor([[2.0, 4.0], [0.7, 2.0], [-0.07, -0.04]]))
+        support.update(living, none)
+        self.assertTrue(bool((support.core[:, 0] <= 0).all() & (support.core[:, 1] >= 0).all()))
+
+    def test_value_support_covers_every_terminal_target(self):
+        support = ValueSupport([(-math.inf, 4.0), (-math.inf, math.inf)], 11, margin=0.1, quantile=0.01,
+                               expand_rate=0.5, shrink_rate=0.01, initial_span=1.0)
+        living = torch.tensor([2.5, 1.5]).expand(2048, 2).clone()
+        terminal = torch.zeros(2048, dtype=torch.bool)
+        # One terminal row in 2048, far below the quantile and below zero.
+        living[7] = torch.tensor([-0.3, 9.0])
+        terminal[7] = True
+        support.update(living, terminal)
+        # Adaptive ends cover it at once: the first head's low end jumps from 0.025 to
+        # -0.3, while the second's, starting at -1, already covers it and narrows slowly.
+        # The anchored high end stays put.
+        torch.testing.assert_close(support.core[:, 0], torch.tensor([-0.3, -1.0 + 0.01 * 2.5]))
+        torch.testing.assert_close(support.core[:, 1], torch.tensor([4.0, 9.0]))
+        # The same row unmarked is an outlier the quantiles ignore.
+        plain = ValueSupport([(-math.inf, 4.0), (-math.inf, math.inf)], 11, margin=0.1, quantile=0.01,
+                             expand_rate=0.5, shrink_rate=0.01, initial_span=1.0)
+        plain.update(living, torch.zeros(2048, dtype=torch.bool))
+        self.assertGreater(float(plain.core[0, 0]), -0.3)
+        self.assertLess(float(plain.core[1, 1]), 9.0)
+        with self.assertRaisesRegex(ValueError, "each target row"):
+            support.update(living, terminal[:10])
+
+    def test_categorical_terminal_targets_are_not_clipped(self):
+        torch.manual_seed(0)
+        cfg = SACConfig(critic="c51", num_atoms=101, actor_hidden=(8,), critic_hidden=(8,),
+                        policy_obs_keys=("obs",), critic_obs_keys=("obs",), batch_size=4,
+                        n_steps=1, num_critics=1)
+        # Unbounded penalties below, as in locomotion reward groups.
+        learner = SAC(cfg, 1, 1, 2, ("tracking", "regularization"), 1,
+                      reward_ranges=((-math.inf, 3.7), (-math.inf, 1.0)))
+        # Living-value targets, with a terminating row in every other batch: far
+        # rarer than the quantile, as in the G1 runs whose supports drifted.
+        terminal_reward = torch.tensor([0.01, -0.08, 0.0])
+        for step in range(3000):
+            targets = torch.tensor([2.5, 1.4, -0.05]).expand(2048, 3) + 0.1 * torch.randn(2048, 3)
+            terminal = torch.zeros(2048, dtype=torch.bool)
+            if step % 2 == 0:
+                targets[0], terminal[0] = terminal_reward, True
+            learner.value_support.update(targets, terminal)
+        support = learner._support()
+        reward = terminal_reward.expand(4, 3)
+        predictions = learner.critic(torch.zeros(4, 1), torch.zeros(4, 2)).float()
+        probabilities, scalar = learner.critic.target(predictions, reward, torch.zeros(4, 1), support)
+        torch.testing.assert_close(scalar, reward)
+        # The projection keeps the target's mean, so the critic can learn it.
+        torch.testing.assert_close((probabilities * support).sum(-1), reward, atol=1e-5, rtol=0)
 
     def test_categorical_supports_anchor_reward_ranges(self):
         cfg = SACConfig(critic="c51", num_atoms=11, actor_hidden=(8,), critic_hidden=(8,),

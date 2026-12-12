@@ -144,6 +144,13 @@ next/
   A learner without the hook keeps the zeroing default. Nothing about a run's
   worlds then lives in the module, so it needs no world count to build and
   the same code path serves collection, play, and evaluation.
+  The one exception is exploration noise that no replay, checkpoint, or later
+  decision depends on, such as the colored noise in
+  [noise.py](src/newrl/algos/common/noise.py). It lives in the learner, is
+  sized at build by the world count, needs no reset signal, and never enters
+  the carry or replay. It advances once per environment step, so call `act`
+  stochastically once per step. Keep it a static-shape tensor computation,
+  because the trainer compiles `act` with `fullgraph=True`.
 - A learner may publish viewer-only quantities under the reserved
   `visualization` root key in `act` and declare the markers that read them
   from `visualizations()`. The playback adapter collects those terms next to
