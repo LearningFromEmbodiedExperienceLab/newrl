@@ -100,7 +100,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
                 "Build the browser viewer with npm --prefix viewer ci and npm --prefix viewer run build"
             )
         protocol = assets / "protocol.txt"
-        if not protocol.is_file() or protocol.read_text().strip() != "11":
+        if not protocol.is_file() or protocol.read_text().strip() != "12":
             raise RuntimeError(
                 "Browser viewer assets are out of date. "
                 "Run npm --prefix viewer run build in the NewRL checkout."
@@ -730,7 +730,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
         if self.manifest is None:
             manifest = json.dumps(
                 {
-                    "protocol": 11,
+                    "protocol": 12,
                     "office": asdict(self._office) if self._office else None,
                     "meshes": self.meshes,
                     "instances": self.instances,

@@ -98,6 +98,67 @@ def _workstation(floor: int, center: Point, facing: int, variant: str) -> Workst
 
 
 @dataclass(frozen=True)
+class OfficeRoom:
+    """Clear interior bounds and the centre of the open threshold."""
+
+    floor: int
+    number: int
+    kind: str
+    low: Point
+    high: Point
+    doorway: Point
+    furniture: tuple[OfficePart, ...]
+
+
+def _room_furniture(kind, floor, x, back, z, side):
+    """Place fixtures relative to the rear wall, leaving the entry side clear."""
+    pieces = []
+
+    def add(material, offset, depth, bottom, width, length, height):
+        a, b = side * (x + offset), side * (back - depth)
+        pieces.append(
+            OfficePart(
+                material,
+                floor,
+                (a - width / 2, b - length / 2, z + bottom),
+                (a + width / 2, b + length / 2, z + bottom + height),
+            )
+        )
+
+    if kind == "Meeting":
+        add("oak", 0.40, 1.60, 0.71, 2.10, 0.90, 0.05)
+        for dx in (-0.32, 1.12):
+            add("frame", dx, 1.60, 0, 0.09, 0.68, 0.71)
+        for dx in (-0.32, 0.40, 1.12):
+            for direction in (-1, 1):
+                cy = 1.60 + direction * 0.76
+                add("frame", dx, cy, 0, 0.34, 0.34, 0.42)
+                add("fabric", dx, cy, 0.42, 0.48, 0.46, 0.07)
+                add("fabric", dx, cy + direction * 0.22, 0.49, 0.48, 0.06, 0.42)
+        add("monitor", 0.40, 0.05, 1.04, 1.65, 0.10, 0.96)
+        add("screen", 0.40, 0.105, 1.08, 1.56, 0.01, 0.88)
+    elif kind == "Lounge":
+        add("fabric", 0.25, 0.56, 0, 2.50, 0.84, 0.43)
+        add("fabric", 0.25, 0.20, 0.43, 2.50, 0.19, 0.51)
+        for dx in (-0.91, 1.41):
+            add("fabric", dx, 0.64, 0.43, 0.18, 0.68, 0.23)
+        add("frame", 0.25, 1.92, 0, 0.68, 0.36, 0.36)
+        add("oak", 0.25, 1.92, 0.36, 1.26, 0.62, 0.05)
+        add("book", 0.53, 1.95, 0.41, 0.27, 0.20, 0.035)
+    elif kind == "Kitchen":
+        add("cabinet", -0.44, 0.33, 0, 2.8, 0.60, 0.87)
+        add("oak", -0.44, 0.34, 0.87, 2.85, 0.66, 0.05)
+        add("metal", 1.42, 0.42, 0, 0.78, 0.80, 1.94)
+        add("frame", 1.14, 0.845, 0.83, 0.035, 0.05, 0.58)
+        for dx in (-1.34, -0.44, 0.46):
+            add("cabinet", dx, 0.20, 1.53, 0.88, 0.36, 0.66)
+            add("frame", dx, 0.39, 1.60, 0.24, 0.02, 0.025)
+        add("monitor", 0.53, 0.33, 0.92, 0.48, 0.44, 0.36)
+        add("metal", 0.53, 0.56, 0.99, 0.38, 0.02, 0.21)
+    return tuple(pieces)
+
+
+@dataclass(frozen=True)
 class OfficeLayout:
     """Floor elevations, stair route points and solid parts in world coordinates."""
 
@@ -106,12 +167,14 @@ class OfficeLayout:
     parts: tuple[OfficePart, ...]
     spawn_locations: SpawnLocations
     workstations: tuple[Workstation, ...]
+    rooms: tuple[OfficeRoom, ...]
 
     def mesh(self) -> newton.Mesh:
         # Keep the coordinate grid local to each disjoint furniture assembly.
         # A global grid would multiply every desk edge by every stair elevation.
         return merge_meshes(
             _surface(self.parts),
+            *(_surface(room.furniture) for room in self.rooms if room.furniture),
             *(_surface(station.parts) for station in self.workstations),
         )
 
@@ -178,6 +241,7 @@ class OfficeTerrainConfig(TerrainConfig):
     stair_steps_per_flight: int = 10
     stair_tread: float = 0.30
     landing_depth: float = 1.8
+    rooms: bool = True
     workstations: bool = True
     workstation_spacing: float = 3.9
 
@@ -259,12 +323,111 @@ class OfficeTerrainConfig(TerrainConfig):
             box("guard", 1, turn, front, inner + w, y - w, h, h + 1, name)
             box("guard", 1, front, front + t, y - w, y, h, h + 1, name)
 
+        shell_count = len(parts)
+        rooms = []
+        # Mirror the two wings about the building centre. Leave a cross aisle
+        # beside each stair and a continuous corridor along the room fronts.
+        start = front + t + 2.5
+        corridor = y - 3.50
+        if self.rooms:
+            if corridor < 4.15 or x - start < 14.4 or h - slab < 2.35:
+                raise ValueError(
+                    "Room wings need 14.4 m of length, 15.3 m interior width and 2.35 m headroom. Use rooms=false for a smaller shell."
+                )
+            for floor, z in enumerate((0.0, h)):
+                ceiling = z + h - slab
+                offices = 1 if floor == 0 else -1
+                shared = (
+                    ("Meeting", "Lounge", "Kitchen")
+                    if floor == 0
+                    else ("Kitchen", "Meeting", "Lounge")
+                )
+                number = (floor + 1) * 100
+                for side, kinds in ((offices, ("Office",) * 4), (-offices, shared)):
+                    span = (x - start) / len(kinds)
+                    for index, kind in enumerate(kinds):
+                        left = start + index * span
+                        right = left + span
+                        # The left partition is shared with the preceding room.
+                        lo, hi = left + 0.12, right
+                        door = lo + 1.02
+
+                        number += 1
+                        # Sill, glazing, lintel and end post face the corridor.
+                        end = hi - 0.20
+                        jamb = door + 0.70
+                        for material, a, b, c, d, bottom, top in (
+                            ("partition", left, lo, corridor, y, z, ceiling),
+                            (
+                                "partition",
+                                lo,
+                                door - 0.70,
+                                corridor,
+                                corridor + 0.12,
+                                z,
+                                ceiling,
+                            ),
+                            (
+                                "trim",
+                                door - 0.70,
+                                end,
+                                corridor,
+                                corridor + 0.12,
+                                z + 2.15,
+                                ceiling,
+                            ),
+                            (
+                                "partition",
+                                jamb,
+                                end,
+                                corridor,
+                                corridor + 0.12,
+                                z,
+                                z + 0.92,
+                            ),
+                            (
+                                "glass",
+                                jamb,
+                                end,
+                                corridor + 0.04,
+                                corridor + 0.08,
+                                z + 0.92,
+                                z + 2.15,
+                            ),
+                            (
+                                "partition",
+                                end,
+                                hi,
+                                corridor,
+                                corridor + 0.12,
+                                z,
+                                ceiling,
+                            ),
+                        ):
+                            if side < 0:
+                                a, b, c, d = -b, -a, -d, -c
+                            box(material, floor, a, b, c, d, bottom, top)
+                        bounds = sorted((side * lo, side * hi))
+                        depth = sorted((side * (corridor + 0.12), side * y))
+                        rooms.append(
+                            OfficeRoom(
+                                floor,
+                                number,
+                                kind,
+                                (bounds[0], depth[0], z),
+                                (bounds[1], depth[1], ceiling),
+                                (side * door, side * (corridor + 0.06), z),
+                                _room_furniture(kind, floor, (lo + hi) / 2, y, z, side),
+                            )
+                        )
+        spawn_y = corridor - 0.82 if self.rooms else y / 2
         anchors = self.spawn_locations or tuple(
             (a, b, z)
             for z in (0.0, h)
             for a in (front / 2, 0.0, -front / 2)
-            for b in (-y / 2, 0.0, y / 2)
+            for b in (-spawn_y, 0.0, spawn_y)
         )
+        obstacles = parts[shell_count:] + [p for room in rooms for p in room.furniture]
         for a, b, z in anchors:
             if (
                 z not in (0.0, h)
@@ -275,6 +438,16 @@ class OfficeTerrainConfig(TerrainConfig):
                 raise ValueError(
                     "Office spawns must be on open floor outside the stairwells"
                 )
+            for part in obstacles:
+                if (
+                    part.low[2] < z + 1.4
+                    and part.high[2] > z
+                    and part.low[0] - 0.5 < a < part.high[0] + 0.5
+                    and part.low[1] - 0.5 < b < part.high[1] + 0.5
+                ):
+                    raise ValueError(
+                        "Office spawns must clear room partitions and fixtures"
+                    )
         stations = []
         if self.workstations:
             pitch = self.workstation_spacing
@@ -290,6 +463,8 @@ class OfficeTerrainConfig(TerrainConfig):
             for floor, z in enumerate((0.0, h)):
                 for row in range(-rows, rows):
                     b = (row + 0.5) * pitch
+                    if self.rooms and abs(b) + 0.75 + 1.35 > corridor:
+                        continue
                     for col in range(-cols, cols):
                         a = (col + 0.5) * pitch
                         # Reserve two metres in front of both stair mouths and
@@ -301,15 +476,36 @@ class OfficeTerrainConfig(TerrainConfig):
                         ):
                             continue
                         if any(
-                            cz == z and abs(a - cx) < 2.35 and abs(b - cy) < 1.85
+                            cz == z and abs(a - cx) < 2.35 and abs(b - cy) < 1.50
                             for cx, cy, cz in anchors
                         ):
                             continue
                         variant = variants[(col + 2 * row + floor) % len(variants)]
                         facing = 1 if (row + floor) % 2 else -1
                         stations.append(_workstation(floor, (a, b, z), facing, variant))
+            for room in rooms:
+                if room.kind != "Office":
+                    continue
+                side = 1 if room.doorway[1] > 0 else -1
+                a = (room.low[0] + room.high[0]) / 2 + side * 0.40
+                b = side * (y - 1.40)
+                z = room.low[2]
+                if any(
+                    cz == z and abs(a - cx) < 2.35 and abs(b - cy) < 1.50
+                    for cx, cy, cz in anchors
+                ):
+                    continue
+                stations.append(
+                    _workstation(room.floor, (a, b, z), side, variants[room.number % 3])
+                )
+        if not self.spawn_locations:
+            anchors += tuple(
+                (a + (0.75 if a < 0 else -0.75), b, z)
+                for well in wells
+                for a, b, z in (well.entrance, well.exit)
+            )
         return OfficeLayout(
-            (0.0, h), tuple(wells), tuple(parts), anchors, tuple(stations)
+            (0.0, h), tuple(wells), tuple(parts), anchors, tuple(stations), tuple(rooms)
         )
 
     @override

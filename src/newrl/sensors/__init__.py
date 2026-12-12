@@ -3,7 +3,7 @@
 from .camera import Camera, CameraConfig, FrameCamera
 from .contact import ContactSensor, ContactSensorConfig
 from .gaussian_camera import GaussianCamera, GaussianCameraConfig
-from .height_map import HeightMap, HeightMapConfig
+from .height_map import HeightMap, HeightMapConfig, PerspectiveHeightMapConfig
 
 __all__ = [
     "Camera",
@@ -15,4 +15,5 @@ __all__ = [
     "GaussianCameraConfig",
     "HeightMap",
     "HeightMapConfig",
+    "PerspectiveHeightMapConfig",
 ]

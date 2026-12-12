@@ -89,6 +89,19 @@ class TestTerrainCollision(unittest.TestCase):
         layout = OfficeTerrainConfig().layout()
         pipeline, state = setup(layout.mesh(), (0, 0, 0.09))
         anchors = list(layout.spawn_locations)
+        for room in layout.rooms:
+            anchors.append(room.doorway)
+            if room.kind == "Meeting":
+                table = next(part for part in room.furniture if part.kind == "oak")
+                x, y, _ = (np.array(table.low) + table.high) / 2
+                anchors.append((x, y, table.high[2]))
+            # A probe at shoulder height hits the wall beside the doorway.
+            x, y, z = room.doorway
+            side = np.sign(y)
+            state.body_q.assign(np.asarray([pose(x + side, y - side * 0.15, z + 0.6)], dtype=np.float32))
+            _, normals = contacts(pipeline, state)
+            self.assertTrue(len(normals))
+            np.testing.assert_allclose(normals[:, 1], -side, atol=1e-5)
         for part in layout.parts:
             if part.kind in ("step", "landing"):
                 x, y, _ = (np.array(part.low) + part.high) / 2

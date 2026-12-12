@@ -514,6 +514,7 @@ class _GridObservation:
     include_valid: bool = True
     _grid_shape: torch.Size | None = runtime_field()
     value_field: ClassVar[str]
+    value_channels: ClassVar[int] = 1
     dtype: ClassVar[torch.dtype]
     spatial: ClassVar[bool] = True
 
@@ -528,7 +529,7 @@ class _GridObservation:
     def shape(self) -> torch.Size:
         if self._grid_shape is None:
             raise RuntimeError("Bind the grid observation to a scene before reading its shape")
-        return torch.Size((2 if self.include_valid else 1, *self._grid_shape))
+        return torch.Size((self.value_channels + int(self.include_valid), *self._grid_shape))
 
     def _initialize(self, scene: "Scene") -> Self:
         scene.resolve_physical_fields(self.physical_fields)
@@ -620,6 +621,32 @@ class HeightMapObservation(_GridObservation):
             valid = physical_state[self.sensor, "valid"].to(self.dtype)
             return torch.stack((values, valid), dim=-3)
         return values.unsqueeze(-3)
+
+
+@dataclass(frozen=True)
+class PerspectiveHeightMapObservation(_GridObservation):
+    """First-hit XYZ in the sampling mount's yaw frame, in metres."""
+
+    include_valid: bool = False
+    value_field: ClassVar[str] = "hit_pos_yaw"
+    value_channels: ClassVar[int] = 3
+    dtype: ClassVar[torch.dtype] = torch.float16
+
+    @override
+    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
+        xyz = physical_state[self.sensor, self.value_field].movedim(-1, -3).to(self.dtype)
+        if self.include_valid:
+            valid = physical_state[self.sensor, "valid"].unsqueeze(-3).to(self.dtype)
+            return torch.cat((xyz, valid), dim=-3)
+        return xyz
+
+    @override
+    def symmetry_transform(self, scene: "Scene") -> SymmetryTransform:
+        reflection = super().symmetry_transform(scene)
+        return SymmetryTransform(
+            reflection.indices.tolist(), reflection.signs.tolist(),
+            channel_signs=(1, -1, 1, 1)[:self.shape[0]],
+        )
 
 
 @dataclass(frozen=True)

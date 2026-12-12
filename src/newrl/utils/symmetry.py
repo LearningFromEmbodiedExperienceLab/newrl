@@ -1,7 +1,7 @@
 """Signed permutations for left–right reflection of flattened features."""
 
-from typing import override
 from collections.abc import Mapping, Sequence
+from typing import override
 
 import torch
 from torch import nn
@@ -40,8 +40,18 @@ def mirrored(mapping: Mapping[str, Partner]) -> dict[str, tuple[str, int]]:
 
 
 class SymmetryTransform(nn.Module):
-    def __init__(self, permutation: Sequence[int], signs: Sequence[int]) -> None:
+    def __init__(
+        self, permutation: Sequence[int], signs: Sequence[int], *,
+        channel_signs: Sequence[int] = (),
+    ) -> None:
         super().__init__()
+        if any(sign not in (-1, 1) for sign in channel_signs):
+            raise ValueError("Channel signs must be -1 or 1")
+        self.register_buffer(
+            "channel_signs",
+            torch.tensor(channel_signs, dtype=torch.int8).view(-1, 1, 1) if channel_signs else None,
+            persistent=False,
+        )
         width = len(permutation)
         if sorted(permutation) != list(range(width)):
             raise ValueError("Symmetry indices must be a permutation")
@@ -61,7 +71,10 @@ class SymmetryTransform(nn.Module):
 
     @override
     def forward(self, values: torch.Tensor) -> torch.Tensor:
-        return self.permute(values) * self.signs
+        reflected = self.permute(values) * self.signs
+        if self.channel_signs is not None:
+            reflected = reflected * self.channel_signs
+        return reflected
 
     def permute(self, values: torch.Tensor) -> torch.Tensor:
         """Reflect features such as Gaussian scales that have no sign change."""
@@ -73,9 +86,13 @@ class SymmetryTransform(nn.Module):
 
     @classmethod
     def cat(cls, transforms: Sequence["SymmetryTransform"]) -> "SymmetryTransform":
+        if len(transforms) == 1:
+            return transforms[0]
         indices = []
         signs = []
         for transform in transforms:
+            if transform.channel_signs is not None:
+                raise ValueError("Spatial transforms cannot be combined as vector features")
             offset = len(indices)
             indices.extend(index + offset for index in transform.indices.tolist())
             signs.extend(transform.signs.tolist())

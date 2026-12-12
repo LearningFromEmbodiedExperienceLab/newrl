@@ -89,12 +89,29 @@ mesh-only terrains show the same triangles in both items so you can toggle
 them apart. The viewer builds the overlay the first time it is enabled.
 Hide the scan overlay with `viewer.terrain_scan_mesh=false`.
 
-For `SpotArmOffice`, the **Building** panel controls a visual copy of the
+In `SpotArmOffice`, green marks the active goal and blue marks the next
+waypoint. The blue marker disappears when guidance is off or the waypoint
+coincides with the goal. Toggle each under **Markers → Task**. To show
+guidance for every goal, run
+
+```sh
+newrl play task=SpotArmOffice task.mdp.guidance_probability=1.0 num_envs=1
+```
+
+Under **Markers → Sensors**, **Height scan (terrain_scan)** shows small
+green dots at first hits. **Scan rays (terrain_scan)** draws amber lines
+from the mount to those dots. Toggle them independently to inspect
+occlusion at walls and stairs. Missed rays have no marker.
+
+The **Building** panel controls a visual copy of the
 static terrain. **Auto** follows the selected target's elevation even in free
 camera mode. It hides the storey above and fades geometry between the camera
 and the target. Select a floor manually to inspect it, or **Full building**
 to see both levels without fading. Workstations fade as a unit when they
-obstruct the target. Uncheck **Show workstations** to inspect the floor plan.
+obstruct the target. Hide desks with **Show workstations** and shared fixtures
+with **Show room furniture**. **Walls → Hidden** also hides the interior
+partitions, corridor windows and room signs. Glazing is translucent in
+the viewer and solid for collision and terrain raycasts.
 These controls affect only the browser. Physics and camera sensors always use the
 complete building. **Scan mesh** starts off for the office. Enabling it or
 **Terrain triangles** shows the full mesh through the cutaway.

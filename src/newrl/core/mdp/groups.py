@@ -139,6 +139,12 @@ class ObservationGroup:
             if any(not (torch.equal(t.indices, first.indices) and torch.equal(t.signs, first.signs))
                    for t in transforms[1:]):
                 raise ValueError("Spatial terms in one group must share a width reflection")
+            if len(transforms) > 1 and any(t.channel_signs is not None for t in transforms):
+                signs = []
+                for (_, term), transform in zip(self.terms, transforms, strict=True):
+                    channels = transform.channel_signs
+                    signs.extend([1] * term.shape[0] if channels is None else channels.flatten().tolist())
+                return SymmetryTransform(first.indices.tolist(), first.signs.tolist(), channel_signs=signs)
             return first
         return SymmetryTransform.cat(transforms)
 

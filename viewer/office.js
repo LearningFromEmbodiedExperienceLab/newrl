@@ -11,14 +11,14 @@ const finishes = {
   laptop: {desktop: "#ede2ca", seat: "#aa5c39", screen: "#699b91"},
 };
 const hardware = {
+  oak: "#d8ad79", fabric: "#467578", screen: "#467d96",
   frame: "#36414d", monitor: "#1f2530", metal: "#9ea8b3",
   cabinet: "#e5e3db", book: "#cf713a", keyboard: "#232b35", mouse: "#36414d",
 };
 
 // One draw per station. Keep its bounds separate for cutaway and floor selection.
-function workstationGeometry(station, cube) {
-  const palette = finishes[station.variant];
-  const pieces = station.parts.map(({kind, low, high}) => {
+function furnitureGeometry(parts, palette, cube) {
+  const pieces = parts.map(({kind, low, high}) => {
     const box = new THREE.Box3(new THREE.Vector3(...low), new THREE.Vector3(...high));
     const geometry = cube.clone();
     geometry.scale(...box.getSize(new THREE.Vector3()).toArray());
@@ -59,6 +59,8 @@ export function setupOffice(scene, layout, ground, gridEnabled) {
   const walls = document.querySelector("#office-walls");
   const opacity = document.querySelector("#office-opacity");
   const stairs = document.querySelector("#office-stairs");
+  const fixtures = document.querySelector("#office-furniture");
+  fixtures.parentElement.hidden = !layout.rooms.length;
   const desks = document.querySelector("#office-desks");
   const lower = document.querySelector("#office-lower");
   const cube = new THREE.BoxGeometry();
@@ -74,10 +76,12 @@ export function setupOffice(scene, layout, ground, gridEnabled) {
   const grid = groundGridColor(gridEnabled);
   const parts = layout.parts.map(({low, high, kind, well, floor}) => {
     const bounds = new THREE.Box3(new THREE.Vector3(...low), new THREE.Vector3(...high));
-    const wall = kind === "wall" || kind === "guard";
+    const wall = ["wall", "guard", "partition", "trim", "glass"].includes(kind);
     const stair = kind === "landing" || kind === "step";
-    const color = wall ? (well ? accents[well] : "#e9e4d9") : "#b0b8be";
+    const tones = {partition: "#e2ded1", trim: "#546c71", glass: "#8bcee2"};
+    const color = tones[kind] ?? (wall ? (well ? accents[well] : "#e9e4d9") : "#b0b8be");
     const opaque = stair ? stepMaterial : new MeshStandardNodeMaterial({color});
+    if (kind === "glass") Object.assign(opaque, {transparent: true, opacity: 0.28, depthWrite: false});
     if (kind === "slab") opaque.colorNode = grid;
     const faded = new THREE.MeshStandardMaterial({color, transparent: true, depthWrite: false});
     const mesh = new THREE.Mesh(stair ? stepGeometry : cube, opaque);
@@ -89,18 +93,49 @@ export function setupOffice(scene, layout, ground, gridEnabled) {
   });
   const furniture = new THREE.MeshStandardMaterial({vertexColors: true});
   const ghost = new THREE.MeshStandardMaterial({vertexColors: true, transparent: true, depthWrite: false});
-  for (const station of layout.workstations) {
-    const geometry = workstationGeometry(station, cube);
+  function addFurniture(floor, pieces, palette, toggle) {
+    const geometry = furnitureGeometry(pieces, palette, cube);
     geometry.computeBoundingBox();
     const mesh = new THREE.Mesh(geometry, furniture);
     mesh.receiveShadow = true;
     scene.add(mesh);
     parts.push({
-      mesh, floor: station.floor, desk: true, bounds: geometry.boundingBox,
+      mesh, floor, toggle, bounds: geometry.boundingBox,
       opaque: furniture, faded: ghost,
     });
   }
+  for (const station of layout.workstations) {
+    addFurniture(station.floor, station.parts, finishes[station.variant], desks);
+  }
   const signs = [];
+  const roomColors = {Office: "#386678", Meeting: "#35538a", Lounge: "#997044", Kitchen: "#46755b"};
+  for (const {floor, number, kind, low, high, doorway, furniture} of layout.rooms) {
+    if (furniture.length) addFurniture(floor, furniture, {}, fixtures);
+    const [x, y, z] = doorway;
+    const side = Math.sign(y);
+    const canvas = document.createElement("canvas");
+    canvas.width = 512;
+    canvas.height = 112;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = roomColors[kind];
+    ctx.fillRect(0, 0, 512, 112);
+    ctx.fillStyle = "white";
+    ctx.font = "600 56px system-ui";
+    ctx.textAlign = "center";
+    ctx.fillText(number + "   " + kind, 256, 76);
+    const map = new THREE.CanvasTexture(canvas);
+    map.colorSpace = THREE.SRGBColorSpace;
+    const sign = new THREE.Mesh(new THREE.PlaneGeometry(1.22, 0.27), new THREE.MeshBasicMaterial({map}));
+    sign.rotation.x = Math.PI / 2;
+    if (side < 0) sign.rotateY(Math.PI);
+    sign.position.set(x, y - side * 0.065, z + Math.min(2.37, high[2] - z - 0.14));
+    const carpet = new THREE.Mesh(new THREE.PlaneGeometry(high[0]-low[0], high[1]-low[1]),
+      new THREE.MeshStandardMaterial({color: kind === "Kitchen" ? "#d8d0bc" : "#869ba1"}));
+    carpet.receiveShadow = true;
+    carpet.position.set((low[0]+high[0])/2, (low[1]+high[1])/2, z+0.002);
+    scene.add(sign, carpet);
+    signs.push({floor, sign, carpet});
+  }
   for (const {name, entrance, exit} of layout.stairwells) {
     for (const [floor, point] of [entrance, exit].entries()) {
       const sign = floorSign(name, floor, point);
@@ -124,17 +159,20 @@ export function setupOffice(scene, layout, ground, gridEnabled) {
     ray.origin.copy(camera);
     ray.direction.subVectors(target, camera).normalize();
     const distance = camera.distanceToSquared(target);
-    for (const {mesh, floor: level, wall, stair, desk, bounds, opaque, faded} of parts) {
+    for (const {mesh, floor: level, wall, stair, toggle, bounds, opaque, faded} of parts) {
       mesh.visible = stair ? ground.checked && stairs.checked : visible(level);
-      if (desk && !desks.checked) mesh.visible = false;
+      if (toggle && !toggle.checked) mesh.visible = false;
       if (wall && walls.value === "hide") mesh.visible = false;
       if (!mesh.visible) continue;
       const blocked = cut && ray.intersectBox(bounds, hit) && camera.distanceToSquared(hit) < distance;
       faded.opacity = opacity.valueAsNumber / 100;
       mesh.material = blocked ? faded : opaque;
-      if (desk) mesh.castShadow = !blocked && (full || level === floor);
+      if (toggle) mesh.castShadow = !blocked && (full || level === floor);
       if (blocked && !faded.opacity) mesh.visible = false;
     }
-    for (const {sign, floor: level} of signs) sign.visible = visible(level) && stairs.checked;
+    for (const {sign, floor: level, carpet} of signs) {
+      sign.visible = visible(level) && (carpet ? walls.value !== "hide" : stairs.checked);
+      if (carpet) carpet.visible = visible(level);
+    }
   };
 }

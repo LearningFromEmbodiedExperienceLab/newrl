@@ -387,7 +387,7 @@ async function main() {
     document.querySelector("#scene-transfer").textContent =
       `${(sceneTiming.encodedBodySize / 1048576).toFixed(2)} MiB / ${(sceneTiming.duration / 1000).toFixed(2)} s`;
   }
-  if (manifest.protocol !== 11) {
+  if (manifest.protocol !== 12) {
     throw new Error("Viewer protocol mismatch. Rebuild the viewer on the simulation host and reload.");
   }
   recordingActive = setupRecording(renderer.domElement, resize);

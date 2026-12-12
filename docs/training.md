@@ -164,7 +164,8 @@ policy gain and explained variance from the final epoch minibatches. Policy-side
 statistics stay frozen while acting and during the update, and refresh from the
 batch only afterwards, so the first PPO ratio is exactly one. Critic-side
 statistics refresh at the start of the update, like the critic's vector
-statistics. PPO SymAug reflects each spatial group's width for its mirror loss.
+statistics. PPO SymAug reflects each spatial group's width before normalization for
+its mirror loss. For XYZ scans it also negates the lateral coordinates.
 GenPO, SAC, Qflex and SuperMimic do not encode spatial groups: listing one in their
 `*_obs_keys` raises, and an unlisted `extero` group is simply unused.
 

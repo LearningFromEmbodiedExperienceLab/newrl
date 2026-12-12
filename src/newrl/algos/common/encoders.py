@@ -112,7 +112,7 @@ class ExteroEncoder(nn.Module):
     ) -> torch.Tensor:
         """Concatenate ``vector`` with each group's features: [*batch, D + width].
 
-        ``mirrors`` reflects each normalized group along its width first.
+        Reflect raw coordinates before subtracting the channel means.
         """
         if not self.names:
             return vector
@@ -120,14 +120,14 @@ class ExteroEncoder(nn.Module):
         parts = [vector]
         for name in self.names:
             raw = spatial[name]
+            if mirrors is not None:
+                raw = mirrors[name](raw)
             norm = self.norms[name]
             if raw.is_cuda:
                 mean, std = norm.mean_std()
                 values = _normalize_spatial(raw, mean, std, norm.count)
             else:
                 values = norm.normalize(raw.float())
-            if mirrors is not None:
-                values = mirrors[name](values)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=raw.is_cuda, cache_enabled=False):
                 features = self.encoders[name](values.reshape(-1, *values.shape[-3:]))
             parts.append(features.float().reshape(*batch, -1))

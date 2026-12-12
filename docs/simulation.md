@@ -509,9 +509,67 @@ layout, run
 newrl play task=SpotArmOffice task.terrain.width=20 num_envs=1
 ```
 
-The preset accepts external velocity, posture and arm commands and scores
-planar velocity and yaw-rate tracking. Commands start at rest. A controller
-or planner must drive the robot to navigate the building.
+### Navigation
+
+`OfficeNavigationMDP` gives Spot 20 seconds (1,000 control steps) to reach
+successive goals. A controller or planner writes the external velocity,
+posture and arm commands. The base starts at rest. The `task` observation
+contains the goal XYZ offset from the base in its yaw frame, the waypoint
+offset in the same frame and a guidance flag. Unguided goals have a zero
+waypoint offset. The `privileged` group also includes remaining path length.
+
+The sampler chooses a route before choosing a spawn. The default mix is 40%
+level, 45% uphill and 15% downhill. Stair routes can end at a landing or
+cross both flights. Within a route, the 1–3, 3–6 and 6–10 m path length
+bands carry weights of 20%, 40% and 40%. After arrival the robot stays
+where it is. Both draws redistribute weight over feasible options only.
+
+Each goal independently gets guidance with probability
+`task.mdp.guidance_probability=0.5`. Set it to 0 for goals alone or 1 for
+continuous guidance. The waypoint follows a shortest path from the robot's
+current graph node, looking ahead `task.mdp.waypoint_lookahead=1.5` metres.
+
+The `navigation` reward adds the reduction in graph distance in metres and
+a +5 arrival bonus. Arrival requires both graph and horizontal distances
+within 0.5 m, a support height error within 0.4 m and no failure. A new
+goal appears in the next observation without resetting the clock. Set
+`task.mdp.terminate_on_success=true` for single-goal evaluation.
+`goals_reached` counts successful arrivals per step and the MDP state
+keeps the episode total in `goals_completed`.
+
+The first build caches shortest path tables in `.cache/newrl/navigation`.
+A 15 cm grid follows tread heights and leaves 40 cm of horizontal clearance
+around walls and furniture. Tables are shared across worlds and keyed by
+layout, graph settings and lookahead. To precompute the default tables
+without starting simulation, run
+
+```sh
+uv run python -c 'from newrl.tasks.office_graph import cache_office_graph; from newrl.terrains import OfficeTerrainConfig; print(cache_office_graph(OfficeTerrainConfig().layout()))'
+```
+
+### Perspective terrain scan
+
+Office uses `PerspectiveHeightMapConfig` for `task.sensors.terrain_scan`.
+The 31 × 21 grid has 0.1 m spacing and a 0.8 m forward offset. Its 651 rays span
+−0.7 to 2.3 m forward and ±1 m laterally at the nominal ground level,
+0.5 m below `base_link`. Rows run from front to back and columns from
+left to right. The grid follows yaw and stays level through pitch and roll.
+
+Each ray starts at the mount and passes through one grid point. It stops at
+the first static terrain intersection or at 4 m range. A wall blocks the
+floor behind it. A lower stair tread can return a hit beyond the grid.
+The actual footprint changes with mount height. All rays aim downward,
+so the scan can miss overhangs above the mount.
+
+`PerspectiveHeightMapObservation` supplies the `extero` group as FP16
+`[3, 31, 21]` hit offsets in metres (forward, left, up) in the mount's yaw
+frame at sample time. A miss returns three zeros. Set `include_valid=True`
+on the term for a fourth channel. The sensor also exposes `valid`,
+`hit_pos_yaw`, `hit_pos_w` and `mount_pos_w`. When `update_every` exceeds
+one, all four fields hold the same sample until the next refresh.
+Use `HeightMapConfig` and `HeightMapObservation` for vertical scans.
+
+### Geometry
 
 Use `task.terrain=office task.collision=newrl` to reuse the mesh with a
 compatible robot and task. The scene builds one static surface across both
@@ -519,21 +577,29 @@ storeys. The two switchback stairs each rise 3.2 m in two flights of ten
 risers. The landing and upper floor supply the last riser of each flight.
 Changing `floor_height` or `stair_steps_per_flight` recomputes the rise.
 
-Each floor has 20 fixed workstations by default. Rows alternate orientation
-and mix widescreen, dual-monitor and laptop desks. The chairs, cabinets and
-equipment share the static collision mesh. The default 3.9 m centre spacing
-leaves at least 2.2 m between stations. Adjust `task.terrain.workstation_spacing`
-(minimum 3.5 m) or use `task.terrain.workstations=false` for the empty shell.
-The generator omits stations near stairwells and spawn points. Smaller layouts
-or wider spacing can leave some rows empty.
+Each floor has four private offices, a six-seat meeting room, a lounge and a
+kitchen. The office and shared wings swap sides upstairs. Every room opens
+onto a corridor through a 1.4 m wide, 2.15 m high doorway. The partitions,
+windows and furnishings are static collision geometry. Room wings require
+at least 15.3 m of interior width, 14.4 m along the wing beyond the stair
+approach and 2.35 m of headroom.
 
-There are nine spawn anchors per level by default. Pass XYZ triples
+The default floor has 12 workstations in the open area and one in each
+private office. Set `task.terrain.workstation_spacing` to change the open
+area spacing (default 3.9 m, minimum 3.5 m). The generator omits stations
+near stairs and spawns. Use `task.terrain.rooms=false` for the open plan
+with 20 stations per default floor. Add `task.terrain.workstations=false`
+to leave the shell empty.
+
+Each level has nine general spawn anchors and two stair approaches. Pass XYZ triples
 in `spawn_locations` to restrict spawning to specific places or a single level.
 
 `scene.terrain.meta["office"]` contains the floor elevations, stair entrances,
 landings, exits, solid parts and spawn anchors in world coordinates.
 Its `workstations` tuple records each station's floor, centre, variant and
-component bounds.
+component bounds. Each entry in `rooms` gives the room number, use, floor,
+interior bounds, doorway centre and fixed shared furniture. Private desks
+are in `workstations`.
 A downward ray from above the entire building will hit the upper floor first.
 Use a ray origin on the robot's current storey when measuring local ground.
 
@@ -904,7 +970,8 @@ returns uint8. An observation group is either all vector terms, flattened and
 concatenated into one vector as before, or all spatial terms concatenated
 along channels into `[sum C, H, W]`. Spatial terms in one group need equal
 `H`, `W` and dtype; mixing kinds or shapes raises. A spatial group's mirror
-reflects only its width (last) dimension, so request it on its own with
+reverses its width (last) dimension and negates any lateral coordinate
+channels. Request a spatial group on its own with
 `env.observation_symmetry_transform((name,))`. `AnymalHikingTrack` exposes its
 trail scan as the spatial group `extero`. Learners that only concatenate
 vectors (`group_width`) reject spatial groups; PPO and PPO SymAug encode them
