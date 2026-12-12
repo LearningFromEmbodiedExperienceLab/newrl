@@ -2,9 +2,21 @@
 
 ## Logging, checkpoints, and distributed runs
 
-The terminal shows a status board: iteration and ETA, rollout rate
-and update time, return plus the highest-weighted reward terms, GPU memory,
-and the W&B run path `entity/project/run_id` when logging is enabled. The GPU
+The training dashboard refreshes up to four times a second and on the final
+iteration. The header shows global frames, steps per world, ETA and throughput.
+Total throughput includes learner updates. Rollout throughput covers collection.
+
+Episode statistics describe the last closed window, including warmup. Signed
+changes compare consecutive windows. When no episodes finish, the dashboard
+still reports reward per step and omits return, length and ending rates.
+Reward terms are ranked by absolute mean contribution per step. Ending rates
+are fractions of completed episodes and can overlap.
+
+The learner panel shows current update metrics. The rollout panel keeps the
+latest sampled timings, labeled with the reporting step, in milliseconds per
+batched step and percent of rollout time. The physics graph includes collision
+and solver work. Wider or taller terminals show more terms and task diagnostics.
+Redirected output stays on one line per update. The GPU
 row is `used/total` in GiB, then PyTorch live memory, PyTorch cache, memory
 outside that allocator, and replay when the learner has one. Replay is already
 included in the PyTorch figure. Checkpoint

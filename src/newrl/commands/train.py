@@ -24,7 +24,8 @@ from newrl.utils.config import dump, main
 from newrl.utils.logging import RunLogger, WandbConfig
 from newrl.utils.profiling import RolloutProfiler
 from newrl.utils.nan_guard import check_metrics_finite, check_module_finite
-from newrl.utils.status import StatusBoard, format_count, format_rate, gpu_memory_row, quiet_simulator_logs
+from newrl.utils.status import StatusBoard, gpu_memory_row, quiet_simulator_logs
+from newrl.utils.training_status import TrainingStatus
 from newrl.utils.memory import CudaMemoryProfiler, replay_bytes, write_memory_chart
 from newrl.utils.distributed import broadcast_module, max_times, rank, training_process, world_size
 
@@ -146,49 +147,6 @@ def train(cfg: TrainConfig) -> None:
         _train(cfg)
 
 
-def _status_rows(
-    cfg: TrainConfig,
-    env: StatefulEnvironment,
-    metrics: dict,
-    *,
-    iteration: int,
-    frames: int,
-    eta: str,
-    wandb_path: str | None = None,
-    gpu: str | None = None,
-) -> list[str]:
-    if "train/return" in metrics:
-        score = f"return {metrics['train/return']:.2f}"
-    elif "train/reward_mean" in metrics:
-        score = f"reward {metrics['train/reward_mean']:.3f}"
-    else:
-        score = "Waiting for the first episode statistics window"
-    ranked = []
-    for group, reward_group in env.mdp.rewards.items():
-        for name, term in reward_group.terms:
-            weight = getattr(term, "weight", None)
-            key = f"train/reward_terms/{group}/{name}"
-            if weight is None or key not in metrics:
-                continue
-            ranked.append((abs(float(weight)), name, metrics[key]))
-    ranked.sort(reverse=True)
-    terms = "   ".join(f"{name} {value:.2f}" for _, name, value in ranked[:3])
-    rows = [
-        f"{cfg.task.name}   iter {iteration + 1}/{cfg.iterations}   ETA {eta}",
-        (
-            f"rollout {format_rate(metrics['performance/rollout_fps'])}"
-            f"   update {metrics['performance/training_time'] * 1000:.0f} ms"
-            f"   frames {format_count(frames)}"
-        ),
-        f"{score}   {terms}".rstrip(),
-    ]
-    if gpu:
-        rows.append(gpu)
-    if wandb_path:
-        rows.append(f"wandb  {wandb_path}")
-    return rows
-
-
 def _train(cfg: TrainConfig) -> None:
     if cfg.status:
         quiet_simulator_logs()
@@ -260,13 +218,16 @@ def _train(cfg: TrainConfig) -> None:
                 else:
                     board.event(message)
         frames = 0
-        latest_episode = {}
+        display = TrainingStatus(
+            task.name, cfg.algo.name, task.num_envs * world_size(), cfg.iterations, cfg.episode_log_interval,
+        )
+        next_refresh = 0.0
 
         def report_collection(stats: CollectionStats, iteration: int) -> None:
-            nonlocal frames, latest_episode
+            nonlocal frames
             for offset, values in stats.episode_windows:
                 check_metrics_finite(values, "episode statistics")
-                latest_episode = values
+                display.record_window(frames + offset, values)
                 if logger is not None:
                     logger.log({**values, "env_frames": frames + offset}, iteration=iteration)
                 if primary and board is None:
@@ -322,7 +283,10 @@ def _train(cfg: TrainConfig) -> None:
             )
             rollout_frames = stats.frames
             if sampler is not None:
-                metrics.update(sampler.read())
+                sample = sampler.read()
+                if sample:
+                    display.record_profile(frames + stats.frames, sample)
+                    metrics.update(sample)
             report_collection(stats, iteration)
             if (replay := replay_bytes(policy)) is not None:
                 metrics["performance/replay_mib"] = replay / 2**20
@@ -346,7 +310,9 @@ def _train(cfg: TrainConfig) -> None:
             minutes, seconds = divmod(remainder, 60)
             eta = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
             setproctitle(f"{title}{eta}")
-            if primary and board is not None:
+            size = board.size if board is not None else None
+            if board is not None and (size is None or training_end >= next_refresh or completed == cfg.iterations):
+                next_refresh = training_end + 0.25
                 gpu = None
                 if env.device.type == "cuda":
                     free, total = torch.cuda.mem_get_info(env.device)
@@ -357,12 +323,12 @@ def _train(cfg: TrainConfig) -> None:
                         reserved=torch.cuda.memory_reserved(env.device),
                         replay=replay,
                     )
-                board.update(_status_rows(
-                    cfg, env, latest_episode | metrics, iteration=iteration, frames=frames, eta=eta,
+                board.update(display.rows(
+                    metrics, completed=completed, eta=eta, size=size,
                     wandb_path=None if logger is None else logger.path,
                     gpu=gpu,
                 ))
-            elif primary:
+            elif primary and board is None:
                 summary = " ".join(f"{key}={value:.4f}" for key, value in metrics.items())
                 print(f"iter={iteration} env_frames={frames} {summary}", flush=True)
             if memory_samples and completed == memory_profile_end:
