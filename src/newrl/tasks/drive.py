@@ -11,7 +11,7 @@ from newrl.assets.robots import (
     assetx_spot_arm_manipulation,
     door,
 )
-from newrl.collision import MujocoCollisionConfig, NewrlCollisionConfig
+from newrl.collision import MujocoCollisionConfig
 from newrl.core.configs import EnvironmentConfig
 from newrl.core.mdp import History, ObservationGroup, RewardGroup
 from newrl.core.objects import ObjectVariants
@@ -25,14 +25,13 @@ from newrl.mdp.observations import (
     BodyLinearVelocity,
     JointPosition,
     JointVelocity,
-    PerspectiveHeightMapObservation,
     ProjectedGravity,
     previous_action,
 )
 from newrl.mdp.observations import (
     JointPosition as PositionObservation,
 )
-from newrl.sensors import ContactSensorConfig, PerspectiveHeightMapConfig
+from newrl.sensors import ContactSensorConfig
 from newrl.tasks.locomotion.arm import ArmCommandObservation, BodyCommandObservation
 from newrl.tasks.locomotion.terms import velocity_command
 from newrl.tasks.manipulation.drive import (
@@ -41,13 +40,6 @@ from newrl.tasks.manipulation.drive import (
     TargetOffset,
 )
 from newrl.tasks.manipulation.external_command import ExternalCommandMDP
-from newrl.tasks.manipulation.office import (
-    Arrival,
-    GoalDistance,
-    NavigationTargets,
-    OfficeNavigationMDP,
-    Progress,
-)
 from newrl.tasks.manipulation.push import (
     BoxGoalDistance,
     BoxOffset,
@@ -57,7 +49,7 @@ from newrl.tasks.manipulation.push import (
     PushPointDistance,
 )
 from newrl.tasks.manipulation.upright import BodyObjectDistance, ObjectUprightness
-from newrl.terrains import OfficeTerrainConfig, PlaneTerrainConfig
+from newrl.terrains import PlaneTerrainConfig
 from newrl.utils.config import cs
 
 from .cameras import mount_cameras
@@ -117,30 +109,6 @@ def _spot_arm(
             **fields,
         ),
     )
-    return task
-
-
-def SpotArmOffice(
-    *, history: int = 4, episode_steps: int = 1000, cameras: tuple[str, ...] = (),
-) -> EnvironmentConfig:
-    """Navigate successive goals across the two-storey office."""
-    task = _spot_arm("SpotArmOffice", history, assetx_spot_arm_collision, OfficeNavigationMDP,
-                     root_xy_noise=0.0)
-    task.terrain = OfficeTerrainConfig()
-    task.sensors["terrain_scan"] = PerspectiveHeightMapConfig()
-    task.mdp.observations["extero"] = ObservationGroup({
-        "terrain_scan": PerspectiveHeightMapObservation("terrain_scan"),
-    })
-    task.collision = NewrlCollisionConfig()
-    task.mdp.observations["task"] = ObservationGroup({"targets": NavigationTargets()})
-    task.mdp.observations["privileged"] = ObservationGroup({
-        **dict(task.mdp.observations["privileged"].terms), "goal_distance": GoalDistance(),
-    })
-    task.mdp.rewards["navigation"] = RewardGroup({
-        "progress": Progress(), "arrival": Arrival(),
-    })
-    task.mdp.truncations["timeout"] = Timeout(episode_steps)
-    mount_cameras(task, cameras)
     return task
 
 
@@ -332,5 +300,5 @@ def SpotArmDoor(
     return task
 
 
-for factory in (SpotArmOffice, SpotArmDrive, SpotArmPush, SpotArmChairDrag, SpotArmDoor):
+for factory in (SpotArmDrive, SpotArmPush, SpotArmChairDrag, SpotArmDoor):
     cs.store(factory.__name__, factory, group="task", factory=True)

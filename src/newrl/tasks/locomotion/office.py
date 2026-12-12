@@ -9,11 +9,12 @@ from tensordict import TensorDict
 
 from newrl.core.markers import Marker
 from newrl.core.mdp import RewardGroup
-from newrl.tasks.office_graph import OfficeGraph, cache_office_graph
 from newrl.utils.config import runtime_field
 from newrl.utils.math import quat_rotate_inverse, yaw_quat
+from newrl.utils.symmetry import SymmetryTransform
 
-from .external_command import ExternalCommandMDP
+from .mdp import LocomotionMDP
+from .office_graph import OfficeGraph, cache_office_graph
 
 
 @dataclass(frozen=True)
@@ -28,6 +29,9 @@ class NavigationTargets:
         (index,), _ = scene.entities["robot"].find_bodies("base_link")
         return replace(self, _index=index)
 
+    def symmetry_transform(self, scene):
+        return SymmetryTransform(range(7), (1, -1, 1, 1, -1, 1, 1))
+
     def __call__(self, physical_state, state):
         pose = physical_state["robot", "body_pose_w"][..., self._index, :]
         yaw = yaw_quat(pose[..., 3:])
@@ -40,6 +44,9 @@ class NavigationTargets:
 class GoalDistance:
     shape: ClassVar = torch.Size((1,))
     physical_fields: ClassVar = frozenset()
+
+    def symmetry_transform(self, scene):
+        return SymmetryTransform([0], [1])
 
     def __call__(self, physical_state, state):
         return state["goal_distance"]
@@ -73,17 +80,54 @@ class _Navigation:
 
 @dataclass(frozen=True)
 class Progress:
+    weight: float = 50.0
     physical_fields: ClassVar = NavigationTargets.physical_fields
     _nav: _Navigation | None = runtime_field()  # noqa: RUF009
 
     @property
     def range(self):
         bound = self._nav.graph.max_distance if self._nav else 0.0
-        return -bound, bound
+        return -bound * self.weight, bound * self.weight
 
     def __call__(self, physical, state):
         _, _, remaining = self._nav.locate(physical, state)
-        return state["goal_distance"] - remaining
+        return self.weight * (state["goal_distance"] - remaining)
+
+
+@dataclass(frozen=True)
+class ScanHeading:
+    """Penalize travel outside the forward scan and turning away from a visible waypoint."""
+
+    travel_weight: float = 0.5
+    waypoint_weight: float = 0.2
+    physical_fields: ClassVar = NavigationTargets.physical_fields | {
+        ("robot", "body_twist_w")
+    }
+    _index: int = runtime_field()
+
+    @property
+    def range(self):
+        return -float("inf"), 0.0
+
+    def _initialize(self, scene):
+        (index,), _ = scene.entities["robot"].find_bodies("base_link")
+        return replace(self, _index=index)
+
+    def __call__(self, physical, state):
+        pose = physical["robot", "body_pose_w"][..., self._index, :]
+        yaw = yaw_quat(pose[..., 3:])
+        velocity = physical["robot", "body_twist_w"][..., self._index, :3]
+        local = quat_rotate_inverse(yaw, velocity)[..., :2]
+        # Zero cost for forward motion or turning in place. Backpedaling
+        # costs twice as much as sidestepping at the same speed.
+        travel = local.norm(dim=-1, keepdim=True) - local[..., :1]
+        offset = quat_rotate_inverse(yaw, state["waypoint"] - pose[..., :3])[..., :2]
+        length = offset.norm(dim=-1, keepdim=True)
+        heading = (length - offset[..., :1]) / length.clamp_min(0.5)
+        return (
+            -self.travel_weight * travel
+            - self.waypoint_weight * heading * state["guided"]
+        )
 
 
 @dataclass(frozen=True)
@@ -143,7 +187,9 @@ class NavigationMarkers:
 
 
 @dataclass
-class OfficeNavigationMDP(ExternalCommandMDP):
+class OfficeNavigationMDP(LocomotionMDP):
+    height: float = 0.52
+    root_xy_noise: float = 0.0
     guidance_probability: float = 0.5
     waypoint_lookahead: float = 1.5
     terminate_on_success: bool = False
@@ -206,7 +252,7 @@ class OfficeNavigationMDP(ExternalCommandMDP):
             state[key] = torch.zeros_like(state["episode_step"], dtype=torch.bool)
         state["goal_distance"] = torch.zeros_like(state["spawn_height"])
         for key in ("goal", "waypoint"):
-            state[key] = torch.zeros_like(state["velocity_command"])
+            state[key] = state["action_history"].new_zeros((num_envs, 3))
         return state
 
     @override

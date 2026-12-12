@@ -6,8 +6,8 @@ from newrl.core.mdp import ObservationGroup
 from newrl.mdp.observations import DepthCameraObservation, RGBCameraObservation
 
 
-def mount_cameras(task: EnvironmentConfig, outputs: tuple[str, ...]) -> None:
-    """Mount the robot's head and wrist cameras and observe their images.
+def mount_cameras(task: EnvironmentConfig, outputs: tuple[str, ...], *, wrist: bool = True) -> None:
+    """Mount the robot's head and optional wrist cameras and observe their images.
 
     An empty ``outputs`` leaves the task blind, which costs nothing: a sensor
     no reader asks for is never built, so a blind task renders nothing and
@@ -22,6 +22,8 @@ def mount_cameras(task: EnvironmentConfig, outputs: tuple[str, ...]) -> None:
     buffers without changing what a trained controller consumes.
     """
     cameras = spot_cameras(outputs)
+    if not wrist and cameras:
+        cameras = {"head": cameras["head"]}
     task.sensors = {**task.sensors, **cameras}
     task.output_physical_fields = (*task.output_physical_fields, *(
         (name, field)

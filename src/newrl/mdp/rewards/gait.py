@@ -116,7 +116,8 @@ class FeetDutyCycle:
     same duration without prescribing a phase offset between feet. While no
     motion is commanded and the base is slower than ``velocity_threshold``,
     the term instead rewards standing: stance time minus swing time, clipped
-    to the same half cycle.
+    to the same half cycle. Set ``always_moving`` for continuous navigation
+    without velocity commands.
     """
 
     sensor: str
@@ -124,6 +125,7 @@ class FeetDutyCycle:
     weight: float
     cycle_time: float = 0.6
     velocity_threshold: float = 0.5
+    always_moving: bool = False
     _num_feet: int | None = runtime_field()
 
     def __post_init__(self) -> None:
@@ -158,6 +160,8 @@ class FeetDutyCycle:
         zero = torch.zeros((), device=air.device, dtype=air.dtype)
         swing = torch.where((air > 0.0) & (air < mode_time), air, zero)
         stance = torch.where((contact > 0.0) & (contact < mode_time), contact, zero)
+        if self.always_moving:
+            return self.weight * (swing + stance).sum(dim=-1, keepdim=True)
         standing = (contact - air).clamp(-mode_time, mode_time)
         speed = self.base(physical_state, mdp_state)[:, 0, :2].norm(dim=-1, keepdim=True)
         commanded = mdp_state["velocity_command"].norm(dim=-1, keepdim=True)
@@ -213,12 +217,13 @@ class FeetTimingVariance:
 
 @dataclass(frozen=True)
 class FootClearance:
-    """Reward swinging feet for clearing a target height over flat ground.
+    """Reward swinging feet for clearing a target height.
 
     This is relic's ``foot_clearance_reward``. Each foot's squared height
     error is weighted by ``tanh(speed_scale * horizontal speed)``, so a
-    planted foot is not asked to lift while a swinging one is. The height is
-    absolute, so the term assumes the feet swing over level ground.
+    planted foot is not asked to lift while a swinging one is. By default the
+    target is above world zero. On stairs, use the support point at lift-off
+    for each swinging foot and ignore feet without a recorded stance.
     """
 
     sensor: str
@@ -226,6 +231,7 @@ class FootClearance:
     target_height: float = 0.1
     scale: float = 0.2236  # relic's sqrt(0.05)
     speed_scale: float = 2.0
+    relative_to_liftoff: bool = False
     _height: BodyHeight | None = runtime_field()
     _velocity: BodyLinearVelocity | None = runtime_field()
 
@@ -241,7 +247,12 @@ class FootClearance:
     def physical_fields(self) -> frozenset[tuple[str, str]]:
         if self._height is None or self._velocity is None:
             return frozenset()
-        return self._height.physical_fields | self._velocity.physical_fields
+        fields = self._height.physical_fields | self._velocity.physical_fields
+        if self.relative_to_liftoff:
+            fields |= {(self.sensor, name) for name in (
+                "last_contact_pose_w", "last_contact_pose_valid", "loaded",
+            )}
+        return fields
 
     def _initialize(self, scene: "Scene") -> Self:
         config = scene.sensors[self.sensor].config
@@ -256,7 +267,13 @@ class FootClearance:
     def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
         if self._height is None or self._velocity is None:
             raise RuntimeError("Initialize foot clearance against a scene before evaluation")
-        error = (self._height(physical_state, mdp_state) - self.target_height).square()
+        height = self._height(physical_state, mdp_state)
+        if self.relative_to_liftoff:
+            contact = physical_state[self.sensor]
+            swing = contact["last_contact_pose_valid"] & ~contact["loaded"]
+            height = height - contact["last_contact_pose_w"][..., 2]
+            height = torch.where(swing, height, self.target_height)
+        error = (height - self.target_height).square()
         speed = self._velocity(physical_state, mdp_state)[..., :2].norm(dim=-1)
         weighted = error * (self.speed_scale * speed).tanh()
         return self.weight * (-weighted.sum(dim=-1, keepdim=True) / self.scale).exp()

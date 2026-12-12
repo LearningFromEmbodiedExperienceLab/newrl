@@ -502,21 +502,28 @@ were observed at.
 
 ## Two-storey office
 
-`SpotArmOffice` places Spot Arm in a furnished 24 × 16 m office. For a wider
+`SpotLocoOffice` places the arm-free Spot in a furnished 24 × 16 m office. For a wider
 layout, run
 
 ```sh
-newrl play task=SpotArmOffice task.terrain.width=20 num_envs=1
+newrl play task=SpotLocoOffice task.terrain.width=20 num_envs=1
 ```
 
 ### Navigation
 
 `OfficeNavigationMDP` gives Spot 20 seconds (1,000 control steps) to reach
-successive goals. A controller or planner writes the external velocity,
-posture and arm commands. The base starts at rest. The `task` observation
-contains the goal XYZ offset from the base in its yaw frame, the waypoint
-offset in the same frame and a guidance flag. Unguided goals have a zero
-waypoint offset. The `privileged` group also includes remaining path length.
+successive goals. The policy controls all 12 leg joints. The `command`
+observation contains the goal XYZ offset from the base in its yaw frame,
+the waypoint offset in the same frame and a guidance flag. Unguided goals
+have a zero waypoint offset. The `privileged` group also includes remaining
+path length. Optional cameras use only the head mount.
+
+Train with the standard PPO observation groups. Both networks receive
+`proprio`, `privileged`, `command` and the `extero` scan.
+
+```sh
+uv run newrl train task=SpotLocoOffice algo=ppo task.num_envs=1024 iterations=2000
+```
 
 The sampler chooses a route before choosing a spawn. The default mix is 40%
 level, 45% uphill and 15% downhill. Stair routes can end at a landing or
@@ -529,8 +536,19 @@ Each goal independently gets guidance with probability
 continuous guidance. The waypoint follows a shortest path from the robot's
 current graph node, looking ahead `task.mdp.waypoint_lookahead=1.5` metres.
 
-The `navigation` reward adds the reduction in graph distance in metres and
-a +5 arrival bonus. Arrival requires both graph and horizontal distances
+The `navigation` reward gives 50 points per metre of net graph progress
+and a +5 arrival bonus. At 50 Hz, 1 m/s of progress earns an average of
+one point per step. To keep the scan facing the direction of travel,
+`scan_heading` applies a penalty of `0.5 × (horizontal speed − forward speed)`.
+Turning in place has no travel cost. Guided goals add a penalty of
+`0.2 × (1 − cos(waypoint bearing))`, fading to zero over the last 0.5 m.
+
+The task shares Spot locomotion's action filtering, random pushes, gait
+and regularization terms. Duty cycle always uses the walking branch.
+Swing clearance uses each foot's support height at lift-off, including
+on the stairs and upper floor.
+
+Arrival requires both graph and horizontal distances
 within 0.5 m, a support height error within 0.4 m and no failure. A new
 goal appears in the next observation without resetting the clock. Set
 `task.mdp.terminate_on_success=true` for single-goal evaluation.
@@ -544,7 +562,7 @@ layout, graph settings and lookahead. To precompute the default tables
 without starting simulation, run
 
 ```sh
-uv run python -c 'from newrl.tasks.office_graph import cache_office_graph; from newrl.terrains import OfficeTerrainConfig; print(cache_office_graph(OfficeTerrainConfig().layout()))'
+uv run python -c 'from newrl.tasks.locomotion.office_graph import cache_office_graph; from newrl.terrains import OfficeTerrainConfig; print(cache_office_graph(OfficeTerrainConfig().layout()))'
 ```
 
 ### Perspective terrain scan

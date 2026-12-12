@@ -21,7 +21,7 @@ port. A value of `0` always requests an OS-assigned port. `viewer.host` changes
 Viser's listen address.
 Both `play` and `play-timeline` accept `speed=0.25`, `speed=0.5`, or
 `speed=1` (default). For example, run
-`newrl play task=SpotArmOffice num_envs=1 speed=0.5`.
+`newrl play task=SpotLocoOffice num_envs=1 speed=0.5`.
 Change **Speed** in the browser during live playback or timeline history.
 The selection also applies when returning to live simulation or branching.
 Playback speed changes wall-clock pacing only. Physics steps and trajectory
@@ -89,13 +89,13 @@ mesh-only terrains show the same triangles in both items so you can toggle
 them apart. The viewer builds the overlay the first time it is enabled.
 Hide the scan overlay with `viewer.terrain_scan_mesh=false`.
 
-In `SpotArmOffice`, green marks the active goal and blue marks the next
+In `SpotLocoOffice`, green marks the active goal and blue marks the next
 waypoint. The blue marker disappears when guidance is off or the waypoint
 coincides with the goal. Toggle each under **Markers → Task**. To show
 guidance for every goal, run
 
 ```sh
-newrl play task=SpotArmOffice task.mdp.guidance_probability=1.0 num_envs=1
+newrl play task=SpotLocoOffice task.mdp.guidance_probability=1.0 num_envs=1
 ```
 
 Under **Markers → Sensors**, **Height scan (terrain_scan)** shows small

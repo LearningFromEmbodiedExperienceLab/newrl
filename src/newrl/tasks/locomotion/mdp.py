@@ -1,4 +1,4 @@
-"""Velocity tracking with task-owned command and physical reset sampling."""
+"""Shared locomotion resets and velocity tracking."""
 
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Self, override
@@ -16,17 +16,10 @@ if TYPE_CHECKING:
 
 
 @dataclass
-class VelocityMDP(MDP):
+class LocomotionMDP(MDP):
+    """Sample legged reset poses independently of task commands."""
+
     entity: str = "robot"
-    vx: tuple[float, float] = (-1.0, 1.0)
-    vy: tuple[float, float] = (-0.8, 0.8)
-    yaw_rate: tuple[float, float] = (-1.0, 1.0)
-    hold_steps: int = 250
-    xy_resample_probability: float = 0.5
-    yaw_resample_probability: float = 0.5
-    heading_probability: float = 0.5
-    heading_range: tuple[float, float] = (-torch.pi, torch.pi)
-    heading_gain: tuple[float, float] = (0.5, 1.0)
     root_body: str = "base"
     seed: int = 0
     joint_position_noise: float = 0.05
@@ -35,22 +28,11 @@ class VelocityMDP(MDP):
     _nominal_pose: TensorDict | None = field(default=None, init=False, repr=False)
     _spawn_locations: torch.Tensor | None = field(default=None, init=False, repr=False)
     _pose_multipliers: torch.Tensor = field(init=False, repr=False, compare=False)
-    _root_body_index: int | None = field(default=None, init=False, repr=False)
     _joint_limits: tuple[torch.Tensor, torch.Tensor] | None = field(
         default=None, init=False, repr=False
     )
 
     def __post_init__(self) -> None:
-        if self.hold_steps < 1:
-            raise ValueError("hold_steps must be positive")
-        if any(lo > hi for lo, hi in (self.vx, self.vy, self.yaw_rate, self.heading_range)):
-            raise ValueError("Command ranges must be ordered")
-        if any(not 0 <= p <= 1 for p in (
-            self.xy_resample_probability, self.yaw_resample_probability, self.heading_probability,
-        )):
-            raise ValueError("Command probabilities must be between zero and one")
-        if not 0 <= self.heading_gain[0] <= self.heading_gain[1] < float("inf"):
-            raise ValueError("heading_gain must be a finite, ordered nonnegative range")
         if min(self.joint_position_noise, self.root_xy_noise, self.root_yaw_noise) < 0:
             raise ValueError("Reset noise amplitudes must be nonnegative")
 
@@ -59,9 +41,7 @@ class VelocityMDP(MDP):
         bound = super()._initialize(scene)
         robot = scene.entities[self.entity]
         if robot.root_q_indices is None:
-            raise ValueError("VelocityMDP requires a robot with one free root joint")
-        if self.heading_probability:
-            (bound._root_body_index,), _ = robot.find_bodies(self.root_body)
+            raise ValueError("LocomotionMDP requires a robot with one free root joint")
         bound._nominal_pose = TensorDict(
             {
                 "root_pose": wp.to_torch(scene.model.joint_q)[robot.root_q_indices],
@@ -81,20 +61,6 @@ class VelocityMDP(MDP):
         )
         return bound
 
-    @property
-    @override
-    def physical_fields(self) -> frozenset[tuple[str, str]] | None:
-        fields = super().physical_fields
-        if fields is None or not self.heading_probability:
-            return fields
-        return fields | {(self.entity, "body_pose_w")}
-
-    @override
-    def visualizations(self) -> tuple["TaskVisualization", ...]:
-        from newrl.visualizations.velocity import VelocityVectors
-
-        return (*super().visualizations(), VelocityVectors(self.entity))
-
     @override
     def initial_state(self, num_envs: int, action_dim: int, device: torch.device) -> TensorDict:
         mdp_state = super().initial_state(num_envs, action_dim, device)
@@ -107,25 +73,13 @@ class VelocityMDP(MDP):
         mdp_state["reset_rng"] = (
             mdp_state["command_rng"] * 48271 + 7919
         ) % 2147483646 + 1
-        mdp_state["command_steps_left"] = torch.zeros_like(worlds)
-        mdp_state["velocity_command"] = mdp_state["action_history"].new_zeros(
-            (num_envs, 3)
-        )
-        mdp_state["heading_target"] = mdp_state["velocity_command"].new_zeros((num_envs, 1))
-        mdp_state["heading_gain"] = mdp_state["velocity_command"].new_zeros((num_envs, 1))
-        mdp_state["heading_mode"] = torch.zeros((num_envs, 1), dtype=torch.bool, device=device)
-        mdp_state["spawn_height"] = mdp_state["velocity_command"].new_zeros(
-            (num_envs, 1)
-        )
+        mdp_state["spawn_height"] = mdp_state["action_history"].new_zeros((num_envs, 1))
         return mdp_state
 
     @property
     @override
     def replay_fields(self) -> tuple[str, ...]:
-        return (
-            *super().replay_fields, "command_rng", "reset_rng",
-            "command_steps_left", "velocity_command", "spawn_height", "heading_target", "heading_mode", "heading_gain",
-        )
+        return (*super().replay_fields, "command_rng", "reset_rng", "spawn_height")
 
     @override
     def prepare_reset(
@@ -136,14 +90,8 @@ class VelocityMDP(MDP):
         next_mdp_state, poses = super().prepare_reset(mdp_state, ids)
         if self._nominal_pose is None or self._joint_limits is None:
             raise RuntimeError(
-                "Bind VelocityMDP to a scene before sampling reset poses"
+                "Bind LocomotionMDP to a scene before sampling reset poses"
             )
-        selected = torch.zeros_like(
-            next_mdp_state["command_steps_left"], dtype=torch.bool
-        )
-        selected[ids] = True
-        self._sample_command(next_mdp_state, selected, reset=True)
-
         pose = self._nominal_pose[ids]
         if isinstance(ids, slice):
             pose = pose.clone()
@@ -167,6 +115,102 @@ class VelocityMDP(MDP):
             min=lower[ids], max=upper[ids]
         )
         poses[self.entity] = pose
+        return next_mdp_state, poses
+
+    @staticmethod
+    def _uniform(
+        rng: torch.Tensor,
+        count: int,
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Park–Miller with one explicit RNG state per world.
+        samples = []
+        for _ in range(count):
+            rng = (rng * 48271) % 2147483647
+            samples.append((rng >> 7).to(dtype) * (1.0 / (1 << 24)))
+        return torch.cat(samples, dim=-1), rng
+
+
+@dataclass
+class VelocityMDP(LocomotionMDP):
+    vx: tuple[float, float] = (-1.0, 1.0)
+    vy: tuple[float, float] = (-0.8, 0.8)
+    yaw_rate: tuple[float, float] = (-1.0, 1.0)
+    hold_steps: int = 250
+    xy_resample_probability: float = 0.5
+    yaw_resample_probability: float = 0.5
+    heading_probability: float = 0.5
+    heading_range: tuple[float, float] = (-torch.pi, torch.pi)
+    heading_gain: tuple[float, float] = (0.5, 1.0)
+    _root_body_index: int | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.hold_steps < 1:
+            raise ValueError("hold_steps must be positive")
+        if any(lo > hi for lo, hi in (self.vx, self.vy, self.yaw_rate, self.heading_range)):
+            raise ValueError("Command ranges must be ordered")
+        if any(not 0 <= p <= 1 for p in (
+            self.xy_resample_probability, self.yaw_resample_probability, self.heading_probability,
+        )):
+            raise ValueError("Command probabilities must be between zero and one")
+        if not 0 <= self.heading_gain[0] <= self.heading_gain[1] < float("inf"):
+            raise ValueError("heading_gain must be a finite, ordered nonnegative range")
+
+    @override
+    def _initialize(self, scene: "Scene") -> Self:
+        bound = super()._initialize(scene)
+        if self.heading_probability:
+            (bound._root_body_index,), _ = scene.entities[self.entity].find_bodies(self.root_body)
+        return bound
+
+    @property
+    @override
+    def physical_fields(self) -> frozenset[tuple[str, str]] | None:
+        fields = super().physical_fields
+        if fields is None or not self.heading_probability:
+            return fields
+        return fields | {(self.entity, "body_pose_w")}
+
+    @override
+    def visualizations(self) -> tuple["TaskVisualization", ...]:
+        from newrl.visualizations.velocity import VelocityVectors
+
+        return (*super().visualizations(), VelocityVectors(self.entity))
+
+    @override
+    def initial_state(self, num_envs: int, action_dim: int, device: torch.device) -> TensorDict:
+        mdp_state = super().initial_state(num_envs, action_dim, device)
+        mdp_state["command_steps_left"] = torch.zeros_like(mdp_state["command_rng"])
+        mdp_state["velocity_command"] = mdp_state["action_history"].new_zeros(
+            (num_envs, 3)
+        )
+        mdp_state["heading_target"] = mdp_state["velocity_command"].new_zeros((num_envs, 1))
+        mdp_state["heading_gain"] = mdp_state["velocity_command"].new_zeros((num_envs, 1))
+        mdp_state["heading_mode"] = torch.zeros((num_envs, 1), dtype=torch.bool, device=device)
+        return mdp_state
+
+    @property
+    @override
+    def replay_fields(self) -> tuple[str, ...]:
+        return (
+            *super().replay_fields, "command_steps_left", "velocity_command",
+            "heading_target", "heading_mode", "heading_gain",
+        )
+
+    @override
+    def prepare_reset(
+        self,
+        mdp_state: TensorDict,
+        ids: torch.Tensor | slice,
+    ) -> tuple[TensorDict, dict[str, TensorDict]]:
+        next_mdp_state, poses = super().prepare_reset(mdp_state, ids)
+        selected = torch.zeros_like(
+            next_mdp_state["command_steps_left"], dtype=torch.bool
+        )
+        selected[ids] = True
+        self._sample_command(next_mdp_state, selected, reset=True)
+
         return next_mdp_state, poses
 
     @override
@@ -234,16 +278,3 @@ class VelocityMDP(MDP):
         mdp_state["command_steps_left"] = torch.where(
             selected, self.hold_steps, mdp_state["command_steps_left"]
         )
-
-    @staticmethod
-    def _uniform(
-        rng: torch.Tensor,
-        count: int,
-        dtype: torch.dtype,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Park–Miller with one explicit RNG state per world.
-        samples = []
-        for _ in range(count):
-            rng = (rng * 48271) % 2147483647
-            samples.append((rng >> 7).to(dtype) * (1.0 / (1 << 24)))
-        return torch.cat(samples, dim=-1), rng

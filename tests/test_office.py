@@ -5,10 +5,12 @@ import newton
 import numpy as np
 import torch
 
+from newrl.assets.robots import assetx_spot
 from newrl.commands.train import TrainConfig
 from newrl.core.env import StatelessEnvironment
-from newrl.tasks.drive import SpotArmOffice
-from newrl.tasks.office_graph import OfficeGraph, cache_office_graph
+from newrl.tasks.locomotion.configs import SpotLocoOffice
+from newrl.tasks.locomotion.office import ScanHeading
+from newrl.tasks.locomotion.office_graph import OfficeGraph, cache_office_graph
 from newrl.terrains import OfficeTerrainConfig
 from newrl.utils.config import cs, dump, load, resolve
 from tests.helpers import zero_action
@@ -19,13 +21,25 @@ class OfficeTests(unittest.TestCase):
         task = resolve(
             TrainConfig,
             [
-                "task=SpotArmOffice",
+                "task=SpotLocoOffice",
                 "task.terrain.length=32",
                 "algo=ppo",
             ],
         ).task
         self.assertEqual(task.terrain, replace(cs.get("terrain", "office"), length=32))
         self.assertEqual(load(dump(task)).terrain, task.terrain)
+        self.assertIs(task.robots["robot"], assetx_spot)
+        self.assertEqual(
+            set(task.mdp.observations), {"proprio", "privileged", "command", "extero"}
+        )
+        self.assertEqual(task.mdp.command_fields, ())
+        self.assertEqual(
+            set(task.mdp.rewards), {"navigation", "regularization", "gait"}
+        )
+        self.assertEqual(task.mdp.truncations["timeout"].steps, 1000)
+        cameras = SpotLocoOffice(cameras=("depth",)).sensors
+        self.assertIn("head", cameras)
+        self.assertNotIn("wrist", cameras)
         builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
         terrain = task.terrain.build(builder)
         self.assertEqual(builder.shape_type, [newton.GeoType.MESH])
@@ -37,6 +51,27 @@ class OfficeTests(unittest.TestCase):
         mesh = task.terrain.layout().mesh()
         np.testing.assert_array_equal(terrain.mesh.vertices, mesh.vertices)
         np.testing.assert_array_equal(terrain.mesh.indices, mesh.indices)
+
+    def test_scan_heading_prefers_forward_travel_and_visible_waypoint(self):
+        term = ScanHeading(_index=0)
+        pose = torch.zeros(6, 1, 7)
+        pose[..., 6] = 1.0
+        # Rotate the last robot to face +Y.
+        pose[-1, 0, 5:] = 0.5**0.5
+        twist = torch.zeros(6, 1, 6)
+        twist[:3, 0, :2] = torch.tensor([[1, 0], [0, 1], [-1, 0]])
+        twist[-1, 0, 1] = 1.0
+        physical = {("robot", "body_pose_w"): pose, ("robot", "body_twist_w"): twist}
+        state = {
+            "guided": torch.tensor([[False]] * 4 + [[True]] * 2),
+            "waypoint": torch.tensor([[0.0, 1.0, 0.0]] * 6),
+        }
+        scores = term(physical, state)
+        torch.testing.assert_close(
+            scores[:, 0], torch.tensor([0.0, -0.5, -1.0, 0.0, -0.2, 0.0])
+        )
+        state["waypoint"][:4] *= -1
+        torch.testing.assert_close(term(physical, state), scores)
 
     def test_workstation_spacing_and_clear_routes(self):
         layout = OfficeTerrainConfig().layout()
@@ -141,12 +176,20 @@ class OfficeTests(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_office_spawn_replay_and_selective_reset(self):
         cfg = replace(
-            SpotArmOffice(),
+            SpotLocoOffice(),
             num_envs=8,
             output_physical_fields=(("robot", "body_pose_w"),),
         )
         env = StatelessEnvironment(cfg)
         sim, mdp, output = env.reset()
+        self.assertEqual(env.action_dim, 12)
+        for name in (
+            "velocity_command",
+            "body_command",
+            "arm_command",
+            "heading_target",
+        ):
+            self.assertNotIn(name, mdp.keys())
         scan = output["observation", "extero"]
         self.assertEqual(scan.shape, (8, 3, 31, 21))
         self.assertEqual(scan.dtype, torch.float16)
@@ -157,7 +200,7 @@ class OfficeTests(unittest.TestCase):
         self.assertTrue(((base_z - height).abs() < 1).all())
         action = zero_action(env)
         after, state, step = env.step(sim, mdp, action)
-        self.assertEqual(step["reward", "navigation"].shape, (8, 2))
+        self.assertEqual(step["reward", "navigation"].shape, (8, 3))
         reset_sim, reset_state, _ = env.reset(
             after, state, env_ids=torch.arange(0, 8, 2, device=env.device)
         )
@@ -205,14 +248,14 @@ class OfficeTests(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_office_arrival_and_guidance(self):
         for terminal in (True, False):
-            cfg = replace(SpotArmOffice(), num_envs=4)
+            cfg = replace(SpotLocoOffice(), num_envs=4)
             cfg.mdp.terminate_on_success = terminal
             cfg.mdp.guidance_probability = float(terminal)
             cfg.terrain = replace(cfg.terrain, spawn_locations=((0.0, 0.0, 0.0),))
             env = StatelessEnvironment(cfg)
             _, state, reset = env.reset()
             self.assertTrue((state["spawn_height"] == 0).all())
-            obs = reset["observation", "task"]
+            obs = reset["observation", "command"]
             self.assertEqual(obs.shape, (4, 7))
             self.assertTrue((obs[:, 6] == float(terminal)).all())
             if not terminal:
@@ -224,6 +267,17 @@ class OfficeTests(unittest.TestCase):
                 state["guided"]
                 & (state["goal"] != state["waypoint"]).any(-1, keepdim=True),
             )
+            physical = env.scene.read(env.state, env.observables).clone()
+            clearance = dict(env.mdp.rewards["gait"].terms)["foot_clearance"]
+            feet = physical["feet_ground"]
+            feet["last_contact_pose_valid"].fill_(True)
+            feet["loaded"].fill_(False)
+            feet["last_contact_pose_w"][..., 2] = 0.0
+            physical["robot", "body_twist_w"][..., 0] = 0.5
+            lower = clearance(physical, state)
+            physical["robot", "body_pose_w"][..., 2] += 3.2
+            feet["last_contact_pose_w"][..., 2] += 3.2
+            torch.testing.assert_close(clearance(physical, state), lower)
             physical = env.scene.read(env.state, env.observables).clone()
             pose = physical["robot", "body_pose_w"]
             pose[:2, 0, :3] = state["goal"][:2]
@@ -238,7 +292,7 @@ class OfficeTests(unittest.TestCase):
                 step["terminated"][:, 0].tolist(), [terminal, True, False, False]
             )
             self.assertEqual(
-                step["reward", "navigation"][0, 0], state["goal_distance"][0, 0]
+                step["reward", "navigation"][0, 0], 50 * state["goal_distance"][0, 0]
             )
             self.assertTrue((next_state["episode_step"] == 1).all())
             self.assertEqual(
