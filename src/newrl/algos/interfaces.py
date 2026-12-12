@@ -1,11 +1,12 @@
 """Structural learner contracts for training dispatch and playback."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import override, TYPE_CHECKING, ClassVar, Protocol, runtime_checkable, Self
 
 from tensordict import TensorDict
 
 if TYPE_CHECKING:
+    from newrl.algos.rollout import EpisodeStats
     from newrl.env import StatefulEnvironment
 
 
@@ -26,11 +27,15 @@ class LearnerConfig(Protocol):
 
 @dataclass
 class CollectionStats:
+    """Global frames collected and closed windows at their frame offsets in this call."""
+
     frames: int
-    metrics: dict[str, float | int]
+    episode_windows: list[tuple[int, dict[str, float | int]]] = field(default_factory=list)
 
 
 class TrainingLearner(Learner, Protocol):
+    episode_stats: "EpisodeStats"
+
     def record(self, transition: TensorDict) -> None: ...
     def collect(self, env: "StatefulEnvironment", carry: TensorDict) -> tuple[TensorDict, CollectionStats]: ...
     def train_op(self) -> dict[str, float]: ...

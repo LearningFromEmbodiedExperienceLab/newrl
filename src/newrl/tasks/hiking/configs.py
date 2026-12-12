@@ -3,24 +3,51 @@
 from newrl.assets.robots import newton_anymal_c
 from newrl.collision import NewrlCollisionConfig
 from newrl.configs import EnvironmentConfig
+from newrl.core.mdp import History, ObservationGroup, RewardGroup
 from newrl.mdp.actions import JointPosition
-from newrl.mdp.base import ObservationGroup, RewardGroup
 from newrl.mdp.episode_ends import TiltTermination, Timeout
-from newrl.mdp.hiking import HikingFailure, HikingFinish, HikingGoal, HikingMDP, HikingProgress
-from newrl.mdp.observations import BodyHeight, BodyLinearVelocity, HeightMapObservation
+from newrl.mdp.observations import (
+    BodyAngularVelocity,
+    BodyHeight,
+    BodyLinearVelocity,
+    HeightMapObservation,
+    ProjectedGravity,
+    previous_action,
+)
+from newrl.mdp.observations import JointPosition as JointPositionObservation
+from newrl.mdp.observations import JointVelocity as JointVelocityObservation
 from newrl.mdp.rewards import ActionRate, UndesiredContact
 from newrl.sensors import ContactSensorConfig, HeightMapConfig
 from newrl.solver_adapters import MujocoSimConfig
+from newrl.tasks.hiking.mdp import (
+    HikingFailure,
+    HikingFinish,
+    HikingGoal,
+    HikingMDP,
+    HikingProgress,
+)
 from newrl.terrains import HikingTrackTerrainConfig
 from newrl.utils.config import cs
-from .common import proprioception
 
 
 def AnymalHikingTrack(*, history: int = 1) -> EnvironmentConfig:
     """Follow a narrow trail with a forward terrain scan and a lookahead goal."""
+    if type(history) is not int or history < 1:
+        raise ValueError("Task history must be a positive integer")
+    position = JointPositionObservation("robot", noise_std=0.05)
+    velocity = JointVelocityObservation("robot", noise_std=0.2)
+    if history > 1:
+        position = History(position, steps=history)
+        velocity = History(velocity, steps=history)
     mdp = HikingMDP(
         observations={
-            "proprio": proprioception("base", history, position_noise=0.05, velocity_noise=0.2),
+            "proprio": ObservationGroup({
+                "joint_pos": position,
+                "joint_vel": velocity,
+                "projected_gravity": ProjectedGravity("robot", "base"),
+                "previous_action": previous_action,
+                "root_ang_vel_b": BodyAngularVelocity("robot", "base", frame="body"),
+            }),
             "privileged": ObservationGroup({
                 "root_lin_vel_b": BodyLinearVelocity("robot", "base", frame="body"),
                 "root_height": BodyHeight("robot", "base"),

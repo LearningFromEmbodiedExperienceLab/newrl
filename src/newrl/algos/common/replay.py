@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import torch
 from tensordict import TensorDict
 
-from newrl.mdp.base import is_spatial
+from newrl.core.mdp.groups import is_spatial
 from newrl.utils.nan_guard import check_finite
 
 if TYPE_CHECKING:

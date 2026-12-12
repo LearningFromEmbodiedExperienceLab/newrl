@@ -9,7 +9,7 @@ from unittest.mock import patch
 import torch
 from tensordict import TensorDict
 
-from newrl.tasks.locomotion import AnymalLocoFlat
+from newrl.tasks.locomotion.configs import AnymalLocoFlat
 from newrl.env import StatelessEnvironment
 from newrl.mdp.episode_ends import Timeout
 from newrl.solver_adapters import MujocoSimConfig, SteelSimConfig

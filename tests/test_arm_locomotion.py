@@ -8,16 +8,17 @@ from tensordict import TensorDict
 
 from newrl.env import StatefulEnvironment, StatelessEnvironment
 from newrl.mdp.episode_ends import Timeout
-from newrl.tasks.locomotion import SpotArmLoco
+from newrl.tasks.locomotion.configs import SpotArmLoco
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class ArmLocomotionTests(unittest.TestCase):
     def test_arm_tracks_command_outside_the_policy(self):
         config = replace(
-            SpotArmLoco(), num_envs=4, graph_capture=False, perturbations={},
+            SpotArmLoco(), num_envs=4, graph_capture=False,
             randomization=None, output_physical_fields=(("robot", "joint_pos"),),
         )
+        config.mdp.perturbations.clear()
         env = StatefulEnvironment(config)
         robot = env.scene.entities["robot"]
         arm, _ = robot.find_joints("arm_.*")

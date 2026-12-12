@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import torch
 from tensordict import TensorDict
 
-from newrl.mdp.base import MDP, ObservationGroup, RewardGroup
+from newrl.core.mdp import MDP, ObservationGroup, RewardGroup
 from newrl.mdp.observations import PreviousAction
 from newrl.mdp.rewards import ActionRate
 from newrl.utils.symmetry import SymmetryTransform

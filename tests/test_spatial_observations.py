@@ -11,8 +11,9 @@ from newrl.algos.common.encoders import ExteroEncoder, spatial_shapes
 from newrl.algos.common.normalization import EmpiricalNormalization
 from newrl.algos.ppo import PPO, PPOConfig
 from newrl.algos.ppo_symaug import PPOSymAug, PPOSymAugConfig
-from newrl.mdp.base import ObservationGroup
-from newrl.mdp.observations import HeightMapObservation, History, LastContactPosition
+from newrl.core.mdp import ObservationGroup
+from newrl.core.mdp import History
+from newrl.mdp.observations import HeightMapObservation, LastContactPosition
 from newrl.utils.symmetry import SymmetryTransform
 
 
@@ -264,7 +265,7 @@ class SpatialShapeTests(unittest.TestCase):
 class HikingExteroTests(unittest.TestCase):
     def test_hiking_scan_is_a_compact_spatial_group(self):
         from newrl.commands import with_used_observations
-        from newrl.tasks.hiking import AnymalHikingTrack
+        from newrl.tasks.hiking.configs import AnymalHikingTrack
         from newrl.env import StatefulEnvironment
 
         task = replace(AnymalHikingTrack(), num_envs=2)

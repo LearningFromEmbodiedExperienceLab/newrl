@@ -182,6 +182,15 @@ next/
 
 ## Scene, terrain, and task
 
+- Keep MDP contracts and lifecycle machinery in `newrl.core.mdp`, reusable
+  components in `newrl.mdp`, and task-specific MDPs and terms in `newrl.tasks`.
+  Import `newrl.tasks.presets` to register the built-in task factories.
+- A task factory may use one private configuration template defined in the
+  same file. Do not build a preset from another preset or chain templates.
+  Share behavior and asset definitions, and keep experiment settings local.
+- Declare disturbances in `mdp.perturbations`. The environment binds the
+  selected MDP's sources and owns their physics execution and checkpoints.
+
 - Unlike mjlab or Isaac Lab, NewRL never scales rewards by `dt`. Environment
   presets and MDP reward terms apply their configured weights directly, without
   timestep scaling. Any reward scaling is the algorithm or trainer's
@@ -239,7 +248,7 @@ next/
   Terms needing physical history declare `state_history` readers; the MDP
   initializes and selectively resets that history, updates it after scoring,
   and includes it in replay state. Preserve gradients through imagined history.
-- Term interfaces live in [terms.py](src/newrl/mdp/terms.py). Resolve scene
+- Term interfaces live in [terms.py](src/newrl/core/mdp/terms.py). Resolve scene
   indices once in `_initialize(scene)`. Terms with `frame="anchor"` read the gravity-aligned
   anchor an anchoring MDP keeps in `mdp_state["anchor_pose"]` (x, y, z, yaw; see
   [anchor.py](src/newrl/mdp/anchor.py)). Observation `shape` excludes the world dimension

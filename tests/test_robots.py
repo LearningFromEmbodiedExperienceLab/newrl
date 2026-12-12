@@ -7,11 +7,11 @@ from unittest.mock import patch
 
 import newton
 
-from newrl.tasks.locomotion import AS2LocoFlat
-from newrl.tasks.locomotion import G1LocoFlat
-from newrl.tasks.locomotion import SpotLocoFlat
-from newrl.tasks.motion_tracking import G1LAFAN1Tracking
-from newrl.mdp.actions import ActionLayout
+from newrl.tasks.locomotion.configs import AS2LocoFlat
+from newrl.tasks.locomotion.configs import G1LocoFlat
+from newrl.tasks.locomotion.configs import SpotLocoFlat
+from newrl.tasks.motion_tracking.configs import G1LAFAN1Tracking
+from newrl.core.mdp import ActionLayout
 from newrl.assets.robots import (
     ActuatorGroup, RobotConfig, assetx_as2, assetx_as2w, assetx_as2w_sphere,
     assetx_g1, assetx_m20s, assetx_spot, assetx_spot_arm, assetx_spot_arm_collision,

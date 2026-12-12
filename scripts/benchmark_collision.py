@@ -13,8 +13,8 @@ import warp as wp
 from tensordict import TensorDict
 
 from newrl.collision import MujocoCollisionConfig, NewrlCollisionConfig, NewtonCollisionConfig
-from newrl.tasks.hiking import AnymalHikingTrack
-from newrl.tasks.locomotion import AnymalLocoFlat
+from newrl.tasks.hiking.configs import AnymalHikingTrack
+from newrl.tasks.locomotion.configs import AnymalLocoFlat
 from newrl.utils.config import cs
 from newrl.env import StatefulEnvironment
 from newrl.terrains import (

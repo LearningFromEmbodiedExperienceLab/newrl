@@ -32,6 +32,7 @@ class FakeEnv:
             "mdp_state": {"episode_step": torch.zeros(3, 1, dtype=torch.long)},
             "reward": {"task": torch.zeros(3, 1)},
             "terminated": torch.zeros(3, 1, dtype=torch.bool),
+            "truncated": torch.zeros(3, 1, dtype=torch.bool),
             "done": torch.zeros(3, 1, dtype=torch.bool),
         }, [3])
         return decision
@@ -91,7 +92,7 @@ class NaNGuardTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_environment_rejects_actions_and_outputs(self):
-        from newrl.tasks.locomotion import AS2WLocoFlat
+        from newrl.tasks.locomotion.configs import AS2WLocoFlat
         from newrl.env import StatefulEnvironment
 
         env = StatefulEnvironment(replace(AS2WLocoFlat(), num_envs=2, graph_capture=False))

@@ -245,7 +245,7 @@ class QflexTests(unittest.TestCase):
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class QflexEnvironmentTests(unittest.TestCase):
     def test_capture_matches_eager(self):
-        from newrl.tasks.locomotion import AS2WLocoFlat
+        from newrl.tasks.locomotion.configs import AS2WLocoFlat
         from newrl.env import StatefulEnvironment
 
         env = StatefulEnvironment(replace(AS2WLocoFlat(), num_envs=2, graph_capture=False))
@@ -280,7 +280,7 @@ class QflexEnvironmentTests(unittest.TestCase):
                 )
 
     def test_compiled_ascent_acting(self):
-        from newrl.tasks.locomotion import AS2WLocoFlat
+        from newrl.tasks.locomotion.configs import AS2WLocoFlat
         from newrl.env import StatefulEnvironment
 
         cfg = QflexConfig(exploration="ascent", num_atoms=11, actor_hidden=(32,), critic_hidden=(32,),
@@ -305,7 +305,7 @@ class QflexEnvironmentTests(unittest.TestCase):
             self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in metrics.values()))
 
     def test_rollout_prior_update_and_checkpoint(self):
-        from newrl.tasks.locomotion import AS2WLocoFlat
+        from newrl.tasks.locomotion.configs import AS2WLocoFlat
         from newrl.env import StatefulEnvironment
 
         cfg = QflexConfig(warmup_steps=4, buffer_steps=12, batch_size=8, n_steps=2, update_every=1,

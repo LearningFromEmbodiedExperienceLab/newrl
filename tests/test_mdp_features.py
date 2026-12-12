@@ -8,7 +8,7 @@ import torch
 from tensordict import TensorDict
 
 from newrl.scene import RobotEntity
-from newrl.mdp.base import MDP, ObservationGroup, RewardGroup
+from newrl.core.mdp import MDP, ObservationGroup, RewardGroup
 from newrl.mdp.metrics import BodyContactCount
 from newrl.mdp.episode_ends import HeightTermination, TiltTermination, Timeout
 from newrl.mdp.observations import BodyHeight, BodyLinearVelocity, ProjectedGravity
@@ -28,10 +28,9 @@ from newrl.mdp.rewards import (
     JointDeviation2,
     JointEnergy1,
     JointVel2,
-    TrackVelocity,
-    VelocityCommandError,
     _JointTerm,
 )
+from newrl.tasks.locomotion.terms import TrackVelocity, VelocityCommandError
 
 
 class MDPTests(unittest.TestCase):
@@ -146,7 +145,7 @@ class MDPTests(unittest.TestCase):
         self.assertEqual(reward.physical_fields, frozenset({("robot", "projected_gravity")}))
 
     def test_velocity_independent_resampling_and_replay(self):
-        from newrl.mdp.velocity import VelocityMDP
+        from newrl.tasks.locomotion.mdp import VelocityMDP
 
         mdp = VelocityMDP(heading_probability=0)
         state = mdp.initial_state(512, 1, torch.device('cpu'))
@@ -171,7 +170,7 @@ class MDPTests(unittest.TestCase):
         self.assertTrue((~xy & ~yaw & selected[:, 0]).any())
 
     def test_velocity_heading_reset_step_and_wrap(self):
-        from newrl.mdp.velocity import VelocityMDP
+        from newrl.tasks.locomotion.mdp import VelocityMDP
         from newrl.utils.math import quat_from_yaw
 
         mdp = VelocityMDP(heading_probability=1, heading_gain=(2., 2.), yaw_rate=(-1., 1.))
@@ -255,7 +254,7 @@ class MDPTests(unittest.TestCase):
         torch.testing.assert_close(velocity.grad, torch.tensor([[1., 1.], [0., 0.], [1., 1.]]))
 
     def test_velocity_rewards_use_old_command_and_endings_use_new_command(self):
-        from newrl.mdp.velocity import VelocityMDP
+        from newrl.tasks.locomotion.mdp import VelocityMDP
 
         def command(physical, state):
             return state['velocity_command']

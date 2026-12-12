@@ -8,8 +8,8 @@ from tensordict import TensorDict
 from newrl.algos.genpo import GenPOConfig
 from newrl.algos.ppo_symaug import PPOSymAugConfig
 from tests.helpers import assert_capture_matches_eager
-from newrl.mdp.base import ObservationGroup
-from newrl.mdp.observations import velocity_command
+from newrl.core.mdp import ObservationGroup
+from newrl.tasks.locomotion.terms import velocity_command
 from newrl.utils.symmetry import SymmetryTransform, mirrored
 
 

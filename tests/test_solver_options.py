@@ -8,7 +8,7 @@ import unittest
 import torch
 from tensordict import TensorDict
 
-from newrl.tasks.locomotion import AnymalLocoFlat
+from newrl.tasks.locomotion.configs import AnymalLocoFlat
 from newrl.env import SolverCapacityError, StatelessEnvironment
 from newrl.solver_adapters import MujocoSimConfig, SteelSimConfig
 

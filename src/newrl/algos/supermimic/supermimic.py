@@ -18,8 +18,8 @@ from newrl.algos.common.modules import MLP, Value, hold_out_net
 from newrl.algos.common.normalization import EmpiricalNormalization, RewardNormalization
 from newrl.algos.common.optimizer import build_optimizer
 from newrl.algos.common.capture import CapturedUpdate
-from newrl.mdp.base import ObservationGroup, MDP
-from newrl.mdp.motion_tracking import MotionTrackingMDP
+from newrl.core.mdp import ObservationGroup, MDP
+from newrl.tasks.motion_tracking.mdp import MotionTrackingMDP
 from newrl.mdp.observations import BodyPosition
 from newrl.utils.config import cs
 from ..common.replay import ReplayBuffer

@@ -6,7 +6,8 @@ import torch
 from tensordict import TensorDict
 
 from newrl.configs import EnvironmentConfig
-from newrl.mdp.observations import History, JointPosition, JointVelocity
+from newrl.core.mdp import History
+from newrl.mdp.observations import JointPosition, JointVelocity
 from newrl.utils.config import ConfigStore, cs, dump, load, resolve
 from newrl.commands.train import TrainConfig
 
@@ -56,7 +57,12 @@ class TaskFactoryTests(unittest.TestCase):
             self.assertEqual(load(dump(rough)), rough)
 
     def test_cli_resolution_roundtrip_and_nested_overrides(self):
-        config = resolve(TrainConfig, ["task.num_envs=4", "task=G1LocoFlat(history=4)", "algo=sac"])
+        config = resolve(TrainConfig, [
+            "task.num_envs=4", "task=G1LocoFlat(history=4)", "algo=sac",
+            "task.mdp.perturbations.push.acceleration=(0.5,1.5)",
+        ])
+        self.assertEqual(config.task.mdp.perturbations["push"].acceleration, (0.5, 1.5))
+        self.assertNotEqual(config.task.mdp.perturbations, cs.get("task", "G1LocoFlat").mdp.perturbations)
         self.assertEqual(config.task.num_envs, 4)
         term = dict(config.task.mdp.observations["proprio"].terms)["joint_pos"]
         self.assertIsInstance(term, History)

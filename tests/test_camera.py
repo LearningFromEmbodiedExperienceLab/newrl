@@ -7,9 +7,9 @@ from math import pi
 import torch
 from tensordict import TensorDict
 
-from newrl.tasks.locomotion import AS2WLocoFlat
+from newrl.tasks.locomotion.configs import AS2WLocoFlat
 from newrl.env import StatelessEnvironment
-from newrl.mdp.base import ObservationGroup
+from newrl.core.mdp import ObservationGroup
 from newrl.mdp.observations import DepthCameraObservation, RGBCameraObservation
 from newrl.sensors import CameraConfig
 from newrl.sensors.camera import camera_refresh_mask

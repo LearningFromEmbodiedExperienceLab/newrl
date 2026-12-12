@@ -80,8 +80,9 @@ configs contain the fully constructed terms, so playback restores their shapes.
 Observation terms can also request history directly:
 
 ```python
-from newrl.mdp.base import ObservationGroup
-from newrl.mdp.observations import History, JointPosition, JointVelocity
+from newrl.core.mdp import ObservationGroup
+from newrl.core.mdp import History
+from newrl.mdp.observations import JointPosition, JointVelocity
 
 cfg.mdp.observations["joint_history"] = ObservationGroup({
     "position": History(JointPosition("robot"), steps=4),
@@ -236,10 +237,10 @@ per control step, with the contact sensor's default 1 N load threshold.
 contact sensor and ends the episode if any monitored body is loaded.
 
 The `LocoFlat` tasks apply random horizontal pushes to the robot's base by
-default. Adjust the pulse settings under `task.perturbations.push`.
+default. Adjust the pulse settings under `task.mdp.perturbations.push`.
 
 ```sh
-newrl train task=AnymalLocoFlat algo=ppo 'task.perturbations.push.acceleration=(0.5,1.5)'
+newrl train task=AnymalLocoFlat algo=ppo 'task.mdp.perturbations.push.acceleration=(0.5,1.5)'
 ```
 
 Each world waits 2–5 seconds after reset and between pulses. A pulse lasts
@@ -252,12 +253,11 @@ The link-local point moves with the link, so the torque about its center of
 mass is recomputed every physics substep. The force magnitude is the nominal
 total mass of the target entity times a sampled acceleration of 1–3 m/s².
 Set `wait_s`, `duration_s`, `acceleration`, or `seed` under
-`task.perturbations.push` to change those defaults. Sampled times round up to
+`task.mdp.perturbations.push` to change those defaults. Sampled times round up to
 whole control steps.
 
-In Python, pass `perturbations={}` to a task factory for an unperturbed
-rollout, or supply a custom mapping such as
-`perturbations={"push": RandomForcePulse(body="trunk")}`.
+In Python, use `task.mdp.perturbations.clear()` to disable disturbances or set
+`task.mdp.perturbations = {"push": RandomForcePulse(body="trunk")}`.
 Named sources have separate per-world RNG state and their forces add together.
 Simulator checkpoints preserve the schedules, active forces, and contact points for replay.
 In the browser viewer, the **Applied force (push)** overlay points toward the
@@ -686,7 +686,7 @@ cabinet, are robots; see [Articulated fixtures and mechanisms](#articulated-fixt
 
 ```python
 from dataclasses import replace
-from newrl.tasks.locomotion import G1LocoFlat
+from newrl.tasks.locomotion.configs import G1LocoFlat
 from newrl.assets.objects import BoxConfig, ObjectVariants, TableConfig
 from newrl.sensors import ContactSensorConfig
 
@@ -769,7 +769,7 @@ shut drawers; pass `drawer(snap=None)` for free slides.
 ```python
 from dataclasses import replace
 from newrl.assets.robots import door
-from newrl.tasks.locomotion import G1LocoFlat
+from newrl.tasks.locomotion.configs import G1LocoFlat
 
 def front_door():
     return door(position=(2.0, 0.0, 0.0))

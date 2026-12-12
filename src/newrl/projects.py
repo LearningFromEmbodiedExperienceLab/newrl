@@ -28,7 +28,7 @@ def load_projects() -> None:
         raise ValueError("Installed NewRL projects must have distinct entry-point names")
     if projects:
         import newrl.algos  # noqa: F401
-        import newrl.tasks  # noqa: F401
+        import newrl.tasks.presets  # noqa: F401
 
     for project in projects:
         if project.name not in _loaded_projects:
@@ -178,7 +178,7 @@ where = ["src"]
         '''"""Project presets for the NewRL commands."""
 
 from dataclasses import replace
-from newrl.tasks.locomotion import AnymalLocoFlat
+from newrl.tasks.locomotion.configs import AnymalLocoFlat
 
 
 def register(store, project):

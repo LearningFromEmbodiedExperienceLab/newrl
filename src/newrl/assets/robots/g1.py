@@ -121,6 +121,14 @@ def g1_actuators() -> tuple[ActuatorGroup, ...]:
     )
 
 
+def g1_action_scales(factor: float = 0.25) -> dict[str, float]:
+    return {
+        pattern: factor * group.effort_limit / group.stiffness
+        for group in g1_actuators()
+        for pattern in group.joint_names
+    }
+
+
 def assetx_g1() -> RobotConfig:
     """mjlab's 29-DoF G1 with its bent-knee pose and implicit motor gains."""
     bundle = cooked_robot("g1", robot_model_dir())

@@ -1,12 +1,12 @@
 """Velocity MDP whose command is written by an outer loop."""
 
-from dataclasses import dataclass, field, replace
-from typing import Self, TYPE_CHECKING, override
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Self, override
 
 import torch
 from tensordict import TensorDict
 
-from .velocity import VelocityMDP
+from newrl.tasks.locomotion.mdp import VelocityMDP
 
 if TYPE_CHECKING:
     from newrl.scene import Scene
@@ -129,44 +129,3 @@ class ExternalCommandMDP(VelocityMDP):
     ) -> dict[str, torch.Tensor]:
         # The outer loop owns every command, so none of them advance here.
         return {"velocity_command": state["velocity_command"]}
-
-
-def external_command_task(
-    task,
-    *,
-    mdp_type: type[ExternalCommandMDP] = ExternalCommandMDP,
-    arm_joints: str | tuple[str, ...] | None = None,
-    **fields,
-):
-    """Rebuild a trained velocity task with its command driven from outside.
-
-    Keeps the observation groups, sensors, action layout and physics of the task
-    the controller trained on, which is what the controller's weights are bound
-    to. Keeps its terminations, which say the robot fell and so outlive the
-    curriculum. Drops the rewards, metrics and truncations that scored the
-    curriculum; a downstream task adds its own. Drops the perturbations and
-    domain randomization too: they hardened the controller, and a planner's
-    worlds must share one model and one disturbance-free future for their
-    costs to compare draws rather than worlds.
-    """
-    mdp = task.mdp
-    inherited = {
-        name: getattr(mdp, name)
-        for name in (
-            "root_body", "entity", "actions", "observations", "terminations", "noise_seed",
-        )
-    }
-    external = mdp_type(
-        **inherited,
-        **fields,
-        arm_joints=arm_joints,
-        heading_probability=0.0,
-        vx=(0.0, 0.0),
-        vy=(0.0, 0.0),
-        yaw_rate=(0.0, 0.0),
-        root_xy_noise=mdp.root_xy_noise,
-        root_yaw_noise=mdp.root_yaw_noise,
-        joint_position_noise=mdp.joint_position_noise,
-        seed=mdp.seed,
-    )
-    return replace(task, mdp=external, perturbations={}, randomization=None)

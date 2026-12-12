@@ -3,103 +3,71 @@
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from math import isfinite
-from typing import Self, TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar, Self
 
 import torch
 import warp as wp
 from tensordict import TensorDict
 
+from newrl.mdp.observations import BodyHeight
+from newrl.mdp.rewards.common import weighted_range
 from newrl.utils.config import runtime_field
-
-from ..observations import BodyAngularVelocity, BodyLinearVelocity
-from .common import weighted_range
+from newrl.utils.math import quat_rotate_inverse
 
 if TYPE_CHECKING:
     from newrl.scene import Scene
 
 
-def command_error(
-    velocity: BodyLinearVelocity | BodyAngularVelocity,
-    components: slice,
-    physical_state: TensorDict,
-    mdp_state: TensorDict,
-) -> torch.Tensor:
-    """Measured minus commanded velocity for the selected command components."""
-    measured = velocity(physical_state, mdp_state)[:, 0, components]
-    return measured - mdp_state["velocity_command"][:, components]
-
-
 @dataclass(frozen=True)
-class TrackVelocity:
-    """Exponentially reward matching a command component in the yaw frame.
+class ReferenceMotion:
+    """Current reference root and future root/joints in the robot root frame."""
 
-    ``exp(-‖v - cmd‖² / σ²)`` saturates for large error, so a standing robot
-    can get almost no gradient. ``auto_scale`` raises σ to √2 ‖cmd‖ so the
-    steepest slope sits at the standstill error, never below the configured σ.
-    """
-
-    velocity: BodyLinearVelocity | BodyAngularVelocity
-    components: slice
-    weight: float
-    sigma: float
-    auto_scale: bool = False # FIXME: deprecated, will be removed
+    entity: str = "robot"
+    root_body: str = "pelvis"
+    goal_frames: int = 10
+    _root: int | None = runtime_field()
+    _joints: int | None = runtime_field()
 
     def __post_init__(self) -> None:
-        if not isfinite(self.sigma) or self.sigma <= 0:
-            raise ValueError("TrackVelocity sigma must be finite and positive")
-
-    @property
-    def range(self) -> tuple[float, float]:
-        return weighted_range(self.weight, 1.0)
+        if self.goal_frames < 1:
+            raise ValueError("goal_frames must be positive")
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
-        return self.velocity.physical_fields
-
-    def _initialize(self, scene: "Scene") -> Self:
-        return replace(self, velocity=self.velocity._initialize(scene))
-
-    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
-        error = command_error(self.velocity, self.components, physical_state, mdp_state)
-        squared_error = error.square().sum(dim=-1, keepdim=True)
-        sigma2 = self.sigma**2
-        if self.auto_scale:
-            target = mdp_state["velocity_command"][:, self.components]
-            sigma2 = (2.0 * target.square().sum(dim=-1, keepdim=True)).clamp_min(sigma2)
-        return self.weight * (-squared_error / sigma2).exp()
-
-
-@dataclass(frozen=True)
-class VelocityCommandError:
-    """Penalize the command error norm with a constant slope.
-
-    ``-w ‖v - cmd‖``. The exponential score of :class:`TrackVelocity` flattens
-    once the error passes a few sigma, so a policy that stands still feels
-    almost no pull toward the command and can settle there to save actuation
-    cost. This slope is the same at every error, which removes that plateau.
-    """
-
-    velocity: BodyLinearVelocity | BodyAngularVelocity
-    components: slice
-    weight: float
+        return frozenset({(self.entity, "body_pose_w")})
 
     @property
-    def range(self) -> tuple[float, float]:
-        return weighted_range(-self.weight)
-
-    @property
-    def physical_fields(self) -> frozenset[tuple[str, str]]:
-        return self.velocity.physical_fields
+    def shape(self) -> torch.Size:
+        if self._joints is None:
+            raise RuntimeError("Bind ReferenceMotion before reading its shape")
+        return torch.Size((9 + self.goal_frames * (9 + self._joints),))
 
     def _initialize(self, scene: "Scene") -> Self:
-        return replace(self, velocity=self.velocity._initialize(scene))
+        robot = scene.entities[self.entity]
+        (root,), _ = robot.find_bodies(self.root_body)
+        return replace(self, _root=root, _joints=robot.joint_q_indices.shape[-1])
 
     def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
-        error = command_error(self.velocity, self.components, physical_state, mdp_state)
-        # Floor the squared norm so the gradient stays finite at zero error,
-        # which imagined rollouts differentiate through.
-        norm = error.square().sum(dim=-1, keepdim=True).clamp_min(1e-12).sqrt()
-        return -self.weight * norm
+        from newrl.utils.math import quat_conjugate, quat_mul, quat_to_6d
+
+        if self._root is None:
+            raise RuntimeError("Bind ReferenceMotion before evaluating it")
+        root = physical_state[self.entity, "body_pose_w"][..., self._root, :]
+        reference = mdp_state["reference", "root_pose"]
+        current = torch.cat((
+            quat_rotate_inverse(root[..., 3:], reference[..., :3] - root[..., :3]),
+            quat_to_6d(quat_mul(quat_conjugate(root[..., 3:]), reference[..., 3:])),
+        ), -1)
+        future = mdp_state["future_reference"]
+        if future.batch_size[-1] != self.goal_frames:
+            raise ValueError("ReferenceMotion goal_frames differs from MotionTrackingMDP")
+        q = root[..., None, 3:].expand_as(future["root_pose"][..., 3:])
+        goals = torch.cat((
+            quat_rotate_inverse(q, future["root_pose"][..., :3] - root[..., None, :3]),
+            quat_to_6d(quat_mul(quat_conjugate(q), future["root_pose"][..., 3:])),
+            future["joint_pos"],
+        ), -1).flatten(-2)
+        return torch.cat((current, goals), -1)
 
 
 @dataclass(frozen=True)
@@ -198,3 +166,50 @@ class TrackBodyMotion:
         if self.mean_body_scores:
             return self.weight * (-error / self.sigma**2).exp().mean(-1, keepdim=True)
         return self.weight * (-error.mean(-1, keepdim=True) / self.sigma**2).exp()
+
+@dataclass(frozen=True)
+class ClipEnd:
+    """Truncate at the last reference frame without crossing clip boundaries."""
+
+    physical_fields: ClassVar[frozenset] = frozenset()
+
+    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
+        return mdp_state["clip_end"]
+
+
+@dataclass(frozen=True)
+class TrackingDeviation:
+    """Terminate on reference-relative root height or projected-gravity error."""
+
+    body: BodyHeight
+    quantity: str = "height"
+    threshold: float = 0.25
+    softness: float = 0.02
+
+    def __post_init__(self) -> None:
+        if self.quantity not in ("height", "tilt") or self.threshold <= 0 or self.softness <= 0:
+            raise ValueError("Tracking deviation requires height/tilt and a positive threshold")
+
+    @property
+    def physical_fields(self) -> frozenset[tuple[str, str]]:
+        return self.body.physical_fields
+
+    def _initialize(self, scene: "Scene") -> Self:
+        return replace(self, body=self.body._initialize(scene))
+
+    def error(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
+        pose = physical_state[self.body.entity, "body_pose_w"].index_select(-2, self.body._indices)[..., 0, :]
+        target = mdp_state["reference", "root_pose"]
+        if self.quantity == "height":
+            error = (pose[..., 2:3] - target[..., 2:3]).abs()
+        else:
+            actual_z = 2 * pose[..., 3:5].square().sum(-1, keepdim=True) - 1
+            target_z = 2 * target[..., 3:5].square().sum(-1, keepdim=True) - 1
+            error = (actual_z - target_z).abs()
+        return error
+
+    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
+        return self.error(physical_state, mdp_state) > self.threshold
+
+    def survival(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
+        return ((self.threshold - self.error(physical_state, mdp_state)) / self.softness).sigmoid()

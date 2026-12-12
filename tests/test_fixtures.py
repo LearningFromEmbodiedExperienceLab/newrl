@@ -17,7 +17,7 @@ from newrl.mdp.actions import JointPosition, JointVelocity
 from newrl.mechanisms import Latch, Snap
 from newrl.scene import Scene
 from newrl.solver_adapters import SteelSimConfig
-from newrl.tasks.locomotion import AS2LocoFlat
+from newrl.tasks.locomotion.configs import AS2LocoFlat
 from newrl.utils.config import dump, load
 
 LOCKED = ("door", "latch_locked")

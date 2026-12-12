@@ -13,11 +13,11 @@ import torch
 import torch.distributed as dist
 from tensordict import TensorDict
 
-from newrl.algos.interfaces import TrainingConfig, Learner
+from newrl.algos.interfaces import CollectionStats, TrainingConfig, Learner
 from newrl.algos.rollout import learner_reset
 from newrl.commands import with_used_observations
 from newrl.configs import EnvironmentConfig
-import newrl.tasks  # Register built-in task presets.
+import newrl.tasks.presets  # Register built-in task presets.
 from newrl.env import StatefulEnvironment
 from newrl.projects import load_projects
 from newrl.utils.config import dump, main
@@ -38,6 +38,7 @@ class TrainConfig:
     iterations: int = 2000
     logger: WandbConfig = field(default_factory=WandbConfig)
     checkpoint_interval: int = 250
+    episode_log_interval: int = 500
     compile_policy: bool = True
     memory_profile_iters: int = 5
     memory_profile_warmup: int = 2
@@ -46,6 +47,8 @@ class TrainConfig:
     status: bool = True
 
     def __post_init__(self) -> None:
+        if type(self.episode_log_interval) is not int or self.episode_log_interval < 1:
+            raise ValueError("episode_log_interval must be a positive integer")
         if self.checkpoint_interval < 0:
             raise ValueError("checkpoint_interval must be non-negative")
         if self.memory_profile_iters < 0 or self.memory_profile_warmup < 0:
@@ -146,8 +149,10 @@ def _status_rows(
 ) -> list[str]:
     if "train/return" in metrics:
         score = f"return {metrics['train/return']:.2f}"
-    else:
+    elif "train/reward_mean" in metrics:
         score = f"reward {metrics['train/reward_mean']:.3f}"
+    else:
+        score = "Waiting for the first episode statistics window"
     ranked = []
     for group, reward_group in env.mdp.rewards.items():
         for name, term in reward_group.terms:
@@ -221,6 +226,7 @@ def _train(cfg: TrainConfig) -> None:
     if profiler is not None:
         memory_metrics.update(profiler.end_phase("env_build"))
     policy = cfg.algo.build(env)
+    policy.episode_stats.interval = cfg.episode_log_interval
     if world_size() > 1:
         broadcast_module(policy)
     torch.manual_seed(worker_seed)
@@ -242,12 +248,25 @@ def _train(cfg: TrainConfig) -> None:
                 else:
                     board.event(message)
         frames = 0
+        latest_episode = {}
+
+        def report_collection(stats: CollectionStats, iteration: int) -> None:
+            nonlocal frames, latest_episode
+            for offset, values in stats.episode_windows:
+                check_metrics_finite(values, "episode statistics")
+                latest_episode = values
+                if logger is not None:
+                    logger.log({**values, "env_frames": frames + offset}, iteration=iteration)
+                if primary and board is None:
+                    summary = " ".join(f"{key}={value:.4f}" for key, value in values.items())
+                    print(f"env_frames={frames + offset} {summary}", flush=True)
+            frames += stats.frames
 
         # Optional warmup phase
         warmup = getattr(policy, "warmup", None)
         if warmup is not None:
             carry, stats = warmup(env, carry)
-            frames += stats.frames
+            report_collection(stats, 0)
 
         loop_start = perf_counter()
         for iteration in range(cfg.iterations):
@@ -266,15 +285,13 @@ def _train(cfg: TrainConfig) -> None:
             if sample_memory:
                 memory_metrics.update(profiler.end_phase("rollout"))
                 memory_metrics.update(profiler.rollout(policy, carry))
-            metrics = dict(stats.metrics)
-            if sample_memory:
                 profiler.begin_phase()
             training_start = perf_counter()
             update_metrics = policy.train_op()
             if cfg.nan_guard:
                 check_metrics_finite(update_metrics, f"learner update metrics (iteration {iteration})")
                 check_module_finite(policy, f"learner state after update (iteration {iteration})")
-            metrics.update(update_metrics)
+            metrics = dict(update_metrics)
             training_end = perf_counter()
             if sample_memory:
                 memory_metrics.update(profiler.end_phase("update"))
@@ -288,6 +305,7 @@ def _train(cfg: TrainConfig) -> None:
                 (rollout_time, training_end - training_start, training_end - iteration_start), env.device
             )
             rollout_frames = stats.frames
+            report_collection(stats, iteration)
             if (replay := replay_bytes(policy)) is not None:
                 metrics["performance/replay_mib"] = replay / 2**20
             metrics.update(
@@ -300,9 +318,8 @@ def _train(cfg: TrainConfig) -> None:
                     "env_frames": frames,
                 }
             )
-            frames += rollout_frames
             if logger is not None:
-                logger.log(metrics, step=iteration)
+                logger.log(metrics, iteration=iteration + 1)
             completed = iteration + 1
             remaining = round(
                 (perf_counter() - loop_start) / completed * (cfg.iterations - completed)
@@ -323,7 +340,7 @@ def _train(cfg: TrainConfig) -> None:
                         replay=replay,
                     )
                 board.update(_status_rows(
-                    cfg, env, metrics, iteration=iteration, frames=frames, eta=eta,
+                    cfg, env, latest_episode | metrics, iteration=iteration, frames=frames, eta=eta,
                     wandb_path=None if logger is None else logger.path,
                     gpu=gpu,
                 ))

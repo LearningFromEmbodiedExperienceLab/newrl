@@ -17,7 +17,7 @@ from torch import nn
 from .normalization import EmpiricalNormalization
 
 if TYPE_CHECKING:
-    from newrl.mdp.base import MDP
+    from newrl.core.mdp import MDP
     from newrl.utils.symmetry import SymmetryTransform
 
 

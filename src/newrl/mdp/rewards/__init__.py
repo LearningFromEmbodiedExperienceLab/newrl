@@ -12,7 +12,6 @@ from .gait import (
     RaibertHeuristic,
 )
 from .joints import JointAcc2, JointDeviation2, JointEnergy1, JointLimit, JointVel2
-from .tracking import TrackBodyMotion, TrackVelocity, VelocityCommandError
 
 # Tests and serializers historically used the leading-underscore name.
 _JointTerm = JointTerm
@@ -39,10 +38,7 @@ __all__ = (
     "SoftLandingForce",
     "SoftLandingSpeed",
     "Survival",
-    "TrackBodyMotion",
-    "TrackVelocity",
     "UndesiredContact",
-    "VelocityCommandError",
     "_JointTerm",
     "_weighted_range",
 )

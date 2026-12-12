@@ -2,7 +2,7 @@
 
 from newrl.assets.robots import spot_cameras
 from newrl.configs import EnvironmentConfig
-from newrl.mdp.base import ObservationGroup
+from newrl.core.mdp import ObservationGroup
 from newrl.mdp.observations import DepthCameraObservation, RGBCameraObservation
 
 

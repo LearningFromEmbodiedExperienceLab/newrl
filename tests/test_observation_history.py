@@ -7,8 +7,9 @@ from types import SimpleNamespace
 import torch
 from tensordict import TensorDict
 
-from newrl.mdp.base import MDP, ObservationGroup
-from newrl.mdp.observations import History, JointPosition, JointVelocity, previous_action
+from newrl.core.mdp import MDP, ObservationGroup
+from newrl.core.mdp import History
+from newrl.mdp.observations import JointPosition, JointVelocity, previous_action
 
 
 class ObservationHistoryTests(unittest.TestCase):
@@ -95,7 +96,7 @@ class ObservationHistoryTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_environment_checkpoint_replay_and_partial_reset(self):
-        from newrl.tasks.locomotion import AS2WLocoFlat
+        from newrl.tasks.locomotion.configs import AS2WLocoFlat
         from newrl.env import StatefulEnvironment, StatelessEnvironment
         cfg = replace(AS2WLocoFlat(), num_envs=2, graph_capture=True, substeps=3, deterministic=True)
         cfg.mdp.observations["history"] = ObservationGroup({

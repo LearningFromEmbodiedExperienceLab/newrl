@@ -1,16 +1,14 @@
 """Velocity tracking with task-owned command and physical reset sampling."""
 
-from typing import override, Self, TYPE_CHECKING
-
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Self, override
 
 import torch
 import warp as wp
 from tensordict import TensorDict
 
+from newrl.core.mdp import MDP
 from newrl.utils.math import quat_from_yaw, quat_mul, wrap_to_pi
-
-from .base import MDP
 
 if TYPE_CHECKING:
     from newrl.scene import Scene

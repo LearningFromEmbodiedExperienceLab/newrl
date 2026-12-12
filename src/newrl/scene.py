@@ -11,7 +11,7 @@ import torch
 import warp as wp
 from tensordict import TensorDict
 
-from .mdp.actions import ActionLayout
+from .core.mdp import ActionLayout
 from .assets.objects import ObjectVariants
 from .randomization import DomainRandomization
 from .assets.robots.config import scalar_joints
@@ -26,7 +26,7 @@ from .utils.string import resolve_scene_names
 
 if TYPE_CHECKING:
     from newrl.configs import EnvironmentConfig
-    from newrl.mdp.base import MDP
+    from newrl.core.mdp import MDP
 
 # Physical fields every entity supports, besides its model parameters.
 _ENTITY_FIELDS = frozenset({

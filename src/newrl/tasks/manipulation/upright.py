@@ -2,20 +2,26 @@
 
 from dataclasses import dataclass, field, replace
 from math import isfinite, pi
-from typing import ClassVar, Literal, Self, TYPE_CHECKING, override
+from typing import TYPE_CHECKING, ClassVar, Literal, Self, override
 
 import newton
 import torch
 import warp as wp
 from tensordict import TensorDict
 
+from newrl.mdp.rewards.common import weighted_range
 from newrl.utils.config import runtime_field
 from newrl.utils.math import (
-    quat_mul, quat_rotate, quat_rotate_inverse, quat_to_6d, quat_yaw, yaw_quat, yaw_rotate,
+    quat_mul,
+    quat_rotate,
+    quat_rotate_inverse,
+    quat_to_6d,
+    quat_yaw,
+    yaw_quat,
+    yaw_rotate,
 )
 
 from .external_command import ExternalCommandMDP
-from .rewards.common import weighted_range
 
 if TYPE_CHECKING:
     from newrl.scene import Scene

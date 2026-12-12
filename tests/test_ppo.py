@@ -158,17 +158,42 @@ class RolloutTests(unittest.TestCase):
 
 
 class MetricCollectionTests(unittest.TestCase):
+    def test_episode_windows_ignore_rollout_boundaries_and_empty_windows_omit_rates(self):
+        env = _ScriptedEnvironment()
+        policy = _RecordingPolicy()
+        policy.rows = []
+        totals = EpisodeStats(interval=2)
+        carry, first = collect_rollout(env, policy, 1, env.reset(), totals)
+        self.assertEqual(first.episode_windows, [])
+        carry, second = collect_rollout(env, policy, 4, carry, totals)
+        self.assertEqual(second.frames, 8)
+        self.assertEqual([offset for offset, _ in second.episode_windows], [2, 6])
+        ended, empty = [values for _, values in second.episode_windows]
+        self.assertEqual(ended["train/truncation_rate"], 1)
+        self.assertEqual(ended["train/truncation/timeout"], 1)
+        self.assertEqual(ended["train/termination/fall"], 0)
+        self.assertEqual(empty, {
+            "train/episodes": 1, "train/episodes_in_window": 0, "train/reward_mean": 1.0,
+            "train/metrics/feet_contact": 2.0, "train/reward_terms/tracking/tracking": 1.0,
+        })
+        env._observation[0] = 0
+        _, third = collect_rollout(env, policy, 1, carry, totals)
+        _, final = third.episode_windows[0]
+        self.assertEqual(final["train/return"], 5)
+        self.assertEqual(final["train/episode_len"], 5)
+
     def test_metrics_are_reported_per_frame_and_kept_out_of_the_rollout(self):
         cfg = PPOConfig(
             policy_obs_keys=("state",), critic_obs_keys=("state",),
             actor_hidden=(8,), critic_hidden=(8,), update_every=3,
         )
         policy = PPO(cfg, policy_dim=1, critic_dim=1, action_dim=2)
+        policy.episode_stats = EpisodeStats(interval=3)
         env = _ScriptedEnvironment()
         _, stats = policy.collect(env, env.reset())
         # Every collected frame scores 2.0, and the mean is per frame, not per episode.
         self.assertEqual(stats.frames, 6)
-        self.assertAlmostEqual(stats.metrics["train/metrics/feet_contact"], 2.0, places=6)
+        self.assertAlmostEqual(stats.episode_windows[0][1]["train/metrics/feet_contact"], 2.0, places=6)
         self.assertNotIn("metrics", policy.rollout.storage["next"].keys())
 
 
@@ -441,6 +466,9 @@ class _ScriptedEnvironment:
                 "reward": {"tracking": reward},
                 "metrics": {"feet_contact": 2 * reward},
                 "terminated": torch.zeros_like(done),
+                "truncated": done,
+                "termination_terms": {"fall": torch.zeros_like(done)},
+                "truncation_terms": {"timeout": done},
                 "done": done,
             },
             batch_size=[self.num_envs],

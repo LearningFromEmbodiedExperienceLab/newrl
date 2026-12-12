@@ -74,7 +74,6 @@ def play(cfg: PlayConfig) -> None:
             log = path.open("x", buffering=1)
         carry = learner_reset(policy, env.reset())
         episode_stats = EpisodeStats()
-        episode_stats.begin()
         metrics: dict[str, float | int] = {"train/episodes": 0}
         steps = resets = 0
         # Falls are counted per world-step, so the rate does not depend on the episode length.
@@ -98,8 +97,7 @@ def play(cfg: PlayConfig) -> None:
             if not force and now - shown < 0.5:
                 return
             if episode_stats.frames:
-                metrics.update(episode_stats.finish(env.mdp.rewards).metrics)
-                episode_stats.begin()
+                metrics.update(episode_stats.finish(env.mdp.rewards))
             metrics["train/falls_per_1000_steps"] = fall_rate()
             paused = viewer.is_paused() if viewer is not None and hasattr(viewer, "is_paused") else None
             board.update(playback_rows(
@@ -195,7 +193,7 @@ def play(cfg: PlayConfig) -> None:
         summary = f"worlds={env.num_envs} control_steps={steps} world_resets={resets}"
         if board is None:
             if episode_stats.frames:
-                metrics.update(episode_stats.finish(env.mdp.rewards).metrics)
+                metrics.update(episode_stats.finish(env.mdp.rewards))
             metrics["train/falls_per_1000_steps"] = fall_rate()
             summary += " " + " ".join(
                 f"{name.removeprefix('train/')}={value:.4f}"

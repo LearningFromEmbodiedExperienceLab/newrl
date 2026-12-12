@@ -8,8 +8,7 @@ import newton
 from .assets.objects import ObjectConfig, ObjectVariants
 from .assets.robots import RobotConfig
 from .collision import CollisionConfig, NewtonCollisionConfig
-from .mdp.base import MDP
-from .perturbations import PerturbationConfig
+from .core.mdp import MDP
 from .randomization import DomainRandomizationConfig
 from .sensors import SensorConfig
 from .solver_adapters import MujocoSimConfig, SteelSimConfig
@@ -42,4 +41,3 @@ class EnvironmentConfig:
     collision: CollisionConfig = field(default_factory=NewtonCollisionConfig)
     sensors: dict[str, SensorConfig] = field(default_factory=dict)
     randomization: DomainRandomizationConfig | None = None
-    perturbations: dict[str, PerturbationConfig] = field(default_factory=dict)

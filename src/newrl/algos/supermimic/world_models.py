@@ -9,7 +9,7 @@ from tensordict import TensorDict
 
 from newrl.algos.common.modules import MLP
 from newrl.algos.common.normalization import EmpiricalNormalization
-from newrl.mdp.base import MDP, ObservationGroup
+from newrl.core.mdp import MDP, ObservationGroup
 
 if TYPE_CHECKING:
     from newrl.algos.supermimic.representations import GeneralizedCoordinates, MaximalCoordinates

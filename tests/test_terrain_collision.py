@@ -274,7 +274,7 @@ class CollisionPresetTests(unittest.TestCase):
     def test_terrain_material_and_newrl_cache_settings_reach_the_scene(self):
         from newrl.collision import NewrlCollisionConfig
         from newrl.commands.train import TrainConfig
-        from newrl.tasks.locomotion import AnymalLocoFlat
+        from newrl.tasks.locomotion.configs import AnymalLocoFlat
         from newrl.env import StatefulEnvironment
         from newrl.terrains import FlatMeshTerrainConfig
         from newrl.utils.config import resolve
@@ -303,7 +303,7 @@ class CollisionPresetTests(unittest.TestCase):
         env.step_(TensorDict({"action": action}, [1]))["next"]
 
     def test_solver_contact_gap(self):
-        from newrl.tasks.locomotion import AnymalLocoFlat
+        from newrl.tasks.locomotion.configs import AnymalLocoFlat
         from newrl.env import StatefulEnvironment
         from newrl.solver_adapters import MujocoSimConfig, SteelSimConfig
 
@@ -321,7 +321,7 @@ class CollisionPresetTests(unittest.TestCase):
     def test_steel_contact_row_options_reach_the_solver(self):
         from tensordict import TensorDict
         from newrl.commands.train import TrainConfig
-        from newrl.tasks.locomotion import AnymalLocoFlat
+        from newrl.tasks.locomotion.configs import AnymalLocoFlat
         from newrl.env import StatefulEnvironment
         from newrl.solver_adapters import SteelSimConfig
         from newrl.utils.config import resolve

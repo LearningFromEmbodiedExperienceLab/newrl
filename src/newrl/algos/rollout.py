@@ -55,7 +55,8 @@ def collect_rollout(
         raise ValueError("steps must be positive")
 
     carry = carry.exclude(*_ENDING_FIELDS)
-    stats.begin()
+    collection = CollectionStats(0)
+    frames_per_step = carry.numel() * world_size()
     for _ in range(steps):
         step = policy.act(carry.copy())
         if env.nan_guard:
@@ -65,6 +66,9 @@ def collect_rollout(
         if env.nan_guard:
             check_finite(transition, "recorded transition")
         stats.record(transition)
+        collection.frames += frames_per_step
+        if stats.steps == stats.interval:
+            collection.episode_windows.append((collection.frames, stats.finish(env.mdp.rewards)))
         successor = transition["next"]
         carry = successor.exclude(*_ENDING_FIELDS)
         finished = successor["done"].squeeze(-1).nonzero(as_tuple=True)[0]
@@ -76,17 +80,19 @@ def collect_rollout(
                     carry[key][finished] = reset[key][finished]
                 else:
                     carry[key][finished] = 0
-    return carry, stats.finish(env.mdp.rewards)
+    return carry, collection
 
 
 class EpisodeStats:
     """Accumulate compact episode metrics on the device across collection calls."""
 
-    def __init__(self) -> None:
+    def __init__(self, interval: int = 500) -> None:
+        if type(interval) is not int or interval < 1:
+            raise ValueError("Episode logging interval must be a positive integer")
+        self.interval = interval
         self.returns: torch.Tensor | None = None
         self.completed_episodes = 0
-
-    def begin(self) -> None:
+        self.steps = 0
         self.frames = 0
         self.totals: dict[str, torch.Tensor] = {}
 
@@ -109,6 +115,7 @@ class EpisodeStats:
             "reward": reward.sum(),
             "length": torch.where(done, transition["mdp_state", "episode_step"] + 1, 0).sum(),
             "terminated": (successor["terminated"] & done).sum(),
+            "truncated": (successor["truncated"] & done).sum(),
         }
         for index, (name, group) in enumerate(groups.items()):
             values[f"return/{name}"] = completed_returns[:, index].sum()
@@ -124,18 +131,22 @@ class EpisodeStats:
             else:
                 self.totals[name].add_(value)
         self.returns.masked_fill_(done, 0)
+        self.steps += 1
         self.frames += transition.numel()
 
-    def finish(self, reward_groups) -> CollectionStats:
+    def finish(self, reward_groups) -> dict[str, float | int]:
+        """Close the current window, preserving returns for unfinished worlds."""
         totals = {name: reduce_sum(value).tolist() for name, value in self.totals.items()}
         frames = self.frames * world_size()
         completed = int(totals["completed"])
         self.completed_episodes += completed
         metrics = {"train/episodes": self.completed_episodes,
+                   "train/episodes_in_window": completed,
                    "train/reward_mean": totals["reward"] / frames}
         if completed:
             metrics.update({"train/episode_len": totals["length"] / completed,
                             "train/termination_rate": totals["terminated"] / completed,
+                            "train/truncation_rate": totals["truncated"] / completed,
                             "train/return": sum(totals[f"return/{name}"] for name in reward_groups) / completed})
             for name in reward_groups:
                 metrics[f"train/return/{name}"] = totals[f"return/{name}"] / completed
@@ -148,4 +159,6 @@ class EpisodeStats:
         for name, group in reward_groups.items():
             for term, value in zip(group.keys, totals[f"terms/{name}"], strict=True):
                 metrics[f"train/reward_terms/{name}/{term}"] = value / frames
-        return CollectionStats(frames, metrics)
+        self.steps = self.frames = 0
+        self.totals.clear()
+        return metrics

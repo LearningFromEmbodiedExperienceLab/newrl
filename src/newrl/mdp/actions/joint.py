@@ -13,7 +13,7 @@ from tensordict import TensorDict
 
 from newrl.utils.string import resolve_scene_names
 
-from .base import (
+from newrl.core.mdp.actions import (
     Action, ActionChannel, ActionConfig, JointOutput, RobotTemplates,
     SymmetryChannel, Target, WorldIds,
 )

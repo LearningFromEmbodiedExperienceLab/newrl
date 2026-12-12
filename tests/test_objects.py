@@ -11,7 +11,7 @@ import torch
 import warp as wp
 from tensordict import TensorDict
 
-from newrl.tasks.locomotion import AS2LocoFlat
+from newrl.tasks.locomotion.configs import AS2LocoFlat
 from newrl.configs import EnvironmentConfig
 from newrl.env import StatefulEnvironment, StatelessEnvironment
 from newrl.utils.config import cs

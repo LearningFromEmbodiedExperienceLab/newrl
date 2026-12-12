@@ -13,26 +13,26 @@ import torch
 import warp as wp
 from tensordict import TensorDict
 
-from newrl.tasks.locomotion import AS2LocoFlat
-from newrl.tasks.locomotion import AS2WLocoFlat
-from newrl.tasks.locomotion import AnymalLocoFlat
+from newrl.tasks.locomotion.configs import AS2LocoFlat
+from newrl.tasks.locomotion.configs import AS2WLocoFlat
+from newrl.tasks.locomotion.configs import AnymalLocoFlat
 from newrl.configs import EnvironmentConfig
-from newrl.tasks.locomotion import G1LocoFlat
-from newrl.tasks.locomotion import M20SLocoFlat
-from newrl.tasks.locomotion import SpotLocoFlat
-from newrl.tasks.common import proprioception
+from newrl.tasks.locomotion.configs import G1LocoFlat
+from newrl.tasks.locomotion.configs import M20SLocoFlat
+from newrl.tasks.locomotion.configs import SpotLocoFlat
 from newrl.sensors import ContactSensorConfig
-from newrl.mdp.base import RewardGroup
+from newrl.core.mdp import RewardGroup
 from newrl.mdp.rewards.gait import FeetAirTimeInRange
 from newrl.env import StatefulEnvironment, StatelessEnvironment
 from newrl.assets.robots import ActuatorGroup, RobotConfig
+from newrl.core.mdp import Action, ActionChannel, ActionConfig
 from newrl.mdp.actions import (
-    Action, ActionChannel, ActionConfig, JointPosition, JointPositionDelta, JointReferenceModel, JointVelocity,
+    JointPosition, JointPositionDelta, JointReferenceModel, JointVelocity,
 )
-from newrl.mdp.base import MDP, ObservationGroup
+from newrl.core.mdp import MDP, ObservationGroup
 from newrl.mdp.episode_ends import Timeout
 from newrl.mdp.observations import previous_action
-from newrl.perturbations import RandomForcePulse
+from newrl.mdp.perturbations import RandomForcePulse
 from newrl.solver_adapters import MujocoSimConfig, SteelSimConfig
 from newrl.steel import reconstruct_augmented_drive_torque
 from newrl.terrains import FlatMeshTerrainConfig, PlaneTerrainConfig
@@ -49,14 +49,13 @@ class EnvironmentTests(unittest.TestCase):
     def test_force_pulses_replay_with_capture_and_selective_reset(self):
         for solver in (MujocoSimConfig(), SteelSimConfig()):
             with self.subTest(solver=type(solver).__name__):
-                config = replace(AnymalLocoFlat(), num_envs=2,
-                             substeps=3,
-                             deterministic=True,
-                             graph_capture=False,
-                             collision=NewtonCollisionConfig(), solver=solver,
-                             perturbations={"push": RandomForcePulse(
-                        wait_s=(0.01, 0.01), duration_s=(0.2, 0.2),
-                    )})
+                config = replace(
+                    AnymalLocoFlat(), num_envs=2, substeps=3, deterministic=True,
+                    graph_capture=False, collision=NewtonCollisionConfig(), solver=solver,
+                )
+                config.mdp.perturbations = {
+                    "push": RandomForcePulse(wait_s=(0.01, 0.01), duration_s=(0.2, 0.2)),
+                }
                 eager = StatelessEnvironment(config)
                 captured = StatelessEnvironment(replace(config, graph_capture=True))
                 sim, mdp, _ = eager.reset()
@@ -428,7 +427,10 @@ class EnvironmentTests(unittest.TestCase):
                 cfg.mdp.heading_probability = 0.0
                 # Each world hashes its own observation noise, which no
                 # reflection can match, so compare the clean observations.
-                cfg.mdp.observations["proprio"] = proprioception(cfg.mdp.root_body, 1)
+                cfg.mdp.observations["proprio"] = ObservationGroup({
+                    name: replace(term, noise_std=0.0) if name in ("joint_pos", "joint_vel") else term
+                    for name, term in cfg.mdp.observations["proprio"].terms
+                })
                 env = StatefulEnvironment(cfg)
                 env.reset()
                 env.mdp_state["velocity_command"][:] = torch.tensor(
@@ -932,7 +934,7 @@ class EnvironmentTests(unittest.TestCase):
         )
 
     def test_physical_read_plan_and_requested_fields(self):
-        from newrl.mdp.base import MDP, ObservationGroup
+        from newrl.core.mdp import MDP, ObservationGroup
         from newrl.mdp.observations import JointPosition, ProjectedGravity
 
         cfg = replace(AnymalLocoFlat(), num_envs=2)
@@ -983,7 +985,7 @@ class EnvironmentTests(unittest.TestCase):
             StatefulEnvironment(cfg)
 
     def test_undeclared_custom_term_keeps_complete_snapshot(self):
-        from newrl.mdp.base import MDP, RewardGroup
+        from newrl.core.mdp import MDP, RewardGroup
 
         class Custom:
             range = (0.0, 0.0)

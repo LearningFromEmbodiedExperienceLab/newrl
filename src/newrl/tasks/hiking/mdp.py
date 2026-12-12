@@ -2,18 +2,17 @@
 
 from dataclasses import dataclass, field, replace
 from math import isfinite
-from typing import ClassVar, Self, TYPE_CHECKING, override
+from typing import TYPE_CHECKING, ClassVar, Self, override
 
 import torch
 import warp as wp
 from tensordict import TensorDict
 
+from newrl.core.mdp import MDP
 from newrl.sensors.height_map import HeightMap
 from newrl.terrains.hiking import HikingTrack
 from newrl.utils.math import quat_from_yaw, quat_mul, quat_rotate_inverse, yaw_quat
 from newrl.utils.symmetry import SymmetryTransform
-
-from .base import MDP
 
 if TYPE_CHECKING:
     from newrl.scene import Scene

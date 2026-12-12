@@ -7,7 +7,7 @@ import torch
 
 from newrl.assets.objects import TireConfig, TrafficConeConfig
 from newrl.env import StatefulEnvironment
-from newrl.mdp.upright import axis_height, upright_error
+from newrl.tasks.manipulation.upright import axis_height, upright_error
 from newrl.tasks.upright import SpotArmConeUpright, SpotArmTireUpright
 from newrl.utils.config import dump, load
 from tests.helpers import zero_action

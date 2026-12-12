@@ -14,11 +14,12 @@ import warp as wp
 from tensordict import TensorDict
 
 from newrl.datasets.lafan1 import JOINT_NAMES, LAFAN1Dataset, _angular_velocity, _download
-from newrl.mdp.base import ObservationGroup, RewardGroup
-from newrl.mdp.episode_ends import ClipEnd
-from newrl.mdp.motion_tracking import MotionTrackingMDP
-from newrl.mdp.observations import ReferenceMotion
-from newrl.mdp.rewards import ActionRate, TrackBodyMotion
+from newrl.core.mdp import ObservationGroup, RewardGroup
+from newrl.tasks.motion_tracking.terms import ClipEnd
+from newrl.tasks.motion_tracking.mdp import MotionTrackingMDP
+from newrl.tasks.motion_tracking.terms import ReferenceMotion
+from newrl.mdp.rewards import ActionRate
+from newrl.tasks.motion_tracking.terms import TrackBodyMotion
 from newrl.scene import RobotEntity
 from newrl.utils.math import quat_rotate
 

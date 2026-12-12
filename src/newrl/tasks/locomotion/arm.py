@@ -12,12 +12,11 @@ from typing import TYPE_CHECKING, ClassVar, Self, override
 import torch
 from tensordict import TensorDict
 
+from newrl.mdp.observations import BodyHeight, ProjectedGravity
+from newrl.mdp.rewards import _weighted_range
+from newrl.tasks.locomotion.mdp import VelocityMDP
 from newrl.utils.config import runtime_field
 from newrl.utils.symmetry import SymmetryTransform
-
-from .observations import BodyHeight, ProjectedGravity
-from .rewards import _weighted_range
-from .velocity import VelocityMDP
 
 if TYPE_CHECKING:
     from newrl.scene import Scene

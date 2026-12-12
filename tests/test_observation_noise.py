@@ -5,8 +5,9 @@ from types import SimpleNamespace
 import torch
 from tensordict import TensorDict
 
-from newrl.mdp.base import MDP, ObservationGroup
-from newrl.mdp.observations import History, JointPosition, JointVelocity
+from newrl.core.mdp import MDP, ObservationGroup
+from newrl.core.mdp import History
+from newrl.mdp.observations import JointPosition, JointVelocity
 from newrl.utils.hashing import initial_keys
 from newrl.utils.string import resolve_scene_names
 

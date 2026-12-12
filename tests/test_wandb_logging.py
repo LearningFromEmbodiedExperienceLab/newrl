@@ -33,7 +33,7 @@ class WandbLoggingTests(unittest.TestCase):
                     "memory/rollout/device_used_mib": 64,
                     "performance/replay_mib": 1536.0,
                 },
-                step=0,
+                iteration=1,
             )
             run.log.assert_called_once_with(
                 {
@@ -49,16 +49,14 @@ class WandbLoggingTests(unittest.TestCase):
                     "performance/rollout_device_used_mib": 64,
                     "performance/replay_mib": 1536.0,
                 },
-                step=0,
                 commit=True,
             )
 
-            logger.log({"env_frames": 256, "train/return": 3}, step=1)
+            logger.log({"env_frames": 256, "train/return": 3}, iteration=2)
             logger.finish()
             self.assertEqual(run.log.call_count, 2)
             run.log.assert_called_with(
                 {"iteration": 2, "env_frames": 256, "learning/return": 3},
-                step=1,
                 commit=True,
             )
 
@@ -74,9 +72,9 @@ class WandbLoggingTests(unittest.TestCase):
                     "memory/buffers/optimizer_mib": 32,
                     "performance/world_model_time": 0.04,
                 },
-                step=0,
+                iteration=1,
             )
-            run.log.assert_called_once_with({"iteration": 1, "env_frames": 128}, step=0, commit=True)
+            run.log.assert_called_once_with({"iteration": 1, "env_frames": 128}, commit=True)
             logger.finish()
 
             table = run.log.call_args.args[0]["diagnostics/profile"]

@@ -12,7 +12,7 @@ import warp as wp
 from tensordict import TensorDict
 
 from .configs import EnvironmentConfig
-from .mdp.base import MDP
+from .core.mdp import MDP
 from .scene import Scene
 from .solver_adapters import MujocoSimConfig
 from .collision import MujocoCollisionConfig
@@ -54,6 +54,7 @@ class _EnvironmentCore:
         self.config = config
         self.num_envs = config.num_envs
         self.nan_guard = nan_guard
+        mdp = mdp if mdp is not None else config.mdp
         self.scene = Scene(config, mdp)
         self.model = self.scene.model
         self.device = torch.device(wp.device_to_torch(self.model.device))
@@ -61,9 +62,9 @@ class _EnvironmentCore:
             # Bind against nominal model parameters before domain randomization.
             self.perturbations = {
                 name: perturbation.bind(self.scene, name)
-                for name, perturbation in config.perturbations.items()
+                for name, perturbation in mdp.perturbations.items()
             }
-            self.mdp = self.scene._initialize(mdp if mdp is not None else config.mdp)
+            self.mdp = self.scene._initialize(mdp)
         self._mdp_transition = (
             torch.compile(self.mdp.step, fullgraph=True, dynamic=False, isolate_recompiles=True)
             if config.compile_mdp else self.mdp.step

@@ -9,14 +9,15 @@ from tensordict import TensorDict
 
 from newrl.scene import RobotEntity
 from newrl.mdp.observations import BodyHeight, BodyLinearVelocity, BodyPose, JointVelocity
-from newrl.mdp.rewards import JointLimit, JointVel2, TrackBodyMotion
+from newrl.mdp.rewards import JointLimit, JointVel2
+from newrl.tasks.motion_tracking.terms import TrackBodyMotion
 from newrl.utils.string import resolve_matching_names, resolve_matching_names_values, resolve_scene_names
 
 
 class NameMatchingTests(unittest.TestCase):
     def test_g1_config_patterns_preserve_the_original_tracking_bodies(self):
         from newrl.algos.supermimic import SuperMimicConfig
-        from newrl.tasks.motion_tracking import G1LAFAN1Tracking
+        from newrl.tasks.motion_tracking.configs import G1LAFAN1Tracking
         from newrl.assets.robots import assetx_g1
 
         names = assetx_g1().build().body_label

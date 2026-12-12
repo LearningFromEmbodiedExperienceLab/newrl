@@ -1,20 +1,33 @@
 """Passive-object tabletop example."""
 
-from newrl.assets.objects import BoxConfig, CylinderConfig, ObjectVariants, SphereConfig, TableConfig
+from newrl.assets.objects import (
+    BoxConfig,
+    CylinderConfig,
+    ObjectVariants,
+    SphereConfig,
+    TableConfig,
+)
 from newrl.assets.robots import assetx_g1
+from newrl.assets.robots.g1 import g1_action_scales
 from newrl.collision import NewtonCollisionConfig
 from newrl.configs import EnvironmentConfig
-from newrl.mdp.base import MDP, ObservationGroup, RewardGroup
+from newrl.core.mdp import MDP, History, ObservationGroup, RewardGroup
+from newrl.mdp.actions import JointPosition
 from newrl.mdp.episode_ends import Timeout
 from newrl.mdp.observations import BodyPose
+from newrl.mdp.observations import JointPosition as JointPositionObservation
 from newrl.mdp.rewards import Survival
 from newrl.solver_adapters import SteelSimConfig
 from newrl.utils.config import cs
-from .common import g1_actions, joint_observation
 
 
 def G1Tabletop(*, history: int = 1) -> EnvironmentConfig:
     """A survival-only example with one passive tabletop object per world."""
+    if type(history) is not int or history < 1:
+        raise ValueError("Task history must be a positive integer")
+    position = JointPositionObservation("robot")
+    if history > 1:
+        position = History(position, steps=history)
     x, y = 0.85, 0.0
     table = TableConfig(position=(x, y, 0))
     top = table.height
@@ -34,9 +47,9 @@ def G1Tabletop(*, history: int = 1) -> EnvironmentConfig:
             )),
         },
         mdp=MDP(
-            actions=g1_actions(),
+            actions={"position": JointPosition(scale=g1_action_scales())},
             observations={
-                "proprio": ObservationGroup({"joint_pos": joint_observation("joint_pos", history)}),
+                "proprio": ObservationGroup({"joint_pos": position}),
                 "privileged": ObservationGroup({"object_pose": BodyPose("object")}),
             },
             rewards={"survival": RewardGroup({"survival": Survival(weight=1.0)})},

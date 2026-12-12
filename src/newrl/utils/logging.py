@@ -86,6 +86,7 @@ class RunLogger:
         self._run.define_metric("learning/*", step_metric="env_frames", step_sync=False)
         self._run.define_metric("performance/*", step_metric="iteration", step_sync=False)
         self._run.define_metric("diagnostics/*", step_metric="iteration", step_sync=False)
+        self._run.define_metric("diagnostics/reward_terms/*", step_metric="env_frames", step_sync=False)
         print("W&B initialized.", flush=True)
 
     @property
@@ -97,11 +98,10 @@ class RunLogger:
         """``entity/project/run_id`` for an active W&B run."""
         return None if self._run is None else self._run.path
 
-    def log(self, metrics: dict[str, float], step: int) -> None:
+    def log(self, metrics: dict[str, float], *, iteration: int) -> None:
         if self._run is None:
             return
 
-        iteration = step + 1
         env_frames = metrics["env_frames"]
         row: dict[str, object] = {"iteration": iteration, "env_frames": env_frames}
         profile_rows = []
@@ -138,7 +138,7 @@ class RunLogger:
             if self._pending_profile_rows >= 256:
                 row["diagnostics/profile"] = self._profile_table
                 self._pending_profile_rows = 0
-        self._run.log(row, step=step, commit=True)
+        self._run.log(row, commit=True)
 
     def save_checkpoint(self, path: Path) -> None:
         if self._run is not None:

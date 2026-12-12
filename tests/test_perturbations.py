@@ -7,7 +7,7 @@ import newton
 import torch
 import warp as wp
 
-from newrl.perturbations import RandomForcePulse
+from newrl.mdp.perturbations import RandomForcePulse
 from newrl.utils.math import quat_from_yaw
 from newrl.visualizations.task import TaskVisualizationPlayback
 

@@ -15,11 +15,11 @@ from tensordict import TensorDict
 from newrl.algos.ppo import PPOConfig
 from newrl.algos.rollout import collect_rollout
 from newrl.configs import EnvironmentConfig
-from newrl.tasks.motion_tracking import G1LAFAN1Tracking
+from newrl.tasks.motion_tracking.configs import G1LAFAN1Tracking
 from newrl.datasets import LAFAN1Dataset
 from newrl.datasets.lafan1 import JOINT_NAMES
 from newrl.env import StatefulEnvironment, StatelessEnvironment
-from newrl.mdp.base import MDP
+from newrl.core.mdp import MDP
 from newrl.mdp.episode_ends import Timeout
 from newrl.assets.robots import assetx_g1
 from newrl.solver_adapters import MujocoSimConfig, SteelSimConfig

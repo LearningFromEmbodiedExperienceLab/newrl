@@ -10,7 +10,7 @@ from tensordict import TensorDict
 
 from newrl.env import StatefulEnvironment, StatelessEnvironment
 from newrl.tasks.drive import SpotArmDrive, SpotArmPush
-from newrl.tasks.locomotion import SpotArmLoco
+from newrl.tasks.locomotion.configs import SpotArmLoco
 from newrl.utils.nan_guard import NonFiniteError
 from newrl.utils.config import dump, load
 from tests.helpers import zero_action
@@ -38,7 +38,7 @@ class ExternalCommandTests(unittest.TestCase):
         for factory in (SpotArmDrive, SpotArmPush):
             with self.subTest(task=factory.__name__):
                 task = factory()
-                self.assertEqual(task.perturbations, {})
+                self.assertEqual(task.mdp.perturbations, {})
                 self.assertIsNone(task.randomization)
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
@@ -87,10 +87,9 @@ class ExternalCommandTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_a_task_sampling_its_own_commands_rejects_external_ones(self):
-        env = StatefulEnvironment(replace(
-            SpotArmLoco(), num_envs=2, graph_capture=False, perturbations={},
-            randomization=None,
-        ))
+        config = replace(SpotArmLoco(), num_envs=2, graph_capture=False, randomization=None)
+        config.mdp.perturbations.clear()
+        env = StatefulEnvironment(config)
         env.reset()
         self.assertEqual(env.mdp.command_fields, ())
         inputs = zero_action(env)

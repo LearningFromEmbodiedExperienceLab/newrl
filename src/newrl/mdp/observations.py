@@ -12,7 +12,6 @@ from newrl.utils.math import quat_rotate_inverse, quat_yaw, yaw_rotate
 from newrl.utils.string import resolve_matching_names_values
 from newrl.utils.symmetry import SymmetryTransform
 from .anchor import vectors_to_anchor
-from .terms import ObservationTerm
 
 if TYPE_CHECKING:
     from newrl.scene import Scene
@@ -21,55 +20,6 @@ if TYPE_CHECKING:
 _POLAR_SIGNS = (1, -1, 1)
 _AXIAL_SIGNS = (-1, 1, -1)
 _POSE_SIGNS = (1, -1, 1, 1, -1, 1, -1)
-
-
-@dataclass(frozen=True)
-class History:
-    """Last ``steps`` control-step samples, oldest first and current last.
-
-    Wrap a physical observation reader, e.g. History(JointPosition("robot"),
-    steps=4). Shape is [steps, *term.shape]; observation groups flatten it in
-    time-major order. Reset fills every slot with the spawned sample. The MDP
-    owns the explicit buffer; evaluation never shifts it. Each sample sees the
-    successor ``episode_step``, so a noisy joint reader's stored samples equal
-    its direct observations. Other MDP-dependent readers, nested History
-    wrappers and spatial (grid or image) terms are unsupported.
-    """
-
-    term: "ObservationTerm"
-    steps: int
-    _key: str | None = runtime_field()
-
-    def __post_init__(self) -> None:
-        if isinstance(self.steps, bool) or not isinstance(self.steps, int) or self.steps < 1:
-            raise ValueError("History steps must be a positive integer")
-        if isinstance(self.term, History) or getattr(self.term, "state_history", {}):
-            raise ValueError("History requires a physical reader without task history")
-        if getattr(self.term, "spatial", False):
-            raise ValueError("History of spatial (grid or image) observations is unsupported")
-        if not getattr(self.term, "physical_fields", None):
-            raise ValueError("History requires a reader declaring physical fields")
-
-    @property
-    def physical_fields(self):
-        return self.term.physical_fields
-
-    def _initialize(self, scene: "Scene") -> Self:
-        initialize = getattr(self.term, "_initialize", None)
-        return replace(self, term=self.term if initialize is None else initialize(scene))
-
-    @property
-    def shape(self) -> torch.Size:
-        return torch.Size((self.steps, *self.term.shape))
-
-    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
-        if self._key is None:
-            raise RuntimeError("Bind History through an MDP before evaluating it")
-        return mdp_state[self._key]
-
-    def symmetry_transform(self, scene: "Scene") -> SymmetryTransform:
-        transform = self.term.symmetry_transform(scene)
-        return SymmetryTransform.cat([transform] * self.steps)
 
 
 @dataclass(frozen=True)
@@ -484,24 +434,6 @@ class BodyPosition(_BodyObservation):
 
 
 @dataclass(frozen=True)
-class VelocityCommandObservation:
-    physical_fields: ClassVar[frozenset] = frozenset()
-
-    @property
-    def shape(self) -> torch.Size:
-        return torch.Size((3,))
-
-    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
-        return mdp_state["velocity_command"]
-
-    def symmetry_transform(self, scene: "Scene") -> SymmetryTransform:
-        return SymmetryTransform((0, 1, 2), (1, -1, -1))
-
-
-velocity_command = VelocityCommandObservation()
-
-
-@dataclass(frozen=True)
 class ContactObservation:
     """Read a configured contact sensor field as floating-point features.
 
@@ -688,58 +620,6 @@ class HeightMapObservation(_GridObservation):
             valid = physical_state[self.sensor, "valid"].to(self.dtype)
             return torch.stack((values, valid), dim=-3)
         return values.unsqueeze(-3)
-
-
-@dataclass(frozen=True)
-class ReferenceMotion:
-    """Current reference root and future root/joints in the robot root frame."""
-
-    entity: str = "robot"
-    root_body: str = "pelvis"
-    goal_frames: int = 10
-    _root: int | None = runtime_field()
-    _joints: int | None = runtime_field()
-
-    def __post_init__(self) -> None:
-        if self.goal_frames < 1:
-            raise ValueError("goal_frames must be positive")
-
-    @property
-    def physical_fields(self) -> frozenset[tuple[str, str]]:
-        return frozenset({(self.entity, "body_pose_w")})
-
-    @property
-    def shape(self) -> torch.Size:
-        if self._joints is None:
-            raise RuntimeError("Bind ReferenceMotion before reading its shape")
-        return torch.Size((9 + self.goal_frames * (9 + self._joints),))
-
-    def _initialize(self, scene: "Scene") -> Self:
-        robot = scene.entities[self.entity]
-        (root,), _ = robot.find_bodies(self.root_body)
-        return replace(self, _root=root, _joints=robot.joint_q_indices.shape[-1])
-
-    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
-        from newrl.utils.math import quat_conjugate, quat_mul, quat_to_6d
-
-        if self._root is None:
-            raise RuntimeError("Bind ReferenceMotion before evaluating it")
-        root = physical_state[self.entity, "body_pose_w"][..., self._root, :]
-        reference = mdp_state["reference", "root_pose"]
-        current = torch.cat((
-            quat_rotate_inverse(root[..., 3:], reference[..., :3] - root[..., :3]),
-            quat_to_6d(quat_mul(quat_conjugate(root[..., 3:]), reference[..., 3:])),
-        ), -1)
-        future = mdp_state["future_reference"]
-        if future.batch_size[-1] != self.goal_frames:
-            raise ValueError("ReferenceMotion goal_frames differs from MotionTrackingMDP")
-        q = root[..., None, 3:].expand_as(future["root_pose"][..., 3:])
-        goals = torch.cat((
-            quat_rotate_inverse(q, future["root_pose"][..., :3] - root[..., None, :3]),
-            quat_to_6d(quat_mul(quat_conjugate(q), future["root_pose"][..., 3:])),
-            future["joint_pos"],
-        ), -1).flatten(-2)
-        return torch.cat((current, goals), -1)
 
 
 @dataclass(frozen=True)

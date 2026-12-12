@@ -14,8 +14,8 @@ import warp as wp
 
 from newrl.scene import RobotEntity
 from newrl.algos.supermimic import GeneralizedCoordinatesConfig, SuperMimicConfig
-from newrl.tasks.motion_tracking import G1LAFAN1Tracking
-from newrl.mdp.base import MDP
+from newrl.tasks.motion_tracking.configs import G1LAFAN1Tracking
+from newrl.core.mdp import MDP
 
 
 class RepresentationTests(unittest.TestCase):
@@ -207,7 +207,7 @@ class RepresentationTests(unittest.TestCase):
         self.assertEqual(other.output_physical_fields, prepared.output_physical_fields)
 
     def test_build_rejects_missing_outputs_and_unsupported_fields(self):
-        from newrl.mdp.base import ObservationGroup
+        from newrl.core.mdp import ObservationGroup
         from newrl.mdp.observations import JointPosition
 
         cfg = SuperMimicConfig(residual_action=False, policy_obs_keys=('state',), critic_obs_keys=('state',),
@@ -243,15 +243,16 @@ class RepresentationTests(unittest.TestCase):
         carry, batch = TensorDict({}, [2]), TensorDict({}, [2, 2])
         env = SimpleNamespace(device=torch.device('cpu'), mdp=SimpleNamespace(rewards={}),
                               reset=lambda: carry, describe=lambda: 'test environment')
-        # EpisodeStats always reports the mean step reward; the status board reads it.
         from newrl.algos.interfaces import CollectionStats
-        stats = CollectionStats(4, {'train/reward_mean': 0.0})
+        warmup = CollectionStats(10, [(4, {"train/episodes": 1}), (8, {"train/episodes": 2})])
+        stats = CollectionStats(4, [(2, {"train/episodes": 3})])
+        cfg.episode_log_interval = 2
         with ExitStack() as stack:
             construct = stack.enter_context(patch.object(module, 'StatefulEnvironment', return_value=env))
             logger = stack.enter_context(patch.object(module, '_make_logger'))
             save = stack.enter_context(patch.object(module, '_save_checkpoint', return_value=Path('/tmp/test-checkpoint.pt')))
             policy.collect.return_value = (carry, stats)
-            policy.warmup = None
+            policy.warmup.return_value = (carry, warmup)
             stack.enter_context(patch.object(module, 'setproctitle'))
             stack.enter_context(redirect_stdout(StringIO()))
             module.train.__wrapped__(cfg)
@@ -259,6 +260,11 @@ class RepresentationTests(unittest.TestCase):
         prepared = construct.call_args.args[0]
         self.assertEqual(prepared.output_physical_fields, SuperMimicConfig().representation.physical_fields)
         self.assertIs(logger.call_args.args[0].task, prepared)
+        self.assertEqual(policy.episode_stats.interval, 2)
+        rows = [call.args[0] for call in logger.return_value.log.call_args_list]
+        self.assertEqual([row["env_frames"] for row in rows], [4, 8, 12, 14])
+        self.assertEqual([row.get("train/episodes") for row in rows], [1, 2, 3, None])
+        self.assertEqual(save.call_args.args[-1], 14)
         self.assertIs(save.call_args.args[2].task, prepared)
         self.assertEqual(original.output_physical_fields, ())
 

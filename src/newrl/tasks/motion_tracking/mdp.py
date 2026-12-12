@@ -1,16 +1,15 @@
 """Reference tracking with explicit clip progress and per-world reset RNG."""
 
-from typing import override, Self, TYPE_CHECKING
-
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Self, override
 
 import torch
 import warp as wp
 from tensordict import TensorDict
 
+from newrl.core.mdp import MDP
 from newrl.datasets import LAFAN1Dataset
 from newrl.utils.math import quat_rotate
-from .base import MDP
 
 if TYPE_CHECKING:
     from newrl.scene import Scene

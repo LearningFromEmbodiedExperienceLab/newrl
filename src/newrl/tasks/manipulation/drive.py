@@ -1,16 +1,16 @@
 """Reach a ground target with the base, steered by velocity commands."""
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from math import isfinite
-from typing import ClassVar, Self, TYPE_CHECKING, override
+from typing import TYPE_CHECKING, ClassVar, Self, override
 
 import torch
 from tensordict import TensorDict
 
+from newrl.mdp.rewards.common import weighted_range
 from newrl.utils.config import runtime_field
 
 from .external_command import ExternalCommandMDP
-from .rewards.common import weighted_range
 
 if TYPE_CHECKING:
     from newrl.scene import Scene

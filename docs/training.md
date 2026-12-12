@@ -25,7 +25,19 @@ W&B groups training metrics into three sections.
 | --- | --- | --- |
 | `learning` | `env_frames` | Episode return and length, reward, and termination and truncation rates |
 | `performance` | `iteration` | Rollout, update, and iteration time in ms, throughput in environment steps/s, and sampled GPU memory in MiB |
-| `diagnostics` | `iteration` | Learner metrics such as KL and losses, plus per-term rewards |
+| `diagnostics/reward_terms` | `env_frames` | Mean reward per term |
+| Other `diagnostics` | `iteration` | Learner metrics such as KL and losses |
+
+`episode_log_interval=500` reports every 500 environment control steps, including
+warmup. One step advances all worlds on all workers. With 4096 worlds in total,
+the first report is at 2,048,000 frames. Windows can cross update boundaries;
+only complete windows are logged. Losses and performance still log every update.
+
+`learning/episodes` is cumulative. `learning/episodes_in_window` counts the
+episodes used for the current return, length and ending rates, including their
+full histories if they started earlier. If none finished, those averages and
+rates are omitted. Per-frame rewards and metrics still appear. Termination
+and truncation can coincide, so their rates need not sum to one.
 
 `env_frames` counts transitions across all workers, including learner warmup.
 `iteration` counts completed training updates starting at one. Rollout
@@ -513,7 +525,7 @@ SuperMimic's representation interfaces are available from
 ```python
 from newrl.algos.supermimic import SuperMimicConfig
 from dataclasses import replace
-from newrl.tasks.motion_tracking import G1LAFAN1Tracking
+from newrl.tasks.motion_tracking.configs import G1LAFAN1Tracking
 from newrl.env import StatefulEnvironment
 
 algo = SuperMimicConfig()

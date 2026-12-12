@@ -3,20 +3,42 @@
 from dataclasses import replace
 
 from newrl.assets.robots import assetx_g1, legged_foot_contact
+from newrl.assets.robots.g1 import g1_action_scales
 from newrl.collision import MujocoCollisionConfig
 from newrl.configs import EnvironmentConfig
-from newrl.mdp.base import ObservationGroup, RewardGroup
-from newrl.mdp.episode_ends import ClipEnd, Timeout, TrackingDeviation
-from newrl.mdp.motion_tracking import MotionTrackingMDP
-from newrl.mdp.observations import BodyAngularVelocity, BodyHeight, BodyLinearVelocity, ProjectedGravity, ReferenceMotion, previous_action
-from newrl.mdp.rewards import ActionRate, JointLimit, TrackBodyMotion
+from newrl.core.mdp import History, ObservationGroup, RewardGroup
+from newrl.mdp.actions import JointPosition
+from newrl.mdp.episode_ends import Timeout
+from newrl.mdp.observations import (
+    BodyAngularVelocity,
+    BodyHeight,
+    BodyLinearVelocity,
+    ProjectedGravity,
+    previous_action,
+)
+from newrl.mdp.observations import JointPosition as JointPositionObservation
+from newrl.mdp.observations import JointVelocity as JointVelocityObservation
+from newrl.mdp.rewards import ActionRate, JointLimit
 from newrl.solver_adapters import MujocoSimConfig
+from newrl.tasks.motion_tracking.mdp import MotionTrackingMDP
+from newrl.tasks.motion_tracking.terms import (
+    ClipEnd,
+    ReferenceMotion,
+    TrackBodyMotion,
+    TrackingDeviation,
+)
 from newrl.utils.config import cs
-from .common import g1_actions, joint_observation
 
 
 def G1LAFAN1Tracking(*, history: int = 1) -> EnvironmentConfig:
     """50 Hz G1 tracking of the official retargeted LAFAN1 library."""
+    if type(history) is not int or history < 1:
+        raise ValueError("Task history must be a positive integer")
+    position = JointPositionObservation("robot")
+    velocity = JointVelocityObservation("robot")
+    if history > 1:
+        position = History(position, steps=history)
+        velocity = History(velocity, steps=history)
     bodies = (
         "pelvis", "torso_link",
         "(left|right)_hip_roll_link",
@@ -27,12 +49,12 @@ def G1LAFAN1Tracking(*, history: int = 1) -> EnvironmentConfig:
         "(left|right)_wrist_yaw_link",
     )
     mdp = MotionTrackingMDP(
-        actions=g1_actions(),
+        actions={"position": JointPosition(scale=g1_action_scales())},
         observations={
             "proprio": ObservationGroup(
                 {
-                    "joint_pos": joint_observation("joint_pos", history),
-                    "joint_vel": joint_observation("joint_vel", history),
+                    "joint_pos": position,
+                    "joint_vel": velocity,
                     "projected_gravity": ProjectedGravity("robot", "pelvis"),
                     "previous_action": previous_action,
                     "root_ang_vel_b": BodyAngularVelocity("robot", "pelvis", frame="body"),

@@ -14,12 +14,12 @@ from tests.helpers import assert_capture_matches_eager
 from newrl.algos.common.batch import stack_groups
 from newrl.algos.common.normalization import RewardNormalization, step_reward_bound
 from newrl.algos.common.support import ValueSupport
-from newrl.mdp.base import RewardGroup
+from newrl.core.mdp import RewardGroup
 from newrl.mdp.rewards import Survival
 from newrl.algos.common.policy_evaluation import n_step_return
 from newrl.algos.common.modules import hold_out_net, std_ceiling_penalty
 from newrl.algos.common.optimizer import MuonAdamW
-from newrl.tasks.locomotion import AS2WLocoFlat
+from newrl.tasks.locomotion.configs import AS2WLocoFlat
 from newrl.env import StatefulEnvironment
 from newrl.algos.common.replay import ARCHIVE_VERSION, ReplayBuffer, sample_replay_mix
 

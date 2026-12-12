@@ -38,7 +38,7 @@ class _Holder:
 class ConfigTests(unittest.TestCase):
     def test_term_group_config_preserves_order_and_named_overrides(self):
         from newrl.configs import EnvironmentConfig
-        from newrl.mdp.base import MDP, ObservationGroup, RewardGroup
+        from newrl.core.mdp import MDP, ObservationGroup, RewardGroup
         from newrl.mdp.observations import PreviousAction
         from newrl.mdp.rewards import ActionRate, Survival
         from newrl.utils.config import dump, load, resolve

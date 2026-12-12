@@ -17,7 +17,7 @@ import torch
 from tensordict import TensorDict
 
 if TYPE_CHECKING:
-    from newrl.mdp.base import MDP
+    from newrl.core.mdp import MDP
 
 POLICY_OBSERVATION = "policy_observation"
 CRITIC_OBSERVATION = "critic_observation"

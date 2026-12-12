@@ -13,7 +13,7 @@ from tensordict import TensorDict
 
 from newrl.assets.objects import SphereConfig
 from newrl.commands.train import TrainConfig
-from newrl.tasks.hiking import AnymalHikingTrack
+from newrl.tasks.hiking.configs import AnymalHikingTrack
 from newrl.env import StatefulEnvironment, StatelessEnvironment
 from newrl.terrains import HikingTrackTerrainConfig, merge_meshes
 from newrl.utils.config import dump, load, resolve

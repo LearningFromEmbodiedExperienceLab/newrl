@@ -7,24 +7,107 @@ from newrl.assets.objects import BoxConfig, ChairConfig, ObjectVariants
 from newrl.assets.robots import (
     DoorAsset,
     RobotConfig,
+    assetx_spot_arm,
     assetx_spot_arm_collision,
     assetx_spot_arm_manipulation,
     door,
 )
+from newrl.collision import MujocoCollisionConfig
 from newrl.configs import EnvironmentConfig
-from newrl.mdp.base import ObservationGroup, RewardGroup
-from newrl.mdp.drive import DriveToTargetMDP, TargetDistance, TargetOffset
-from newrl.mdp.episode_ends import Timeout
-from newrl.mdp.external_command import external_command_task
-from newrl.mdp.observations import JointPosition
-from newrl.mdp.push import (
-    BoxGoalDistance, BoxOffset, BoxPushMDP, BoxSpeed, GoalOffset, PushPointDistance,
+from newrl.core.mdp import History, ObservationGroup, RewardGroup
+from newrl.mdp.actions import CommandedJointPosition
+from newrl.mdp.actions import JointPosition as PositionAction
+from newrl.mdp.episode_ends import IllegalContact, TiltTermination, Timeout
+from newrl.mdp.observations import (
+    BodyAngularVelocity,
+    BodyHeight,
+    BodyLinearVelocity,
+    JointPosition,
+    JointVelocity,
+    ProjectedGravity,
+    previous_action,
 )
-from newrl.mdp.upright import BodyObjectDistance, ObjectUprightness
+from newrl.mdp.observations import (
+    JointPosition as PositionObservation,
+)
+from newrl.sensors import ContactSensorConfig
+from newrl.tasks.locomotion.arm import ArmCommandObservation, BodyCommandObservation
+from newrl.tasks.locomotion.terms import velocity_command
+from newrl.tasks.manipulation.drive import (
+    DriveToTargetMDP,
+    TargetDistance,
+    TargetOffset,
+)
+from newrl.tasks.manipulation.external_command import ExternalCommandMDP
+from newrl.tasks.manipulation.push import (
+    BoxGoalDistance,
+    BoxOffset,
+    BoxPushMDP,
+    BoxSpeed,
+    GoalOffset,
+    PushPointDistance,
+)
+from newrl.tasks.manipulation.upright import BodyObjectDistance, ObjectUprightness
 from newrl.terrains import PlaneTerrainConfig
 from newrl.utils.config import cs
+
 from .cameras import mount_cameras
-from .locomotion import SpotArmLoco
+
+
+def _spot_arm(
+    name: str, history: int, robot, mdp_type: type[ExternalCommandMDP], **fields,
+) -> EnvironmentConfig:
+    if type(history) is not int or history < 1:
+        raise ValueError("Task history must be a positive integer")
+    position = PositionObservation("robot", noise_std=0.05)
+    velocity = JointVelocity("robot", noise_std=0.2)
+    if history > 1:
+        position = History(position, steps=history)
+        velocity = History(velocity, steps=history)
+    task = EnvironmentConfig(
+        name=name, num_envs=4096, robots={"robot": robot},
+        collision=MujocoCollisionConfig(),
+        sensors={
+            "feet_ground": ContactSensorConfig(
+                "robot", ".*_foot", track_air_time=True, track_first_contact=True, track_contact_pose=True,
+            ),
+            "calves_ground": ContactSensorConfig("robot", r"(fl|fr|hl|hr)_lleg"),
+            "illegal_ground": ContactSensorConfig("robot", ("base_link", r"(fl|fr|hl|hr)_uleg")),
+        },
+        mdp=mdp_type(
+            root_body="base_link", arm_joints="arm_.*", heading_probability=0.0,
+            vx=(0.0, 0.0), vy=(0.0, 0.0), yaw_rate=(0.0, 0.0),
+            actions={
+                "legs": PositionAction(joint_names=r"(fl|fr|hl|hr)_(hx|hy|kn)", scale=0.5),
+                "arm": CommandedJointPosition(joint_names="arm_.*", command="arm_command"),
+            },
+            observations={
+                "proprio": ObservationGroup({
+                    "joint_pos": position,
+                    "joint_vel": velocity,
+                    "projected_gravity": ProjectedGravity("robot", "base_link"),
+                    "previous_action": previous_action,
+                    "root_ang_vel_b": BodyAngularVelocity("robot", "base_link", frame="body"),
+                }),
+                "privileged": ObservationGroup({
+                    "root_lin_vel_b": BodyLinearVelocity("robot", "base_link", frame="body"),
+                    "root_height": BodyHeight("robot", "base_link"),
+                    "feet_lin_vel_yaw": BodyLinearVelocity("robot", ".*_foot", frame="yaw"),
+                }),
+                "command": ObservationGroup({
+                    "velocity_command": velocity_command,
+                    "body_command": BodyCommandObservation(),
+                    "arm_command": ArmCommandObservation(arm_joints="arm_.*"),
+                }),
+            },
+            terminations={
+                "tilt": TiltTermination("robot", "base_link"),
+                "illegal_contact": IllegalContact("illegal_ground"),
+            },
+            **fields,
+        ),
+    )
+    return task
 
 
 def SpotArmDrive(
@@ -32,18 +115,15 @@ def SpotArmDrive(
 ) -> EnvironmentConfig:
     """Steer Spot with arm to a ground target, with the leg policy frozen.
 
-    Built from ``SpotArmLoco`` so the controller trained there receives exactly
+    The controller trained on ``SpotArmLoco`` receives exactly
     the observations it trained on. The velocity command is this task's control
     input: an outer loop writes ``mdp_state["velocity_command"]``, and nothing
     in the task resamples it. The goal reward is the distance left to the
     target, which doubles as a planner's per-step cost.
     """
-    task = external_command_task(
-        SpotArmLoco(history=history),
-        mdp_type=DriveToTargetMDP,
-        arm_joints="arm_.*",
+    task = _spot_arm(
+        "SpotArmDrive", history, assetx_spot_arm, DriveToTargetMDP,
     )
-    task.name = "SpotArmDrive"
     mdp = task.mdp
     mdp.observations["task"] = ObservationGroup({
         "target_offset": TargetOffset(root_body="base_link"),
@@ -67,20 +147,16 @@ def SpotArmPush(
     still has to travel, and a smaller term pulls the gripper to the face of
     the box opposite the goal; both double as a planner's per-step cost.
     """
-    task = external_command_task(
-        SpotArmLoco(history=history),
-        mdp_type=BoxPushMDP,
-        arm_joints="arm_.*",
+    task = _spot_arm(
+        "SpotArmPush", history, assetx_spot_arm_collision, BoxPushMDP,
         # Shoulder and elbow lowered from the trained default, which holds the
         # gripper at the box's top edge, to put it about 0.95 m ahead of the
         # base at mid-box height; inside the arm ranges the controller saw.
         arm_pose=(0.0, -0.3, 1.2, 0.0, -0.9, 0.0, 0.0),
     )
-    task.name = "SpotArmPush"
     # The locomotion asset drops arm collision, so the gripper would pass
     # through the box. Same bodies, joints and actuators otherwise, so the
     # controller's observation and action layout are unchanged.
-    task.robots = {**task.robots, "robot": assetx_spot_arm_collision}
     # SUMO's box: a 0.508 m cube of 1.5 kg (11.4 kg/m^3), with its 0.7 ground
     # friction, so about 10 N gets it sliding. Its top sits near the base, in
     # reach of a gripper held forward at mid-height.
@@ -135,18 +211,14 @@ def SpotArmChairDrag(
     arm commands. The goal, proximity and upright terms double as a planner's
     per-step cost.
     """
-    task = external_command_task(
-        SpotArmLoco(history=history),
-        mdp_type=BoxPushMDP,
-        arm_joints="arm_.*",
+    task = _spot_arm(
+        "SpotArmChairDrag", history, assetx_spot_arm_manipulation, BoxPushMDP,
         object_entity="chair",
         spawn_offset=(1.8, 0.0, 0.0),
         spawn_yaw=(-pi, pi),
         goal_range=(2.0, 3.5),
         goal_bearing=(-pi, pi),
     )
-    task.name = "SpotArmChairDrag"
-    task.robots = {**task.robots, "robot": assetx_spot_arm_manipulation}
     chair = CHAIR
     task.objects["chair"] = ObjectVariants(
         tuple(replace(chair, mass=mass) for mass in CHAIR_MASSES)
@@ -213,9 +285,8 @@ def SpotArmDoor(
     and arm commands. The task observes the hinge and lever angles; it scores
     nothing, so a learner or planner adds its own rewards.
     """
-    task = external_command_task(SpotArmLoco(history=history), arm_joints="arm_.*")
-    task.name = "SpotArmDoor"
-    task.robots = {**task.robots, "robot": assetx_spot_arm_manipulation, "door": door_ahead}
+    task = _spot_arm("SpotArmDoor", history, assetx_spot_arm_manipulation, ExternalCommandMDP)
+    task.robots = {**task.robots, "door": door_ahead}
     task.terrain = PlaneTerrainConfig(spawn_locations=DOOR_SPAWNS)
     task.mdp.root_xy_noise = 0.25
     task.mdp.root_yaw_noise = pi / 2

@@ -2,14 +2,35 @@
 
 from newrl.assets.objects import TireConfig, TrafficConeConfig
 from newrl.assets.robots import assetx_spot_arm_collision
+from newrl.collision import MujocoCollisionConfig
 from newrl.configs import EnvironmentConfig
-from newrl.mdp.base import ObservationGroup, RewardGroup
-from newrl.mdp.episode_ends import Timeout
-from newrl.mdp.external_command import external_command_task
-from newrl.mdp.upright import BodyObjectDistance, ObjectState, ObjectUprightness, UprightMDP
+from newrl.core.mdp import History, ObservationGroup, RewardGroup
+from newrl.mdp.actions import CommandedJointPosition
+from newrl.mdp.actions import JointPosition as PositionAction
+from newrl.mdp.episode_ends import IllegalContact, TiltTermination, Timeout
+from newrl.mdp.observations import (
+    BodyAngularVelocity,
+    BodyHeight,
+    BodyLinearVelocity,
+    JointVelocity,
+    ProjectedGravity,
+    previous_action,
+)
+from newrl.mdp.observations import (
+    JointPosition as PositionObservation,
+)
+from newrl.sensors import ContactSensorConfig
+from newrl.tasks.locomotion.arm import ArmCommandObservation, BodyCommandObservation
+from newrl.tasks.locomotion.terms import velocity_command
+from newrl.tasks.manipulation.upright import (
+    BodyObjectDistance,
+    ObjectState,
+    ObjectUprightness,
+    UprightMDP,
+)
 from newrl.utils.config import cs
+
 from .cameras import mount_cameras
-from .locomotion import SpotArmLoco
 
 # SUMO weighs uprightness at 100 and gripper proximity at 0.5 per metre. These
 # keep that ratio with the proximity term capped at 3 m.
@@ -32,20 +53,57 @@ def _upright_task(
     proximity_weight: float = _PROXIMITY_WEIGHT,
     cameras: tuple[str, ...] = (),
 ) -> EnvironmentConfig:
-    task = external_command_task(
-        SpotArmLoco(history=history),
-        mdp_type=UprightMDP,
-        arm_joints="arm_.*",
-        object_entity="object",
-        object_center=center,
-        object_distance=distance,
-        upright_axis=axis,
-        upright=upright,
-        tolerance=tolerance,
+    if type(history) is not int or history < 1:
+        raise ValueError("Task history must be a positive integer")
+    position = PositionObservation("robot", noise_std=0.05)
+    velocity = JointVelocity("robot", noise_std=0.2)
+    if history > 1:
+        position = History(position, steps=history)
+        velocity = History(velocity, steps=history)
+    task = EnvironmentConfig(
+        name=name, num_envs=4096, robots={"robot": assetx_spot_arm_collision},
+        collision=MujocoCollisionConfig(),
+        sensors={
+            "feet_ground": ContactSensorConfig(
+                "robot", ".*_foot", track_air_time=True, track_first_contact=True, track_contact_pose=True,
+            ),
+            "calves_ground": ContactSensorConfig("robot", r"(fl|fr|hl|hr)_lleg"),
+            "illegal_ground": ContactSensorConfig("robot", ("base_link", r"(fl|fr|hl|hr)_uleg")),
+        },
+        mdp=UprightMDP(
+            root_body="base_link", arm_joints="arm_.*", heading_probability=0.0,
+            vx=(0.0, 0.0), vy=(0.0, 0.0), yaw_rate=(0.0, 0.0),
+            actions={
+                "legs": PositionAction(joint_names=r"(fl|fr|hl|hr)_(hx|hy|kn)", scale=0.5),
+                "arm": CommandedJointPosition(joint_names="arm_.*", command="arm_command"),
+            },
+            observations={
+                "proprio": ObservationGroup({
+                    "joint_pos": position,
+                    "joint_vel": velocity,
+                    "projected_gravity": ProjectedGravity("robot", "base_link"),
+                    "previous_action": previous_action,
+                    "root_ang_vel_b": BodyAngularVelocity("robot", "base_link", frame="body"),
+                }),
+                "privileged": ObservationGroup({
+                    "root_lin_vel_b": BodyLinearVelocity("robot", "base_link", frame="body"),
+                    "root_height": BodyHeight("robot", "base_link"),
+                    "feet_lin_vel_yaw": BodyLinearVelocity("robot", ".*_foot", frame="yaw"),
+                }),
+                "command": ObservationGroup({
+                    "velocity_command": velocity_command,
+                    "body_command": BodyCommandObservation(),
+                    "arm_command": ArmCommandObservation(arm_joints="arm_.*"),
+                }),
+            },
+            terminations={
+                "tilt": TiltTermination("robot", "base_link"),
+                "illegal_contact": IllegalContact("illegal_ground"),
+            },
+            object_entity="object", object_center=center, object_distance=distance,
+            upright_axis=axis, upright=upright, tolerance=tolerance,
+        ),
     )
-    task.name = name
-    # The locomotion asset drops arm collision; manipulation needs it.
-    task.robots = {**task.robots, "robot": assetx_spot_arm_collision}
     task.objects = {**task.objects, "object": obj}
     mdp = task.mdp
     mdp.observations["task"] = ObservationGroup({
