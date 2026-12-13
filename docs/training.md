@@ -146,12 +146,19 @@ that module's inputs and targets there so they survive the pruning.
 
 ### Spatial observations in PPO
 
+For the AS2 obstacle curriculum and a tested PPO command, see [AS2 parkour](parkour.md).
+
 PPO and PPO SymAug route vector groups (`algo.policy_obs_keys`,
 `algo.critic_obs_keys`) into one normalized vector, as before. Spatial groups
 listed in `algo.policy_extero_keys` and `algo.critic_extero_keys` (both
-`("extero",)` by default) each get per-channel running normalization and a CNN
-encoder: `algo.extero_channels` 3x3 convolutions (stride 1, then 2), a
-projection to `algo.extero_features` features and LayerNorm. Their features
+`("extero",)` by default) each get per-channel running normalization. Choose the actor and
+critic encoders independently with `algo.policy_encoder` and
+`algo.critic_encoder`. Both default to `cnn`, which applies 3×3 convolutions
+(stride 1, then 2), a projection and LayerNorm. For example, use
+`'algo.policy_encoder.channels=[8,16]' algo.critic_encoder.features=128`.
+Project presets can register in both the `policy_encoder` and `critic_encoder`
+groups. Each encoder receives the normalized grid and the corresponding
+normalized vector, including their reflections in the SymAug actor pass. Their features
 are concatenated after the vector input of the actor or critic trunk (late
 fusion). Listed groups the task does not define are skipped, so blind tasks are
 unchanged.

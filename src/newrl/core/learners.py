@@ -3,11 +3,24 @@
 from dataclasses import dataclass, field
 from typing import override, TYPE_CHECKING, ClassVar, Protocol, runtime_checkable, Self
 
+import torch
 from tensordict import TensorDict
 
 if TYPE_CHECKING:
     from newrl.algos.rollout import EpisodeStats
     from newrl.core.env import StatefulEnvironment
+
+
+@runtime_checkable
+class EncoderConfig(Protocol):
+    """Build one spatial encoder per group. Its forward takes (grid, vector)."""
+
+    features: int
+
+    def build(
+        self, shape: torch.Size, *, vector_dim: int, group: str,
+        obs_keys: tuple[str, ...], env: "StatefulEnvironment | None",
+    ) -> torch.nn.Module: ...
 
 
 class Learner(Protocol):

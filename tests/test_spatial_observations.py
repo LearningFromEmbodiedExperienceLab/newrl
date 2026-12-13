@@ -7,7 +7,7 @@ from typing import ClassVar
 import torch
 from tensordict import TensorDict
 
-from newrl.algos.common.encoders import ExteroEncoder, spatial_shapes
+from newrl.algos.common.encoders import ConvEncoderConfig, ExteroEncoder, spatial_shapes
 from newrl.algos.common.normalization import EmpiricalNormalization
 from newrl.algos.ppo import PPO, PPOConfig
 from newrl.algos.ppo_symaug import PPOSymAug, PPOSymAugConfig
@@ -165,7 +165,7 @@ class PerChannelNormalizationTests(unittest.TestCase):
 class ExteroEncoderTests(unittest.TestCase):
     def test_fuse_width_mirror_and_empty(self):
         torch.manual_seed(0)
-        encoder = ExteroEncoder({"extero": torch.Size((2, 5, 7))}, features=8, channels=(4, 8))
+        encoder = ExteroEncoder({"extero": torch.Size((2, 5, 7))}, ConvEncoderConfig((4, 8), 8), vector_dim=4)
         spatial = TensorDict({"extero": torch.randn(3, 2, 2, 5, 7).half()}, [3, 2])
         encoder.update(spatial)
         vector = torch.randn(3, 2, 4)
@@ -178,7 +178,7 @@ class ExteroEncoderTests(unittest.TestCase):
         signed = SymmetryTransform(list(reversed(range(7))), (1,) * 7, channel_signs=(1, -1))
         flipped["extero"][..., 1, :, :].neg_()
         torch.testing.assert_close(encoder.fuse(vector, spatial, {"extero": signed}), encoder.fuse(vector, flipped))
-        empty = ExteroEncoder({})
+        empty = ExteroEncoder({}, ConvEncoderConfig(), vector_dim=4)
         self.assertEqual(empty.width, 0)
         self.assertIs(empty.fuse(vector, None), vector)
 
@@ -209,7 +209,7 @@ def _ppo_batch(learner, steps=4, worlds=6, shape=(2, 5, 7)):
 class PPOExteroTests(unittest.TestCase):
     def config(self, cls=PPOConfig, **kwargs):
         return cls(policy_obs_keys=("state",), critic_obs_keys=("state",), actor_hidden=(8,), critic_hidden=(8,),
-                   extero_features=8, extero_channels=(4, 8), num_minibatches=2, capture_update=False, **kwargs)
+                   policy_encoder=ConvEncoderConfig((4, 8), 8), critic_encoder=ConvEncoderConfig((4, 8), 6), num_minibatches=2, capture_update=False, **kwargs)
 
     def test_act_and_update_features_match_and_stats_refresh_after_update(self):
         shapes = {"extero": torch.Size((2, 5, 7))}

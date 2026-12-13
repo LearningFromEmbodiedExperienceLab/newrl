@@ -5,14 +5,14 @@ The batch schema lives in ``algos.common.batch``. The trainer owns collection.
 
 from contextlib import nullcontext
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import ClassVar, TYPE_CHECKING
 
 import torch
 from tensordict import TensorDict
 from torch import nn
 
-from newrl.core.learners import CollectionStats
+from newrl.core.learners import CollectionStats, EncoderConfig
 from .common.replay import ReplayBuffer
 from .common.batch import (
     ACTION,
@@ -32,7 +32,7 @@ from .common.batch import (
     stack_groups,
 )
 from .common.capture import CapturedUpdate
-from .common.encoders import ExteroEncoder, spatial_shapes
+from .common.encoders import ConvEncoderConfig, ExteroEncoder, spatial_shapes
 from .common.modules import NormalActor, Value
 from .common.normalization import EmpiricalNormalization, ReturnNormalization
 from .common.optimizer import build_optimizer
@@ -104,15 +104,13 @@ class PPOConfig:
     policy_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
     # Observation groups concatenated in order for the critic.
     critic_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
-    # Spatial [C, H, W] groups encoded by CNNs and fused into the actor input.
+    # Spatial [C, H, W] groups encoded and fused into the actor input.
     # Groups the task does not define are skipped.
     policy_extero_keys: tuple[str, ...] = ("extero",)
-    # Spatial groups encoded by CNNs and fused into the critic input.
+    # Spatial groups encoded and fused into the critic input.
     critic_extero_keys: tuple[str, ...] = ("extero",)
-    # Feature width of each spatial group's CNN encoder.
-    extero_features: int = 64
-    # Output channels of the encoder's 3x3 convolutions; all but the first use stride 2.
-    extero_channels: tuple[int, ...] = (16, 32, 32)
+    policy_encoder: EncoderConfig = field(default_factory=ConvEncoderConfig)
+    critic_encoder: EncoderConfig = field(default_factory=ConvEncoderConfig)
     # Collect timing metrics for the learner update.
     profile: bool = False
 
@@ -128,8 +126,6 @@ class PPOConfig:
                 f"Unknown activation {self.activation!r}; expected one of {tuple(_ACTIVATIONS)}"
             )
         clip_bounds(self.clip_eps)
-        if self.extero_features < 1 or not self.extero_channels or min(self.extero_channels) < 1:
-            raise ValueError("extero_features and extero_channels must be positive")
 
     def build(self, env: "StatefulEnvironment") -> "PPO":
         return PPO(
@@ -139,6 +135,7 @@ class PPOConfig:
             policy_extero=spatial_shapes(env.mdp, self.policy_extero_keys),
             critic_extero=spatial_shapes(env.mdp, self.critic_extero_keys),
             action_dim=env.action_dim,
+            env=env,
             device=env.device,
         )
 
@@ -158,6 +155,7 @@ class PPO(nn.Module):
         policy_dim: int,
         critic_dim: int,
         action_dim: int,
+        env: "StatefulEnvironment | None" = None,
         policy_extero: Mapping[str, torch.Size] | None = None,
         critic_extero: Mapping[str, torch.Size] | None = None,
         device: torch.device | str = "cpu",
@@ -170,20 +168,20 @@ class PPO(nn.Module):
         self.clip_eps = clip_bounds(cfg.clip_eps)
         policy_extero, critic_extero = dict(policy_extero or {}), dict(critic_extero or {})
         self.actor = NormalActor(
-            policy_dim + cfg.extero_features * len(policy_extero),
+            policy_dim + cfg.policy_encoder.features * len(policy_extero),
             action_dim,
             cfg.actor_hidden,
             activation,
             min_std=cfg.min_std,
             max_std=cfg.max_std,
         )
-        self.critic = Value(critic_dim + cfg.extero_features * len(critic_extero), cfg.critic_hidden, activation)
+        self.critic = Value(critic_dim + cfg.critic_encoder.features * len(critic_extero), cfg.critic_hidden, activation)
         # Built after the trunks, so blind tasks keep their initialization and checkpoints.
         self.policy_extero = ExteroEncoder(
-            policy_extero, features=cfg.extero_features, channels=cfg.extero_channels,
+            policy_extero, cfg.policy_encoder, vector_dim=policy_dim, obs_keys=cfg.policy_obs_keys, env=env,
         )
         self.critic_extero = ExteroEncoder(
-            critic_extero, features=cfg.extero_features, channels=cfg.extero_channels,
+            critic_extero, cfg.critic_encoder, vector_dim=critic_dim, obs_keys=cfg.critic_obs_keys, env=env,
         )
         # Raw spatial groups stored once per transition for both encoders.
         self._extero_names = tuple(dict.fromkeys((*self.policy_extero.names, *self.critic_extero.names)))

@@ -1,0 +1,141 @@
+"""Straight-course generation, traversal rewards and replayable progression."""
+
+import unittest
+from dataclasses import replace
+
+import newton
+import numpy as np
+import torch
+from tensordict import TensorDict
+
+from newrl.core.env import StatefulEnvironment, StatelessEnvironment
+from newrl.tasks.locomotion.configs import AS2LocoParkour, AS2LocoParkourDiverse
+from newrl.tasks.locomotion.parkour import CourseFinish, CourseTracking, DirectionTracking
+from newrl.terrains.parkour import COURSES, FINISH, ParkourTerrainConfig
+from newrl.utils.config import dump, load
+
+
+class ParkourTests(unittest.TestCase):
+    def test_config_and_courses(self):
+        task = AS2LocoParkour(history=2)
+        self.assertEqual(task, load(dump(task)))
+        config = ParkourTerrainConfig(levels=3)
+        terrain = config.build(newton.ModelBuilder())
+        self.assertEqual(len(terrain.spawn_locations), 3 * len(COURSES))
+        self.assertEqual(terrain.meta["parkour_levels"], 3)
+        vertices = np.asarray(terrain.mesh.vertices).reshape(-1, 3)
+        np.testing.assert_array_equal(vertices, np.asarray(config.build(newton.ModelBuilder()).mesh.vertices).reshape(-1, 3))
+        self.assertFalse(np.array_equal(vertices, np.asarray(replace(config, seed=1).build(newton.ModelBuilder()).mesh.vertices).reshape(-1, 3)))
+        self.assertAlmostEqual(float(vertices[:, 2].max()), config.max_riser * 4)
+        with self.assertRaises(ValueError):
+            replace(config, levels=1).build(newton.ModelBuilder())
+
+    def test_progress_reward_and_failure_at_finish(self):
+        state = TensorDict({
+            "velocity_command": torch.tensor([[1., 0., 0.]]).repeat(5, 1),
+            "progress": torch.tensor([[0.], [FINISH], [FINISH], [0.], [0.]]),
+            "failed": torch.tensor([[False], [False], [True], [False], [False]]),
+        }, [5])
+        v = torch.tensor([[1., 0.], [1.1, 0.], [1.8, 0.], [0., 0.], [0., 1.]])
+        tracking = CourseTracking(lambda physical, state: v[:, None])
+        score = tracking(None, state)
+        self.assertEqual(score[0].item(), tracking.weight)
+        torch.testing.assert_close(score[1], score[2])
+        self.assertTrue((score[3:] < 0).all())
+        self.assertEqual(CourseFinish()(None, state).flatten().tolist(), [False, True, False, False, False])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_selective_curriculum_and_replay(self):
+        task = replace(AS2LocoParkour(), num_envs=6, graph_capture=False, compile_mdp=False)
+        env = StatelessEnvironment(task)
+        sim, state, obs = env.reset()
+        self.assertEqual(obs["observation", "extero"].shape, (6, 2, 21, 15))
+        state["level"].fill_(2)
+        state["progress"][:2] = FINISH
+        state["failed"][1] = True
+        state["episode_step"][2] = task.mdp.truncations["timeout"].steps
+        before = state.clone()
+        ids = torch.tensor([0, 1, 2], device=env.device)
+        first = env.reset(sim, state, env_ids=ids)
+        second = env.reset(sim, state, env_ids=ids)
+        torch.testing.assert_close(first, second)
+        torch.testing.assert_close(before, state)
+        updated = first[1]
+        self.assertEqual(updated["level"][:, 0].tolist(), [3, 1, 1, 2, 2, 2])
+        torch.testing.assert_close(updated[3:], state[3:], atol=0, rtol=0)
+        torch.testing.assert_close(updated["origin"][:3], env.scene.spawn_locations[[9, 4, 5], :2])
+        self.assertTrue(set(updated.keys()).issubset(env.mdp.replay_fields))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_balanced_evaluation_and_masked_reset(self):
+        task = replace(AS2LocoParkour(), num_envs=24, compile_mdp=False)
+        task.mdp.curriculum = False
+        env = StatefulEnvironment(task)
+        env.reset()
+        before = env.mdp_state.clone()
+        env.reset_masked(torch.arange(24, device=env.device) % 2 == 0)
+        torch.testing.assert_close(env.mdp_state[1::2], before[1::2], atol=0, rtol=0)
+        self.assertEqual(env.mdp_state["level"].flatten().tolist(), [i // 3 for i in range(24)])
+        self.assertEqual(env.mdp_state["course"].flatten().tolist(), [i % 3 for i in range(24)])
+
+
+class DirectionParkourTests(unittest.TestCase):
+    def test_preset_and_geometry(self):
+        task = AS2LocoParkourDiverse()
+        self.assertEqual(load(dump(task)), task)
+        self.assertEqual(task.mdp.truncations["timeout"].steps, 750)
+        terrain = task.terrain.build(newton.ModelBuilder())
+        self.assertEqual(terrain.meta["finish"], 8)
+        self.assertEqual(terrain.meta["half_width"], 1.5)
+        anchors = np.asarray(terrain.spawn_locations).reshape(-1, 3, 3)
+        np.testing.assert_array_equal(np.diff(anchors[:, :, 1], axis=1), 4)
+        np.testing.assert_array_equal(np.diff(anchors[:, :, 0], axis=0), 12)
+        self.assertEqual(AS2LocoParkour().terrain.length, 5)
+
+    def test_detour_and_stall(self):
+        pose = torch.zeros(5, 1, 7)
+        pose[..., 6] = 1
+        pose[1, 0, 5:] = torch.tensor([0.5, 0.5]).sqrt()
+        twist = torch.zeros(5, 1, 6)
+        twist[:, 0, :2] = torch.tensor([[1., 0.], [0., 1.], [0., 1.], [0., 0.], [-1., 0.]])
+        physical = TensorDict({("robot", "body_pose_w"): pose, ("robot", "body_twist_w"): twist}, [5])
+        state = TensorDict({"speed": torch.ones(5, 1), "filtered_vx": torch.tensor([[1.], [1.], [0.], [0.], [-1.]])}, [5])
+        before = state.clone()
+        reward = DirectionTracking()(physical, state)
+        torch.testing.assert_close(reward[:3, 0], torch.tensor([2.2, 0.5, -0.1]))
+        self.assertTrue((reward[3:] < 0).all())
+        torch.testing.assert_close(state, before)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_direction_spawn_replay_and_finish(self):
+        task = replace(AS2LocoParkourDiverse(), num_envs=192, graph_capture=False, compile_mdp=False,
+                       output_physical_fields=(("robot", "body_pose_w"), ("robot", "body_twist_w")))
+        env = StatelessEnvironment(task)
+        sim, state, obs = env.reset()
+        (base,), _ = env.scene.entities["robot"].find_bodies("base_link")
+        pose = obs["physical_state", "robot", "body_pose_w"][:, base]
+        y = pose[:, 1] - state["origin"][:, 1]
+        self.assertLessEqual(y.abs().max().item(), 0.601)
+        self.assertGreater(y.std().item(), 0.29)
+        command = obs["observation", "command"]
+        yaw = 2 * torch.atan2(pose[:, 5], pose[:, 6])
+        self.assertLessEqual(yaw.abs().max().item(), np.pi / 6 + 1e-5)
+        self.assertGreater(yaw.std().item(), 0.25)
+        torch.testing.assert_close(command[:, 1], yaw.cos())
+        torch.testing.assert_close(command[:, 2], -yaw.sin())
+        torch.testing.assert_close(command[:, :1], state["filtered_vx"])
+        self.assertTrue(set(state.keys()).issubset(env.mdp.replay_fields))
+        inputs = TensorDict({"action": torch.zeros(192, env.action_dim, device=env.device)}, [192])
+        first = env.step(sim, state, inputs)
+        torch.testing.assert_close(first, env.step(sim, state, inputs))
+        next_sim, advanced, transition = first
+        vx = transition["physical_state", "robot", "body_twist_w"][:, base, :1]
+        torch.testing.assert_close(advanced["filtered_vx"], torch.lerp(vx, state["speed"], np.exp(-env.control_dt / 0.6)))
+        advanced["progress"][:2, 0] = torch.tensor([5., 8.], device=env.device)
+        advanced["failed"][:2] = False
+        self.assertEqual(env.mdp.truncations["finish"](None, advanced)[:2, 0].tolist(), [False, True])
+        ids = torch.arange(2, device=env.device)
+        _, reset, _ = env.reset(next_sim, advanced, env_ids=ids)
+        self.assertEqual(reset["level"][:2, 0].tolist(), [0, 1])
+        torch.testing.assert_close(reset["filtered_vx"][:2], reset["speed"][:2])
+        torch.testing.assert_close(reset[2:], advanced[2:], atol=0, rtol=0)

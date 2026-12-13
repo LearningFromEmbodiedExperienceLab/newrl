@@ -54,7 +54,7 @@ class SACConfig:
     # (alpha_lr); "log_proportional" steps log alpha by -alpha_gain times the
     # per-dimension entropy gap after each actor update, independent of alpha's scale.
     entropy_strategy: Literal["adam", "log_proportional"] = "adam"
-    alpha_lr: float = 5e-4
+    alpha_lr: float = 2e-4
     alpha_gain: float = 0.01
     # alpha weighs entropy against task values. With normalize_policy_value it is
     # dimensionless; otherwise it is in raw reward per step times 1 - gamma.

@@ -37,6 +37,7 @@ from newrl.mdp.observations import (
     BodyAngularVelocity,
     BodyHeight,
     BodyLinearVelocity,
+    BodyPosition,
     ContactObservation,
     HeightMapObservation,
     PerspectiveHeightMapObservation,
@@ -96,6 +97,18 @@ from newrl.tasks.locomotion.office import (
     Progress,
     ScanHeading,
 )
+from newrl.tasks.locomotion.parkour import (
+    CourseCommand,
+    DirectionParkourMDP,
+    DirectionTracking,
+    CourseFailure,
+    CourseFinish,
+    CourseLevel,
+    CourseTracking,
+    ParkourMDP,
+)
+from newrl.terrains.parkour import ParkourTerrainConfig
+from newrl.terrains.parkour_routes import ParkourRoutesConfig
 from newrl.tasks.locomotion.terms import (
     TrackVelocity,
     VelocityCommandError,
@@ -388,6 +401,78 @@ def SpotArmLoco(*, history: int = 1, contact_observation: bool = False, foot_sli
     return task
 
 
+def _parkour_terms(mdp: ParkourMDP, timeout: int, foot_positions: bool) -> None:
+    if foot_positions:
+        mdp.observations["privileged"] = ObservationGroup({
+            **dict(mdp.observations["privileged"].terms),
+            "feet_pos_b": BodyPosition("robot", ".*_foot", root_body=mdp.root_body),
+        })
+    mdp.perturbations = {}
+    mdp.terminations = {"course_failure": CourseFailure()}
+    mdp.truncations = {"finish": CourseFinish(), "timeout": Timeout(timeout)}
+    mdp.metrics["level"] = CourseLevel()
+    weights = {"root_linvel_z": 0.5, "survival": 0.2}
+    mdp.rewards["regularization"] = RewardGroup((
+        (name, replace(term, weight=weights[name]) if name in weights else term)
+        for name, term in mdp.rewards["regularization"].terms
+    ))
+
+
+def AS2LocoParkour(
+    *, history: int = 1, stall_weight: float = 0.8, foot_positions: bool = False,
+) -> EnvironmentConfig:
+    task = _locomotion_task(
+        "AS2LocoParkour", assetx_as2, actions={"position": JointPosition(scale=0.4)},
+        base="base_link", feet=".*_foot", calves=r"(FL|FR|RL|RR)_calf",
+        rough=True, history=history, contact_observation=True, foot_slip_weight=0.05,
+        mdp_type=ParkourMDP,
+    )
+    task.terrain = ParkourTerrainConfig()
+    _parkour_terms(task.mdp, timeout=450, foot_positions=foot_positions)
+    task.mdp.rewards["tracking"] = RewardGroup({
+        "course": CourseTracking(BodyLinearVelocity("robot", "base_link"), stall_weight=stall_weight),
+        "track_yaw_rate": TrackVelocity(
+            BodyAngularVelocity("robot", "base_link", frame="yaw"), slice(2, 3), weight=0.6, sigma=0.5,
+        ),
+    })
+    return task
+
+
+def AS2LocoParkourDiverse(
+    *, history: int = 1, stall_weight: float = 0.8, overspeed_cap: float = 0.1, foot_positions: bool = False,
+) -> EnvironmentConfig:
+    task = _locomotion_task(
+        "AS2LocoParkourDiverse", assetx_as2, actions={"position": JointPosition(scale=0.4)},
+        base="base_link", feet=".*_foot", calves=r"(FL|FR|RL|RR)_calf",
+        rough=True, history=history, contact_observation=True, foot_slip_weight=0.05,
+        mdp_type=DirectionParkourMDP,
+    )
+    task.terrain = ParkourTerrainConfig(length=8.0, width=3.0)
+    _parkour_terms(task.mdp, timeout=750, foot_positions=foot_positions)
+    task.mdp.observations["command"] = ObservationGroup({"direction": CourseCommand()})
+    task.mdp.rewards["tracking"] = RewardGroup({"direction": DirectionTracking(stall_weight, overspeed_cap)})
+    return task
+
+
+def AS2LocoParkourRoutes(
+    *, history: int = 1, stall_weight: float = 0.8, overspeed_cap: float = 0.1, foot_positions: bool = False,
+) -> EnvironmentConfig:
+    task = _locomotion_task(
+        "AS2LocoParkourRoutes", assetx_as2, actions={"position": JointPosition(scale=0.4)},
+        base="base_link", feet=".*_foot", calves=r"(FL|FR|RL|RR)_calf",
+        rough=True, history=history, contact_observation=True, foot_slip_weight=0.05,
+        mdp_type=DirectionParkourMDP,
+    )
+    task.terrain = ParkourRoutesConfig()
+    task.sensors["terrain_scan"] = replace(
+        task.sensors["terrain_scan"], rows=31, cols=31, forward_offset=0.8,
+    )
+    _parkour_terms(task.mdp, timeout=750, foot_positions=foot_positions)
+    task.mdp.observations["command"] = ObservationGroup({"direction": CourseCommand()})
+    task.mdp.rewards["tracking"] = RewardGroup({"direction": DirectionTracking(stall_weight, overspeed_cap)})
+    return task
+
+
 def AS2LocoFlat(*, history: int = 1, contact_observation: bool = False, foot_slip_weight: float = 0.1) -> EnvironmentConfig:
     return _locomotion_task(
         "AS2LocoFlat", assetx_as2, actions={"position": JointPosition(scale=0.4)},
@@ -519,7 +604,7 @@ def M20SLocoRough(*, history: int = 1, contact_observation: bool = False) -> Env
 
 for factory in (
     AnymalLocoFlat, AnymalLocoRough, SpotLocoFlat, SpotLocoRough, SpotLocoOffice, SpotArmLoco,
-    AS2LocoFlat, AS2LocoRough, G1LocoFlat, G1LocoRough,
+    AS2LocoFlat, AS2LocoRough, AS2LocoParkour, AS2LocoParkourDiverse, AS2LocoParkourRoutes, G1LocoFlat, G1LocoRough,
     AS2WLocoFlat, AS2WLocoRough, AS2WSphereLocoFlat, M20SLocoFlat, M20SLocoRough,
 ):
     cs.store(factory.__name__, factory, group="task", factory=True)

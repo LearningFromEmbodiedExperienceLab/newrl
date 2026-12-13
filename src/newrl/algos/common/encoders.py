@@ -1,12 +1,13 @@
-"""CNN encoders for spatial observation groups, fused with vector inputs.
+"""Configurable encoders for spatial observation groups, fused with vector inputs.
 
 Spatial groups ([C, H, W] grids or images, typically named "extero") are
-normalized per channel, encoded by a small CNN each, and concatenated after the
+normalized per channel, encoded with the selected architecture, and concatenated after the
 normalized vector observation (late fusion). Learners keep their MLP trunks and
 feed them the fused features.
 """
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, override
 
 import torch
@@ -14,9 +15,13 @@ import torch.nn.functional as F
 from tensordict import TensorDict
 from torch import nn
 
+from newrl.core.learners import EncoderConfig
+from newrl.utils.config import cs
+
 from .normalization import EmpiricalNormalization
 
 if TYPE_CHECKING:
+    from newrl.core.env import StatefulEnvironment
     from newrl.core.mdp import MDP
     from newrl.utils.symmetry import SymmetryTransform
 
@@ -48,6 +53,26 @@ def spatial_shapes(mdp: "MDP", keys: tuple[str, ...]) -> dict[str, torch.Size]:
     return shapes
 
 
+@dataclass
+class ConvEncoderConfig:
+    channels: tuple[int, ...] = (16, 32, 32)
+    features: int = 64
+
+    def __post_init__(self) -> None:
+        if self.features < 1 or not self.channels or min(self.channels) < 1:
+            raise ValueError("Encoder features and channels must be positive")
+
+    def build(
+        self, shape: torch.Size, *, vector_dim: int, group: str,
+        obs_keys: tuple[str, ...], env: "StatefulEnvironment | None",
+    ) -> nn.Module:
+        return ConvEncoder(shape, self.channels, self.features)
+
+
+for group in ("policy_encoder", "critic_encoder"):
+    cs.store("cnn", ConvEncoderConfig(), group=group)
+
+
 class ConvEncoder(nn.Module):
     """Strided 3x3 convolutions, then a projection to ``features`` with LayerNorm.
 
@@ -73,25 +98,27 @@ class ConvEncoder(nn.Module):
         self.norm = nn.LayerNorm(features)
 
     @override
-    def forward(self, values: torch.Tensor) -> torch.Tensor:
+    def forward(self, values: torch.Tensor, vector: torch.Tensor) -> torch.Tensor:
         return F.elu(self.norm(self.projection(self.convs(values).flatten(1))))
 
 
 class ExteroEncoder(nn.Module):
-    """Per-channel normalization and a CNN for each spatial group, fused with a vector.
+    """Per-channel normalization and an encoder for each spatial group, fused with a vector.
 
     ``fuse`` reads frozen statistics; call ``update`` explicitly. Spatial inputs
     may use compact dtypes (FP16, uint8). CUDA normalization computes in FP32
-    and writes BF16 directly; the CNN uses BF16 autocast. With no
+    and writes BF16 directly; the encoder uses BF16 autocast. With no
     groups, ``fuse`` returns the vector unchanged and ``width`` is zero.
     """
 
     def __init__(
         self,
         shapes: Mapping[str, torch.Size],
+        config: EncoderConfig,
         *,
-        features: int = 64,
-        channels: tuple[int, ...] = (16, 32, 32),
+        vector_dim: int,
+        obs_keys: tuple[str, ...] = (),
+        env: "StatefulEnvironment | None" = None,
     ) -> None:
         super().__init__()
         self.names = tuple(shapes)
@@ -100,9 +127,10 @@ class ExteroEncoder(nn.Module):
             for name, shape in shapes.items()
         })
         self.encoders = nn.ModuleDict({
-            name: ConvEncoder(shape, channels, features) for name, shape in shapes.items()
+            name: config.build(shape, vector_dim=vector_dim, group=name, obs_keys=obs_keys, env=env)
+            for name, shape in shapes.items()
         })
-        self.width = features * len(self.names)
+        self.width = config.features * len(self.names)
 
     def fuse(
         self,
@@ -129,7 +157,8 @@ class ExteroEncoder(nn.Module):
             else:
                 values = norm.normalize(raw.float())
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=raw.is_cuda, cache_enabled=False):
-                features = self.encoders[name](values.reshape(-1, *values.shape[-3:]))
+                grid = values.reshape(-1, *values.shape[-3:])
+                features = self.encoders[name](grid, vector.reshape(grid.shape[0], vector.shape[-1]))
             parts.append(features.float().reshape(*batch, -1))
         return torch.cat(parts, dim=-1)
 
