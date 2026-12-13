@@ -24,10 +24,16 @@ def _build(layout: OfficeLayout, lookahead: float) -> dict[str, np.ndarray]:
     size = np.ceil(extent / CELL).astype(int)
     x, y = np.meshgrid(*(np.arange(-n, n + 1) * CELL for n in size), indexing="ij")
     z = np.broadcast_to(np.array(layout.floors)[:, None, None], (2, *x.shape)).copy()
-    free = np.ones_like(z, dtype=bool)
+    free = np.zeros_like(z, dtype=bool)
     stairs = np.zeros_like(x, dtype=bool)
     for part in layout.parts:
-        if part.kind in ("step", "landing"):
+        if part.kind in ("slab", "balcony"):
+            # The decks extend past the facade. Only supported cells can
+            # become nodes, including the strip under the open doorway.
+            a, b, _ = part.low
+            c, d, _ = part.high
+            free[part.floor] |= (x >= a) & (x <= c) & (y >= b) & (y <= d)
+        elif part.kind in ("step", "landing"):
             a, b, _ = part.low
             c, d, h = part.high
             # At a tread boundary prefer the surface nearer the mouth.
@@ -45,11 +51,12 @@ def _build(layout: OfficeLayout, lookahead: float) -> dict[str, np.ndarray]:
     free[1, stairs] = False
     parts = [
         *layout.parts,
+        *(plant.bounds for plant in layout.plants),
         *(p for r in layout.rooms for p in r.furniture),
         *(p for s in layout.workstations for p in s.parts),
     ]
     for part in parts:
-        if part.kind in ("step", "landing", "slab"):
+        if part.kind in ("step", "landing", "slab", "balcony"):
             continue
         a, b, bottom = part.low
         c, d, top = part.high
@@ -143,7 +150,7 @@ def cache_office_graph(
     lookahead: float = 1.5,
     directory: Path = Path(".cache/newrl/navigation"),
 ) -> Path:
-    key = sha256(repr((2, layout, CELL, CLEARANCE, lookahead)).encode()).hexdigest()
+    key = sha256(repr((3, layout, CELL, CLEARANCE, lookahead)).encode()).hexdigest()
     path = directory / f"{key}.npz"
     if not path.exists():
         arrays = _build(layout, lookahead)

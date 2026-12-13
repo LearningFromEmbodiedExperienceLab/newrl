@@ -109,7 +109,8 @@ camera mode. It hides the storey above and fades geometry between the camera
 and the target. Select a floor manually to inspect it, or **Full building**
 to see both levels without fading. Workstations fade as a unit when they
 obstruct the target. Hide desks with **Show workstations** and shared fixtures
-with **Show room furniture**. **Walls → Hidden** also hides the interior
+with **Show room furniture**. **Show plants** toggles indoor and balcony
+plants together. **Walls → Hidden** also hides the balcony guards, interior
 partitions, corridor windows and room signs. Glazing is translucent in
 the viewer and solid for collision and terrain raycasts.
 These controls affect only the browser. Physics and camera sensors always use the

@@ -1,7 +1,7 @@
 """A two-storey office with switchback stairs in diagonally opposite corners."""
 
 from dataclasses import dataclass
-from math import isfinite
+from math import cos, isfinite, pi, sin
 from typing import override
 
 import newton
@@ -159,6 +159,89 @@ def _room_furniture(kind, floor, x, back, z, side):
 
 
 @dataclass(frozen=True)
+class PottedPlant:
+    """Flat-shaded triangles shared by collision, the scan and the viewer."""
+
+    bounds: OfficePart
+    vertices: tuple[Point, ...]
+    triangles: tuple[tuple[int, int, int], ...]
+    colors: tuple[str, ...]
+
+    def mesh(self) -> newton.Mesh:
+        return newton.Mesh(
+            np.asarray(self.vertices, dtype=np.float32),
+            np.asarray(self.triangles, dtype=np.int32).ravel(),
+            compute_inertia=False,
+        )
+
+
+def _plant(floor: int, center: Point, tall: bool) -> PottedPlant:
+    x, y, z = center
+    vertices, triangles, colors = [], [], []
+
+    def face(a, b, c, color):
+        triangles.append((a, b, c))
+        colors.append(color)
+
+    # Revolve a tapered pot, raised lip and inset soil surface.
+    pot = "#b96747" if tall else "#e4d9bf"
+    rings = (
+        (0.18, 0),
+        (0.23, 0.38),
+        (0.25, 0.38),
+        (0.25, 0.44),
+        (0.21, 0.44),
+        (0.21, 0.40),
+    )
+    n = 12
+    for radius, height in rings:
+        for i in range(n):
+            angle = 2 * pi * i / n
+            vertices.append(
+                (x + radius * cos(angle), y + radius * sin(angle), z + height)
+            )
+    last = (len(rings) - 1) * n
+    for i in range(n):
+        j = (i + 1) % n
+        for k in range(0, last, n):
+            face(k + i, k + j, k + j + n, pot)
+            face(k + i, k + j + n, k + i + n, pot)
+        if 0 < i < n - 1:
+            face(0, j, i, pot)
+            face(last, last + i, last + j, "#49382b")
+
+    # Closed, ridged leaves fan out from the soil in two staggered tiers.
+    for i in range(13):
+        angle = i * 2.4
+        dx, dy = cos(angle), sin(angle)
+        reach = 0.39 if i < 8 else 0.17
+        height = (0.44 if i < 8 else 0.73) + 0.05 * (i % 3)
+        if tall:
+            height *= 1.35
+        base = len(vertices)
+        for r, w, h in (
+            (0.06, 0, 0),
+            (reach, 0, 1),
+            (reach * 0.48, -0.09, 0.57),
+            (reach * 0.48 - 0.045, 0, 0.57),
+            (reach * 0.48, 0.09, 0.57),
+            (reach * 0.48 + 0.025, 0, 0.57),
+        ):
+            vertices.append(
+                (x + r * dx - w * dy, y + r * dy + w * dx, z + 0.40 + h * height)
+            )
+        green = ("#35764b", "#629641", "#245e46")[i % 3]
+        for k in range(4):
+            a, b = base + 2 + k, base + 2 + (k + 1) % 4
+            face(base, a, b, green)
+            face(base + 1, b, a, green)
+    bounds = OfficePart(
+        "plant", floor, tuple(map(min, zip(*vertices))), tuple(map(max, zip(*vertices)))
+    )
+    return PottedPlant(bounds, tuple(vertices), tuple(triangles), tuple(colors))
+
+
+@dataclass(frozen=True)
 class OfficeLayout:
     """Floor elevations, stair route points and solid parts in world coordinates."""
 
@@ -168,6 +251,7 @@ class OfficeLayout:
     spawn_locations: SpawnLocations
     workstations: tuple[Workstation, ...]
     rooms: tuple[OfficeRoom, ...]
+    plants: tuple[PottedPlant, ...]
 
     def mesh(self) -> newton.Mesh:
         # Keep the coordinate grid local to each disjoint furniture assembly.
@@ -176,6 +260,7 @@ class OfficeLayout:
             _surface(self.parts),
             *(_surface(room.furniture) for room in self.rooms if room.furniture),
             *(_surface(station.parts) for station in self.workstations),
+            *(plant.mesh() for plant in self.plants),
         )
 
 
@@ -241,6 +326,8 @@ class OfficeTerrainConfig(TerrainConfig):
     stair_steps_per_flight: int = 10
     stair_tread: float = 0.30
     landing_depth: float = 1.8
+    balconies: bool = True
+    plants: bool = True
     rooms: bool = True
     workstations: bool = True
     workstation_spacing: float = 3.9
@@ -288,11 +375,27 @@ class OfficeTerrainConfig(TerrainConfig):
                 x0, x1, y0, y1 = -x1, -x0, -y1, -y0
             parts.append(OfficePart(kind, floor, (x0, y0, z0), (x1, y1, z1), well))
 
+        # The east end of the central aisle opens onto a flush deck.
+        edge = x + t
+        outer = edge + 2.8
+        half = min(3.0, inner - t)
         for floor, z in enumerate((0.0, h)):
             box("wall", floor, -x - t, x + t, y, y + t, z, z + h)
             box("wall", floor, -x - t, x + t, -y - t, -y, z, z + h)
             box("wall", floor, -x - t, -x, -y, y, z, z + h)
-            box("wall", floor, x, x + t, -y, y, z, z + h)
+            if not self.balconies:
+                box("wall", floor, x, edge, -y, y, z, z + h)
+                continue
+            box("wall", floor, x, edge, -y, -1, z, z + h)
+            box("wall", floor, x, edge, 1, y, z, z + h)
+            if h - slab > 2.2:
+                box("wall", floor, x, edge, -1, 1, z + 2.2, z + h - slab)
+            if floor == 1:
+                box("slab", floor, x, edge, -1, 1, z - slab, z)
+            box("balcony", floor, edge, outer, -half, half, z - slab, z)
+            box("parapet", floor, outer - 0.12, outer, -half, half, z, z + 1.1)
+            for a in (-half, half - 0.12):
+                box("parapet", floor, edge, outer - 0.12, a, a + 0.12, z, z + 1.1)
 
         box("slab", 0, -x - t, x + t, -y - t, y + t, -slab, 0)
         box("slab", 1, front, -front, -y, y, h - slab, h)
@@ -431,8 +534,14 @@ class OfficeTerrainConfig(TerrainConfig):
         for a, b, z in anchors:
             if (
                 z not in (0.0, h)
-                or abs(a) >= x
-                or abs(b) >= y
+                or not (
+                    (abs(a) < x and abs(b) < y)
+                    or (
+                        self.balconies
+                        and edge + 0.5 <= a <= outer - 0.62
+                        and abs(b) <= half - 0.62
+                    )
+                )
                 or any(s * a <= front + t and s * b >= inner - t for s in (1, -1))
             ):
                 raise ValueError(
@@ -504,8 +613,41 @@ class OfficeTerrainConfig(TerrainConfig):
                 for well in wells
                 for a, b, z in (well.entrance, well.exit)
             )
+        plants = []
+        if self.plants and h - slab >= 1.25:
+            for floor, z in enumerate((0.0, h)):
+                sites = [(-x + 0.5, 0)]
+                for sign in (-1, 1):
+                    sites.append((x - 0.5, sign * 1.85))
+                    if self.balconies:
+                        sites.append((outer - 0.65, sign * (half - 0.65)))
+                    # Break up alternate gaps in the desk rows, keeping the
+                    # centre aisle and the stair approaches unobstructed.
+                    pitch = self.workstation_spacing
+                    if (
+                        self.workstations
+                        and pitch < -front - t - 0.5
+                        and (not self.rooms or pitch / 2 + 2.1 <= corridor)
+                    ):
+                        sites.append((sign * pitch, sign * (1 - 2 * floor) * pitch / 2))
+                for i, (a, b) in enumerate(sites):
+                    if abs(b) + 0.4 >= inner - t and a < edge:
+                        continue
+                    if any(
+                        cz == z and abs(a - cx) < 1 and abs(b - cy) < 1
+                        for cx, cy, cz in anchors
+                    ):
+                        continue
+                    tall = (i + floor) % 2 == 0 and h - slab >= 1.55
+                    plants.append(_plant(floor, (a, b, z), tall))
         return OfficeLayout(
-            (0.0, h), tuple(wells), tuple(parts), anchors, tuple(stations), tuple(rooms)
+            (0.0, h),
+            tuple(wells),
+            tuple(parts),
+            anchors,
+            tuple(stations),
+            tuple(rooms),
+            tuple(plants),
         )
 
     @override

@@ -639,8 +639,15 @@ The default floor has 12 workstations in the open area and one in each
 private office. Set `task.terrain.workstation_spacing` to change the open
 area spacing (default 3.9 m, minimum 3.5 m). The generator omits stations
 near stairs and spawns. Use `task.terrain.rooms=false` for the open plan
-with 20 stations per default floor. Add `task.terrain.workstations=false`
-to leave the shell empty.
+with 20 stations per default floor. Set `task.terrain.workstations=false`
+and `task.terrain.plants=false` as well to clear the open plan.
+
+Each floor opens east onto a 6 × 2.8 m balcony through a flush 2 m opening.
+The decks have 1.1 m solid guards and can receive navigation goals. Set
+`task.terrain.balconies=false` to close the facade and remove both decks.
+By default each level has five indoor potted plants and two on the balcony.
+The pots and leaves share the static terrain mesh. Routes keep clear of the
+whole plant, and the generator omits plants near custom spawn anchors.
 
 Each level has nine general spawn anchors and two stair approaches. Pass XYZ triples
 in `spawn_locations` to restrict spawning to specific places or a single level.

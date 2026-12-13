@@ -61,6 +61,8 @@ export function setupOffice(scene, layout, ground, gridEnabled) {
   const stairs = document.querySelector("#office-stairs");
   const fixtures = document.querySelector("#office-furniture");
   fixtures.parentElement.hidden = !layout.rooms.length;
+  const plants = document.querySelector("#office-plants");
+  plants.parentElement.hidden = !layout.plants.length;
   const desks = document.querySelector("#office-desks");
   const lower = document.querySelector("#office-lower");
   const cube = new THREE.BoxGeometry();
@@ -76,9 +78,9 @@ export function setupOffice(scene, layout, ground, gridEnabled) {
   const grid = groundGridColor(gridEnabled);
   const parts = layout.parts.map(({low, high, kind, well, floor}) => {
     const bounds = new THREE.Box3(new THREE.Vector3(...low), new THREE.Vector3(...high));
-    const wall = ["wall", "guard", "partition", "trim", "glass"].includes(kind);
+    const wall = ["wall", "guard", "parapet", "partition", "trim", "glass"].includes(kind);
     const stair = kind === "landing" || kind === "step";
-    const tones = {partition: "#e2ded1", trim: "#546c71", glass: "#8bcee2"};
+    const tones = {balcony: "#c6aa87", parapet: "#657b85", partition: "#e2ded1", trim: "#546c71", glass: "#8bcee2"};
     const color = tones[kind] ?? (wall ? (well ? accents[well] : "#e9e4d9") : "#b0b8be");
     const opaque = stair ? stepMaterial : new MeshStandardNodeMaterial({color});
     if (kind === "glass") Object.assign(opaque, {transparent: true, opacity: 0.28, depthWrite: false});
@@ -93,8 +95,7 @@ export function setupOffice(scene, layout, ground, gridEnabled) {
   });
   const furniture = new THREE.MeshStandardMaterial({vertexColors: true});
   const ghost = new THREE.MeshStandardMaterial({vertexColors: true, transparent: true, depthWrite: false});
-  function addFurniture(floor, pieces, palette, toggle) {
-    const geometry = furnitureGeometry(pieces, palette, cube);
+  function addFurniture(floor, geometry, toggle) {
     geometry.computeBoundingBox();
     const mesh = new THREE.Mesh(geometry, furniture);
     mesh.receiveShadow = true;
@@ -105,12 +106,27 @@ export function setupOffice(scene, layout, ground, gridEnabled) {
     });
   }
   for (const station of layout.workstations) {
-    addFurniture(station.floor, station.parts, finishes[station.variant], desks);
+    addFurniture(station.floor, furnitureGeometry(station.parts, finishes[station.variant], cube), desks);
+  }
+  for (const {bounds, vertices, triangles, colors} of layout.plants) {
+    const geometry = new THREE.BufferGeometry();
+    const positions = [], tints = [];
+    triangles.forEach((triangle, index) => {
+      const color = new THREE.Color(colors[index]);
+      for (const vertex of triangle) {
+        positions.push(...vertices[vertex]);
+        tints.push(color.r, color.g, color.b);
+      }
+    });
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setAttribute("color", new THREE.Float32BufferAttribute(tints, 3));
+    geometry.computeVertexNormals();
+    addFurniture(bounds.floor, geometry, plants);
   }
   const signs = [];
   const roomColors = {Office: "#386678", Meeting: "#35538a", Lounge: "#997044", Kitchen: "#46755b"};
   for (const {floor, number, kind, low, high, doorway, furniture} of layout.rooms) {
-    if (furniture.length) addFurniture(floor, furniture, {}, fixtures);
+    if (furniture.length) addFurniture(floor, furnitureGeometry(furniture, {}, cube), fixtures);
     const [x, y, z] = doorway;
     const side = Math.sign(y);
     const canvas = document.createElement("canvas");

@@ -131,6 +131,39 @@ class OfficeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "partitions"):
             replace(cfg, spawn_locations=((0, 4.35, 0),)).layout()
 
+    def test_balconies_and_potted_plants(self):
+        cfg = OfficeTerrainConfig()
+        layout = cfg.layout()
+        for floor, z in enumerate(layout.floors):
+            parts = [p for p in layout.parts if p.floor == floor]
+            (deck,) = [p for p in parts if p.kind == "balcony"]
+            self.assertEqual(deck.high[2], z)
+            self.assertEqual(deck.low[0], cfg.length / 2)
+            self.assertEqual(sum(p.kind == "parapet" for p in parts), 3)
+            plants = [plant for plant in layout.plants if plant.bounds.floor == floor]
+            self.assertEqual(len(plants), 7)
+            self.assertEqual(sum(p.bounds.low[0] > deck.low[0] for p in plants), 2)
+            for plant in plants:
+                self.assertEqual(plant.bounds.low[2], z)
+                self.assertEqual(len(plant.colors), len(plant.triangles))
+                for station in layout.workstations:
+                    if station.floor == floor:
+                        x, y, _ = station.center
+                        self.assertTrue(
+                            plant.bounds.low[0] >= x + 0.85
+                            or plant.bounds.high[0] <= x - 0.85
+                            or plant.bounds.low[1] >= y + 0.75
+                            or plant.bounds.high[1] <= y - 0.75
+                        )
+        empty = replace(cfg, balconies=False, plants=False).layout()
+        self.assertFalse(empty.plants)
+        self.assertFalse(any(p.kind == "balcony" for p in empty.parts))
+        spawn = (14.15, 2.35, 0.0)
+        custom = replace(cfg, spawn_locations=(spawn,)).layout()
+        self.assertEqual(len(custom.plants), len(layout.plants) - 1)
+        with self.assertRaises(ValueError):
+            replace(cfg, balconies=False, spawn_locations=(spawn,)).layout()
+
     def test_furniture_respects_overrides(self):
         cfg = OfficeTerrainConfig()
         empty = replace(cfg, workstations=False).layout()
@@ -214,6 +247,21 @@ class OfficeTests(unittest.TestCase):
         path = cache_office_graph(cfg.layout())
         self.assertEqual(path, cache_office_graph(cfg.layout()))
         graph = OfficeGraph(path, torch.device("cpu"))
+        layout = cfg.layout()
+        xyz = graph.xyz.numpy()
+        outside = xyz[xyz[:, 0] > cfg.length / 2]
+        self.assertTrue((abs(outside[:, 1]) < 3).all())
+        targets = xyz[graph.goals.numpy()]
+        for z in layout.floors:
+            self.assertTrue(
+                ((targets[:, 0] > cfg.length / 2 + 1) & (targets[:, 2] == z)).any()
+            )
+        for plant in layout.plants:
+            lo, hi = np.array(plant.bounds.low), np.array(plant.bounds.high)
+            near = xyz[xyz[:, 2] == lo[2], :2]
+            self.assertFalse(
+                ((near > lo[:2] - 0.39) & (near < hi[:2] + 0.39)).all(axis=1).any()
+            )
         rng = torch.Generator().manual_seed(123)
         draws = torch.rand(8192, 4, generator=rng)
         node, goal, route, spawn = graph.sample(draws)
