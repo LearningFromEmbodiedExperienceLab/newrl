@@ -1,7 +1,7 @@
 """Locomotion presets for legged and wheeled robots."""
 
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import asdict, replace
 from math import pi
 
 from newrl.assets.robots import (
@@ -77,7 +77,9 @@ from newrl.randomization import (
 from newrl.sensors import (
     ContactSensorConfig,
     HeightMapConfig,
+    OptixCameraConfig,
     PerspectiveHeightMapConfig,
+    SpatialRTCameraConfig,
 )
 from newrl.solver_adapters import MujocoSimConfig
 from newrl.tasks.cameras import mount_cameras
@@ -97,24 +99,25 @@ from newrl.tasks.locomotion.office import (
     Progress,
     ScanHeading,
 )
+from newrl.tasks.locomotion.office_graph import office_probes
 from newrl.tasks.locomotion.parkour import (
     CourseCommand,
-    DirectionParkourMDP,
-    DirectionTracking,
     CourseFailure,
     CourseFinish,
     CourseLevel,
     CourseTracking,
+    DirectionParkourMDP,
+    DirectionTracking,
     ParkourMDP,
 )
-from newrl.terrains.parkour import ParkourTerrainConfig
-from newrl.terrains.parkour_routes import ParkourRoutesConfig
 from newrl.tasks.locomotion.terms import (
     TrackVelocity,
     VelocityCommandError,
     velocity_command,
 )
 from newrl.terrains import OfficeTerrainConfig, PlaneTerrainConfig
+from newrl.terrains.parkour import ParkourTerrainConfig
+from newrl.terrains.parkour_routes import ParkourRoutesConfig
 from newrl.terrains.presets import rough_hard
 from newrl.utils.config import cs
 
@@ -281,7 +284,7 @@ def SpotLocoRough(*, history: int = 1, contact_observation: bool = False, foot_s
 
 def SpotLocoOffice(
     *, history: int = 4, contact_observation: bool = False, foot_slip_weight: float = 0.1,
-    episode_steps: int = 1000, cameras: tuple[str, ...] = (),
+    episode_steps: int = 1000, cameras: tuple[str, ...] = (), camera_backend: str = "newton",
 ) -> EnvironmentConfig:
     """Train Spot to navigate successive office goals with direct leg control."""
     task = _locomotion_task(
@@ -308,6 +311,14 @@ def SpotLocoOffice(
     })
     mdp.truncations["timeout"] = Timeout(episode_steps)
     mount_cameras(task, cameras, wrist=False)
+    if camera_backend not in ("newton", "optix", "spatialrt"):
+        raise ValueError(f"Unknown camera backend {camera_backend!r}")
+    if camera_backend == "optix" and cameras:
+        task.sensors["head"] = OptixCameraConfig(**asdict(task.sensors["head"]))
+    if camera_backend == "spatialrt" and cameras:
+        task.sensors["head"] = SpatialRTCameraConfig(
+            **asdict(task.sensors["head"]), probe_positions=office_probes,
+        )
     return task
 
 

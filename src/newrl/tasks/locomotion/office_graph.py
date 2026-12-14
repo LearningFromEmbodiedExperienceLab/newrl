@@ -220,3 +220,16 @@ class OfficeGraph:
         key = node, route, band
         goal = self.candidates[self.offset[key] + (goal_draw * self.counts[key]).long()]
         return node, goal.long(), route, spawn
+
+
+def office_probes(scene) -> np.ndarray:
+    """Cover the walkable surface at Spot head height, including the stair flights."""
+    with np.load(cache_office_graph(scene.terrain.meta["office"])) as graph:
+        points = graph["xyz"]
+    # Choose a real walkable point near each metre cell's centre.
+    cells = np.rint(points)
+    order = np.argsort(np.linalg.norm(points - cells, axis=1))
+    _, first = np.unique(cells[order], axis=0, return_index=True)
+    probes = points[order[first]]
+    probes[:, 2] += 0.72
+    return probes

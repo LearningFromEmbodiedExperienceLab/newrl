@@ -26,8 +26,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+optix = ["warp-optix==0.4.0"]
 viser = ["viser>=1.1.1"]
 gsrender = ["gsrender[gsplat] @ git+https://github.com/LearningFromEmbodiedExperienceLab/gsrender.git@c6e4d2e67767923360e60533ac6fcf3f1bfbffc6"]
+spatialrt = ["spatialrt @ git+https://github.com/xkqin/SpatialRT.git@75a88d5b30e387ac81f63453e81fac9475bfbad0"]
 torchrunx = ["torchrunx>=0.3.4"]
 video = ["imageio>=2.37", "imageio-ffmpeg>=0.6"]
 
