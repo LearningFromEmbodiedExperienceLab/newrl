@@ -141,8 +141,8 @@ def _save_checkpoint(
 
 @main(TrainConfig)
 def train(cfg: TrainConfig) -> None:
-    if int(os.environ.get("WORLD_SIZE", "1")) > 1 and cfg.algo.algo_id not in ("ppo", "ppo_symaug", "genpo"):
-        raise ValueError("Distributed training supports ppo, ppo_symaug, and genpo")
+    if int(os.environ.get("WORLD_SIZE", "1")) > 1 and cfg.algo.algo_id not in ("ppo", "ppo_shared", "ppo_symaug", "genpo"):
+        raise ValueError("Distributed training supports ppo, ppo_shared, ppo_symaug, and genpo")
     with training_process():
         _train(cfg)
 

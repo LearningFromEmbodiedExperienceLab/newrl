@@ -29,8 +29,11 @@ class ContactSensorConfig(SensorConfig):
     track_contact_pose: bool = False
 
     counterpart: str | None = None  # None selects terrain shapes.
+    terrain_groups: tuple[str, ...] = ()  # Empty selects all terrain shapes.
 
     def __post_init__(self) -> None:
+        if self.terrain_groups and self.counterpart is not None:
+            raise ValueError("terrain_groups cannot be combined with an entity counterpart")
         if not 0.0 < self.load_threshold < float("inf"):
             raise ValueError("load_threshold must be positive and finite")
 
@@ -202,7 +205,18 @@ class ContactSensor(Sensor):
         model = scene.model
         counterpart = self.config.counterpart
         if counterpart is None:
-            targets = {"counterpart_shapes": scene.terrain_shapes}
+            shapes = scene.terrain_shapes
+            if self.config.terrain_groups:
+                groups = scene.terrain.shape_groups
+                selected = set()
+                for name in self.config.terrain_groups:
+                    if not groups.get(name):
+                        raise ValueError(f"Missing or empty terrain shape group {name!r}")
+                    selected.update(groups[name])
+                if not selected.issubset(shapes):
+                    raise ValueError("Terrain group contains a non-terrain shape")
+                shapes = sorted(selected)
+            targets = {"counterpart_shapes": shapes}
         else:
             if counterpart not in scene.entities:
                 raise ValueError(f"Unknown contact counterpart {counterpart!r}")

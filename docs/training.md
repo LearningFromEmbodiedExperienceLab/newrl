@@ -144,18 +144,54 @@ any group named by an optional `extra_obs_keys` on the learner config. A
 learner with an auxiliary module, such as a supervised state estimator, lists
 that module's inputs and targets there so they survive the pruning.
 
+### Shared PPO
+
+Select `algo=ppo_shared` for a memoryless actor and critic sharing spatial
+encoders and a `shared_hidden=[512,512]` MLP. Each head has a private
+256-unit hidden layer. The defaults give both heads the same proprioception,
+privileged information, commands and available spatial observations.
+
+The trunk sees the intersection of `policy_obs_keys` and `critic_obs_keys`
+in policy order. At least one vector group must be common. Each head receives
+its remaining vector groups after the trunk. A shared attention encoder can
+only query from common vectors. To withhold privileged observations from
+the actor and enable the same mirror loss as PPO SymAug, run
+
+```bash
+uv run newrl train task=AS2LocoParkourPerceptive algo=ppo_shared \
+  'algo.policy_obs_keys=[proprio,command]' algo.symmetry_coef=1.0 \
+  algo.num_minibatches=16 algo.num_epochs=4 algo.clamp_reward=true
+```
+
+Use `algo.shared_encoders` for shared spatial groups. Assigning a group in
+`policy_encoders` or `critic_encoders` removes it from the shared trunk.
+For example, `algo.critic_encoders.depth=cnn` makes depth critic-only.
+Assigning the same group to both private mappings builds independent branches.
+Private encoders may query all vectors visible to their head. In evaluation
+mode the actor can run without critic-only inputs.
+
+Both losses backpropagate through the shared trunk. One optimizer clips
+the joint gradient once. A positive `symmetry_coef` adds a reflected policy
+pass, including shared spatial inputs, without reflecting the critic's private
+groups. It defaults to zero. All observation statistics stay frozen through
+collection and optimization, then update from the rollout. Continuing rows
+reuse the following decision's value. Episode endings and the rollout boundary
+evaluate their true successors before reset or optimization.
+
 ### Spatial observations in PPO
 
 For the AS2 obstacle curriculum and a tested PPO command, see [AS2 parkour](parkour.md).
 
 PPO and PPO SymAug route vector groups (`algo.policy_obs_keys`,
 `algo.critic_obs_keys`) into one normalized vector, as before. Spatial groups
-listed in `algo.policy_extero_keys` and `algo.critic_extero_keys` (both
-`("extero",)` by default) each get per-channel running normalization. Choose the actor and
-critic encoders independently with `algo.policy_encoder` and
-`algo.critic_encoder`. Both default to `cnn`, which applies 3×3 convolutions
-(stride 1, then 2), a projection and LayerNorm. For example, use
-`'algo.policy_encoder.channels=[8,16]' algo.critic_encoder.features=128`.
+listed in the ordered `algo.policy_encoders` and `algo.critic_encoders`
+mappings each get independent per-channel normalization. The default CNN
+branches produce 128 features for `extero` (strides 1, 2) and 64 for
+`depth` (strides 2, 2). Choose the architecture per group, for example
+`algo.policy_encoders.extero=cnn 'algo.policy_encoders.extero.channels=[8,16]'`
+or `algo.critic_encoders.depth.features=128`. A mapping can also select
+another spatial observation by name, such as `algo.policy_encoders.extero_rgb=cnn`.
+PPO and PPO SymAug remain feedforward. Checkpoints must use the mapping schema.
 Project presets can register in both the `policy_encoder` and `critic_encoder`
 groups. Each encoder receives the normalized grid and the corresponding
 normalized vector, including their reflections in the SymAug actor pass. Their features
@@ -425,7 +461,7 @@ ending. Returns at the end of an unfinished archive are marked incomplete and
 excluded from the prior advantage statistics. A truncated episode's recorded
 return ends at the truncation without an estimated continuation value.
 
-For multi-GPU training with PPO, PPO SymAug, or GenPO, use one torchrun worker per GPU:
+For multi-GPU training with PPO, Shared PPO, PPO SymAug, or GenPO, use one torchrun worker per GPU:
 
 ```sh
 CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc-per-node=4 \

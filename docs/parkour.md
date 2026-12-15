@@ -8,7 +8,7 @@ reward draw on [Proof-Loco](https://github.com/syw-robotics/proof-loco).
 
 ```sh
 uv run newrl train task=AS2LocoParkour algo=ppo iterations=750 \
-  algo.clamp_reward=true algo.num_epochs=4 'algo.policy_encoder.channels=[8,16]' 'algo.critic_encoder.channels=[8,16]' \
+  algo.clamp_reward=true algo.num_epochs=4 'algo.policy_encoders.extero.channels=[8,16]' 'algo.critic_encoders.extero.channels=[8,16]' \
   algo.entropy_coef=0.005 episode_log_interval=25 rollout_profile_interval=0 \
   memory_profile_iters=0 checkpoint_interval=250 logger.enabled=false status=false
 ```
@@ -115,27 +115,30 @@ test recovery from spawn offsets. They do not require routing around barriers.
 
 ## Steering around barriers
 
-`AS2LocoParkourRoutes` is a separate experiment. It keeps the commands, rewards,
-reset distribution and episode length of `AS2LocoParkourDiverse`. The scan
-covers 3 m across and 3 m along the robot's heading, with 31 × 31 samples
-centered 0.8 m ahead. The actor receives no waypoint or barrier metadata.
+`AS2LocoParkourRoutes` and `AS2LocoParkourPerceptive` share seven 12 m tracks
+at eight levels. Each has a 6.5 m obstacle section between two staggered
+90 cm barriers. The time limit and command duration are both 1,200 steps
+(24 seconds). Commands, rewards and spawn distribution follow the previous
+route settings. The actor receives no waypoint or barrier metadata.
+The Routes scan covers 3 m across and along the heading, with 31 × 31
+samples centered 0.8 m ahead.
 
-Each course has two 90 cm barriers extending from opposite edges. Levels 6
-and 7 of the default eight levels require changing sides. Between the barriers
-the stairs vary in height and tread depth, the gaps have an offset landing,
-and the stones have missing edge footholds and a continuous sequence of
-middle stones. Two further courses complete the five-family grid of 40 tiles.
-
-- `bridge` crosses a 2.5 m void on two angled spans. The deck narrows from
-  1 m to 52 cm. Its centerline bends 20 cm off axis at level 0 and 66–76 cm
-  at level 7. Mirroring reverses the bend.
-- `overhang` keeps a flat floor under a full-width roof. Clearance falls from
-  50 cm to 37 cm while roof length grows from 1 m to 1.75 m. The downward
-  scan sees the top. Subtracting the fixed 55 cm thickness gives the underside
-  height relative to the body. No separate clearance input is provided.
+- `stairs` climbs eight irregular risers and descends eight. Risers reach
+  17 cm and the 15 treads together cover the entire obstacle section.
+- `gaps` has five gaps up to 40 cm and four alternating offset landings.
+- `stones` has twelve rows with missing edge stones and a middle foothold.
+- `bridge` climbs, turns twice and descends. Its deck narrows from 1 m to
+  52 cm. Level zero is flat. At level seven the central span rises 32–50 cm
+  above the banks.
+- `overhang` has a 5.5–5.9 m roof with 50–37 cm clearance. Routes uses
+  55 cm roof thickness.
+- `platform_gap` has a 6–30 cm step onto a full-width platform, a 10–65 cm
+  gap and a raised landing of equal height before the descent.
+- `corridor` has three angled passages with two turns, 1.05 m walls and
+  clear width decreasing from 1.45 m to 90 cm. There is no outside path.
 
 For a preview without a policy run `uv run newrl play task=AS2LocoParkourRoutes
-task.mdp.fixed_level=7 num_envs=5`. Add `task.mdp.fixed_course=bridge` or
+task.mdp.fixed_level=7 num_envs=7`. Add `task.mdp.fixed_course=bridge` or
 `task.mdp.fixed_course=overhang` and use one world to isolate a track.
 Each family and level has one layout per seed.
 
@@ -146,8 +149,8 @@ the core CNN with the default encoder settings.
 ```sh
 BIN=../newrl-projects/newrl-algos/.venv/bin
 "$BIN/newrl" train 'task=AS2LocoParkourRoutes(foot_positions=true)' \
-  task.num_envs=1024 algo=ppo algo.policy_encoder=newrl-algos:foot_attention \
-  algo.critic_encoder=newrl-algos:attention algo.clamp_reward=true \
+  task.num_envs=1024 algo=ppo algo.policy_encoders.extero=newrl-algos:foot_attention \
+  algo.critic_encoders.extero=newrl-algos:attention algo.clamp_reward=true \
   algo.num_epochs=4 algo.entropy_coef=0.005 iterations=150 checkpoint_interval=150 \
   memory_profile_iters=0 rollout_profile_interval=0 logger.enabled=false status=false
 # Set CKPT to the checkpoint path printed by training.
@@ -159,3 +162,144 @@ Use the new checkpoint path printed by training for a fresh run. The mirror
 option reflects the geometry across each lane's centerline while keeping
 the same initial pose draws. The evaluator checks the base center in each
 opening during traversal. It does not measure limb clearance or contact.
+
+## Memoryless AS2 perception
+
+`AS2LocoParkourPerceptive` uses the seven Routes tracks. It samples roof
+thickness independently of clearance from 40 to 75 cm per overhang tile.
+`AS2LocoParkourRoutes` retains its original sensor and contact rules.
+
+- `extero` contains yaw-frame XYZ hits and validity (4 × 25 × 21). Rays
+  originate at the base and point at an 8 cm grid 32 cm below the body,
+  centered 40 cm ahead. The scan reaches 2.5 m along each ray.
+- `depth` contains forward depth in meters and validity (2 × 24 × 32). The
+  centered camera sits 33 cm forward and 4 cm up, pitches down 5°, and has
+  90° vertical FOV and a 3 m limit. Both sensors update every step.
+- The default inputs contain one frame. The task includes foot positions
+  for foot-query experiments. PPO and PPO SymAug concatenate independently
+  normalized features with their vector inputs.
+- A base strike against a wall or roof costs 0.5 per loaded step per group.
+  Either contact alone allows recovery. Base support contact, world Z below
+  −0.15 m, tilt and course bounds count as failure. Feet and calves sense
+  supporting shapes only. `train/metrics/base_ground`, `base_wall` and
+  `base_ceiling` measure loaded frame fractions at a 1 N threshold.
+  Classification is per shape, so vertical faces of stair boxes count as
+  support. PPO reward flooring can reduce the effective penalty.
+
+## Dual-sensor training
+
+Run from the NewRL root with the companion project installed. Each GPU trains
+one memoryless PPO with 4,096 worlds and 32 steps per update. Sixteen
+minibatches keep each optimizer step at 8,192 samples, the same size as
+eight minibatches with half as many worlds. Each run collects 196,608,000
+transitions. Both actors use a depth CNN and both critics use two CNNs.
+Only the actor's perspective scan encoder changes.
+
+```bash
+set -euo pipefail
+BIN=../newrl-projects/newrl-algos/.venv/bin
+export CUDA_VISIBLE_DEVICES="${GPU:-0}" OMP_NUM_THREADS=3
+seed=${SEED:-42}
+extra=()
+if [[ ${ACTOR:-cnn} == foot ]]; then
+  extra=(algo.policy_encoders.extero=newrl-algos:foot_attention 'algo.policy_encoders.extero.strides=[1,2]')
+fi
+mkdir -p outputs_train
+logs=$(mktemp -d -p outputs_train as2-dual-XXXXXX)
+"$BIN/newrl" train 'task=AS2LocoParkourPerceptive(scan=perspective,depth=true)' \
+  task.num_envs=4096 task.terrain.seed="$seed" seed="$seed" algo=ppo \
+  algo.num_minibatches=16 algo.clamp_reward=true algo.num_epochs=4 algo.entropy_coef=0.005 \
+  iterations=1500 checkpoint_interval=250 logger.enabled=false status=false \
+  memory_profile_iters=0 rollout_profile_interval=0 episode_log_interval=25 \
+  "${extra[@]}" >"$logs/train.log" 2>&1
+ckpt=$(awk '/Saved checkpoint/ {path=$3} END {print path}' "$logs/train.log")
+test -f "$ckpt"
+for layout in 911 912 913; do
+  for mode in normal mirror; do
+    flags=()
+    if [[ $mode == mirror ]]; then flags=(--mirror); fi
+    "$BIN/python" scripts/evaluate_parkour.py "$ckpt" --seed "$layout" --trials 32 \
+      "${flags[@]}" --report "$logs/$layout-$mode.json"
+  done
+done
+```
+
+Set `ACTOR=foot` to try foot attention. Match `SEED` across actors.
+Use layout 901 in both directions for intermediate checks at 250, 500
+and 1,000 updates. Reserve layouts 911–913 and their mirrors for the
+1,500-update evaluation. Each final policy gets 10,752 trials across seven
+courses and eight levels. The 32 starts on each tile share geometry.
+
+Reports store per-episode arrays indexed by trial, level and course.
+Count a clean crossing when `finish` is true and both `base_wall` and
+`base_ceiling` are false. These flags record any loaded step in the episode.
+Check `both` separately for passage through both openings. A stall means
+one second without 10 cm of forward progress, even if the robot recovers.
+
+### Historical results on the shorter five-course layout
+
+These measurements predate the 12 m tracks and the two additional families.
+
+For a faster policy to train with good clearance, use the CNN actor and
+`task=AS2LocoParkourPerceptive(scan=perspective,depth=true,collision_weight=2.0)`.
+Keep the other settings above. The preset still defaults to 0.5.
+
+At 1,500 updates on seeds 42–44, the default CNN finished 99.27% of
+trials and cleared 96.80% cleanly. Foot attention finished 99.14% and
+cleared 98.24% cleanly. The stronger contact cost with CNNs on seeds 42
+and 43 achieved 99.49% finishes and 98.65% clean crossings. It reduced
+speed accuracy slightly compared with the default CNN. Its two seeds
+differed by 1.52 percentage points in clean crossings. The comparison
+does not establish a consistent advantage over attention.
+
+We selected the stronger-cost CNN from seed 43 by clean crossing rate.
+On fresh layouts 921–923 and their mirrors it finished 99.35% of 7,680
+trials, with 99.30% clean crossings and 0.023 m/s mean absolute forward
+speed error among finishers. Clean overhang crossings on levels 6–7
+remained the main limitation at 92.71%.
+
+## Seven-course attention experiments
+
+Use the companion project environment for the attention presets. This
+command trains the two-head scan encoder with one post-retrieval block.
+The depth branch remains an independent CNN.
+
+```bash
+BIN=../newrl-projects/newrl-algos/.venv/bin
+"$BIN/newrl" train 'task=AS2LocoParkourPerceptive(scan=perspective,depth=true,collision_weight=2.0)' \
+  task.num_envs=4096 task.terrain.seed=44 seed=44 algo=ppo_shared \
+  algo.symmetry_coef=1 algo.num_minibatches=16 algo.num_epochs=4 \
+  algo.clamp_reward=true algo.entropy_coef=0.005 iterations=500 checkpoint_interval=250 \
+  logger.enabled=false status=false memory_profile_iters=0 rollout_profile_interval=0 \
+  episode_log_interval=25 algo.shared_encoders.extero=newrl-algos:foot_attention \
+  'algo.shared_encoders.extero.strides=[1,2]' algo.shared_encoders.extero.num_heads=2 \
+  algo.shared_encoders.extero.latent_blocks=1
+```
+
+The CNN baseline omits all four encoder options. The simple foot readout
+uses one head and zero latent blocks. The latent variant normalizes the
+queries before retrieval, adds a query residual and runs pre-norm
+self-attention and a feedforward layer on the six queries. Spatial
+self-attention (`num_blocks`) stays off.
+
+For the screen, train with seed 43 for both policy and terrain. Evaluate
+update 250 on layout 901 and update 500 on 901–903. For confirmation,
+use training seeds 42–44 and test update 500 on layouts 911–913. Use
+`scripts/evaluate_parkour.py` with `--trials 16` for each layout both
+with and without `--mirror`. Varying the training seed also changes the
+training geometry. Each policy sees 5,376 confirmation trials.
+
+On the confirmation layouts, the CNN averaged 99.00% finishes and 96.58%
+clean crossings across three seeds. Two-head scan attention with one latent
+block averaged 98.22% finishes and 97.69% clean crossings. Its largest
+advantage was clean overhang traversal (96.57% versus 82.99%). The CNN
+was stronger on stones (94.57% versus 89.63%) and won on overall clean
+rate for two of three seeds. Simple one-head foot attention cleared 96.80%
+cleanly. Joint attention at width 32 cleared 91.75%. These are fixed-budget
+results at 500 updates. The latent comparison changes query normalization
+and the residual path as well as self-attention.
+
+The retired joint scan-depth encoder struggled especially on overhangs.
+In the seed 43 screen, doubling its width and repeating retrieval in
+separate experiments both reduced clean crossings further. The retained
+architectures encode the two sensors independently.

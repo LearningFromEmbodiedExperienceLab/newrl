@@ -39,6 +39,7 @@ from newrl.mdp.observations import (
     BodyLinearVelocity,
     BodyPosition,
     ContactObservation,
+    DepthCameraObservation,
     HeightMapObservation,
     PerspectiveHeightMapObservation,
     ProjectedGravity,
@@ -75,6 +76,7 @@ from newrl.randomization import (
     ShapeFriction,
 )
 from newrl.sensors import (
+    CameraConfig,
     ContactSensorConfig,
     HeightMapConfig,
     PerspectiveHeightMapConfig,
@@ -100,6 +102,7 @@ from newrl.tasks.locomotion.office import (
 from newrl.tasks.locomotion.parkour import (
     CourseCommand,
     DirectionParkourMDP,
+    PerceptiveParkourMDP,
     DirectionTracking,
     CourseFailure,
     CourseFinish,
@@ -467,9 +470,56 @@ def AS2LocoParkourRoutes(
     task.sensors["terrain_scan"] = replace(
         task.sensors["terrain_scan"], rows=31, cols=31, forward_offset=0.8,
     )
-    _parkour_terms(task.mdp, timeout=750, foot_positions=foot_positions)
+    task.mdp.hold_steps = 1200
+    _parkour_terms(task.mdp, timeout=1200, foot_positions=foot_positions)
     task.mdp.observations["command"] = ObservationGroup({"direction": CourseCommand()})
     task.mdp.rewards["tracking"] = RewardGroup({"direction": DirectionTracking(stall_weight, overspeed_cap)})
+    return task
+
+
+def AS2LocoParkourPerceptive(
+    *, history: int = 1, scan: str = "perspective", depth: bool = True, stall_weight: float = 0.8,
+    overspeed_cap: float = 0.1, collision_weight: float = 0.5,
+) -> EnvironmentConfig:
+    """Seven route families with selective contacts and independent spatial streams."""
+    task = _locomotion_task(
+        "AS2LocoParkourPerceptive", assetx_as2, actions={"position": JointPosition(scale=0.4)},
+        base="base_link", feet=".*_foot", calves=r"(FL|FR|RL|RR)_calf",
+        rough=True, history=history, contact_observation=True, foot_slip_weight=0.05,
+        mdp_type=PerceptiveParkourMDP,
+    )
+    task.terrain = ParkourRoutesConfig(roof_thickness=(0.40, 0.75))
+    mdp = task.mdp
+    mdp.hold_steps = 1200
+    _parkour_terms(mdp, timeout=1200, foot_positions=True)
+    mdp.observations["command"] = ObservationGroup({"direction": CourseCommand()})
+    mdp.rewards["tracking"] = RewardGroup({"direction": DirectionTracking(stall_weight, overspeed_cap)})
+    grid = dict(body="base_link", rows=25, cols=21, spacing=0.08, forward_offset=0.4)
+    if scan == "perspective":
+        task.sensors["terrain_scan"] = PerspectiveHeightMapConfig(**grid, nominal_height=0.32, ray_length=2.5)
+        mdp.observations["extero"] = ObservationGroup({
+            "scan": PerspectiveHeightMapObservation("terrain_scan", include_valid=True),
+        })
+    elif scan == "vertical":
+        task.sensors["terrain_scan"] = HeightMapConfig(**grid, ray_start_height=1.2, ray_length=4.0)
+    else:
+        raise ValueError("scan must be perspective or vertical")
+    if depth:
+        task.sensors["forward"] = CameraConfig(
+            body="base_link", pos=(0.33, 0., 0.04), rpy=(0., pi / 36, 0.),
+            width=32, height=24, fov_y=pi / 2, max_depth=3.0, outputs=("depth",),
+        )
+        mdp.observations["depth"] = ObservationGroup({"forward": DepthCameraObservation("forward")})
+
+    for sensor in ("feet_ground", "calves_ground"):
+        task.sensors[sensor] = replace(task.sensors[sensor], terrain_groups=("ground",))
+    for name in ("ground", "wall", "ceiling"):
+        sensor = f"base_{name}"
+        task.sensors[sensor] = ContactSensorConfig("robot", "base_link", terrain_groups=(name,))
+        mdp.metrics[sensor] = IllegalContact(sensor)
+    mdp.rewards["collision"] = RewardGroup({
+        name: UndesiredContact(f"base_{name}", weight=collision_weight) for name in ("wall", "ceiling")
+    })
     return task
 
 
@@ -604,7 +654,7 @@ def M20SLocoRough(*, history: int = 1, contact_observation: bool = False) -> Env
 
 for factory in (
     AnymalLocoFlat, AnymalLocoRough, SpotLocoFlat, SpotLocoRough, SpotLocoOffice, SpotArmLoco,
-    AS2LocoFlat, AS2LocoRough, AS2LocoParkour, AS2LocoParkourDiverse, AS2LocoParkourRoutes, G1LocoFlat, G1LocoRough,
+    AS2LocoFlat, AS2LocoRough, AS2LocoParkour, AS2LocoParkourDiverse, AS2LocoParkourRoutes, AS2LocoParkourPerceptive, G1LocoFlat, G1LocoRough,
     AS2WLocoFlat, AS2WLocoRough, AS2WSphereLocoFlat, M20SLocoFlat, M20SLocoRough,
 ):
     cs.store(factory.__name__, factory, group="task", factory=True)

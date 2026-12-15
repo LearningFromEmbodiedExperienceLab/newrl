@@ -20,12 +20,13 @@ def with_used_observations(
     critic_keys = getattr(algo, "critic_obs_keys", default_keys)
     if policy_keys is None or critic_keys is None:
         return task
-    # Spatial groups routed to CNN encoders are listed separately.
+    # Spatial groups are declared by encoder mappings or explicit learner inputs.
     extero_keys = (*getattr(algo, "policy_extero_keys", ()), *getattr(algo, "critic_extero_keys", ()))
     # Groups a learner reads outside its actor and critic, such as the inputs and
     # supervision targets of an auxiliary module.
     extra_keys = getattr(algo, "extra_obs_keys", ())
-    used = set(policy_keys) | set(critic_keys) | set(extero_keys) | set(extra_keys)
+    encoders = (*getattr(algo, "policy_encoders", ()), *getattr(algo, "critic_encoders", ()))
+    used = set(encoders) | set(policy_keys) | set(critic_keys) | set(extero_keys) | set(extra_keys)
     observations = {
         name: group for name, group in task.mdp.observations.items() if name in used
     }

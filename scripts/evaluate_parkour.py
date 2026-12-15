@@ -1,6 +1,7 @@
 """Compare deterministic AS2 crossings on an equal number of trials per course and level."""
 
 import argparse
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -8,12 +9,14 @@ import torch
 
 from newrl.commands.playback import PlaybackConfig, build_playback
 from newrl.tasks.locomotion.parkour import ParkourMDP
+from newrl.sensors import PerspectiveHeightMapConfig
 from newrl.terrains.parkour_routes import ParkourRoutesConfig
 from newrl.utils.config import load
 
 
 @torch.no_grad()
-def evaluate(checkpoint: Path, seed: int, trials: int, flat_scan: bool, mirror: bool = False) -> None:
+def evaluate(checkpoint: Path, seed: int, trials: int, flat_scan: bool, mirror: bool = False,
+             report: Path | None = None) -> None:
     config = torch.load(checkpoint, weights_only=True, map_location="cpu")["config"]
     task = load(config["task"])
     if not isinstance(task.mdp, ParkourMDP):
@@ -55,17 +58,30 @@ def evaluate(checkpoint: Path, seed: int, trials: int, flat_scan: bool, mirror: 
     failure = torch.zeros_like(active)
     steps = torch.zeros_like(active, dtype=torch.long)
     stalled = torch.zeros_like(active)
+    contacts = {name: torch.zeros_like(active) for name in ("base_wall", "base_ceiling", "base_ground")
+                if name in task.mdp.metrics}
+    grid = task.sensors["terrain_scan"]
+    if flat_scan and isinstance(grid, PerspectiveHeightMapConfig):
+        x = grid.forward_offset + ((grid.rows - 1) / 2 - torch.arange(grid.rows, device=env.device)) * grid.spacing
+        y = ((grid.cols - 1) / 2 - torch.arange(grid.cols, device=env.device)) * grid.spacing
+        xx, yy = torch.meshgrid(x, y, indexing="ij")
+        flat = torch.stack([xx, yy, torch.full_like(xx, -grid.nominal_height), torch.ones_like(xx)])
     best = start_x.clone()
     idle = torch.zeros_like(steps)
     for _ in range(task.mdp.truncations["timeout"].steps):
         if flat_scan:
             scan = carry["observation", "extero"]
-            scan[:, 0].fill_(-0.45)
-            scan[:, 1].fill_(1)
+            if isinstance(grid, PerspectiveHeightMapConfig):
+                scan.copy_(flat)
+            else:
+                scan[:, 0].fill_(-0.45)
+                scan[:, 1].fill_(1)
         decision = policy.act(carry, deterministic=True)
         successor = env.step_(decision)["next"]
         done = successor["done"].flatten()
         success |= active & successor["truncation_terms", "finish"].flatten()
+        for name, touched in contacts.items():
+            touched |= active & successor["metrics", name].flatten()
         failure |= active & successor["terminated"].flatten()
         steps += active
         # Flag a full second without gaining 10 cm, including episodes that later finish.
@@ -97,6 +113,13 @@ def evaluate(checkpoint: Path, seed: int, trials: int, flat_scan: bool, mirror: 
         hard = width > 1.5
         print(f"finished through both openings={int((success & passed_both).sum())}/{worlds}")
         print(f"non-overlapping openings={int((hard & success & passed_both).sum())}/{int(hard.sum())}")
+    if contacts:
+        clean = success & ~contacts["base_wall"] & ~contacts["base_ceiling"]
+        print(f"contact-free finishes={int(clean.sum())}/{worlds}")
+        for i, name in enumerate(courses):
+            selected = slice(i, None, len(courses))
+            summary = " ".join(f"{k}={int(v[selected].sum())}" for k, v in contacts.items())
+            print(f"{name} clean={int(clean[selected].sum())}/{levels * trials} {summary}")
     outcomes = torch.stack((success, failure, ~(success | failure), stalled), -1)
     counts = outcomes.view(trials, levels, len(courses), 4).sum(0).cpu()
     print("course     finish%  fail%  timeout%  stalled%  success per level (%)")
@@ -111,6 +134,16 @@ def evaluate(checkpoint: Path, seed: int, trials: int, flat_scan: bool, mirror: 
     ):
         if mask.any():
             print(f"{label}: {int(success[mask].sum())}/{int(mask.sum())} finishes")
+    if report is not None:
+        # Keep the individual results so paired starts can be compared across layouts.
+        fields = {"finish": success, "failure": failure, "stall": stalled, "steps": steps,
+                  "distance": distance, "target": target, "offset": offset, "yaw": initial_yaw, **contacts}
+        if gates is not None:
+            fields.update(first=passed_first, both=passed_both)
+        payload = {"checkpoint": str(checkpoint), "seed": seed, "mirror": mirror, "flat_scan": flat_scan,
+                   "courses": courses, "levels": levels, "trials": trials, "dt": env.control_dt,
+                   "results": {k: v.reshape(trials, levels, len(courses)).cpu().tolist() for k, v in fields.items()}}
+        report.write_text(json.dumps(payload) + "\n")
     if success.any():
         print(f"mean peak lateral excursion={peak_lateral[success].mean().item():.3f}m")
         duration = steps[success] * env.control_dt
@@ -127,5 +160,6 @@ if __name__ == "__main__":
     parser.add_argument("--trials", type=int, default=64)
     parser.add_argument("--flat-scan", action="store_true")
     parser.add_argument("--mirror", action="store_true", help="Reflect route geometry while keeping spawn draws fixed")
+    parser.add_argument("--report", type=Path, help="Write per-trial JSON in trial, level, course order")
     args = parser.parse_args()
     evaluate(**vars(args))

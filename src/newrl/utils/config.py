@@ -15,7 +15,7 @@ use ``field(metadata={"preset_group": "group_name"})``. Nested selections
 match the longest registered group suffix, such as ``terrain.border`` in
 ``task.terrain.border``. Preset selections are applied before field overrides,
 so an override can appear before the selection that supplies its field.
-Mapping fields may declare callable item presets using metadata
+Mapping fields may declare typed item presets using metadata
 ``{"item_preset_group": "group_name"}``.
 
 Values accept strings, numbers, booleans, ``None``, lists, tuples, JSON objects,
@@ -306,7 +306,7 @@ def resolve(
         config = _assign(
             config, key.split("."), "", selection=copy.deepcopy(value), skip_none=True
         )
-    for key, raw in assignments:
+    for key, raw in sorted(assignments, key=lambda item: item[0].count(".")):
         if key in consumed:
             continue
         config = _assign(config, key.split("."), raw)
@@ -377,8 +377,12 @@ def _assign(
         if len(rest) == 1 and "item_preset_group" in field.metadata and selection is _MISSING:
             group = field.metadata["item_preset_group"]
             item = cs.get(group, raw)
-            if not callable(item):
-                raise TypeError(f"Preset {group}/{raw} must be callable")
+            item_type = get_args(hints[head])[1]
+            if get_origin(item_type) is Callable:
+                if not callable(item):
+                    raise TypeError(f"Preset {group}/{raw} must be callable")
+            else:
+                item = coerce(item, item_type)
             return dataclasses.replace(obj, **{head: {**current, rest[0]: item}})
         if field.metadata.get("named_pairs"):
             current = dict(current)

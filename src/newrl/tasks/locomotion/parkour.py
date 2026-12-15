@@ -28,6 +28,7 @@ class ParkourMDP(VelocityMDP):
     heading_gain: tuple[float, float] = (1.5, 1.5)
     heading_probability: float = 1.0
     hold_steps: int = 500
+    min_base_height: float = 0.19
     curriculum: bool = True
     fixed_course: str | None = None
     fixed_level: int | None = None
@@ -115,7 +116,7 @@ class ParkourMDP(VelocityMDP):
         state["progress"] = xy[..., :1]
         upright = 1 - 2 * pose[..., 3:5].square().sum(-1, keepdim=True)
         state["failed"] = (
-            (upright < 0.5) | (pose[..., 2:3] < 0.19)
+            (upright < 0.5) | (pose[..., 2:3] < self.min_base_height)
             | (xy[..., 1:2].abs() > self._half_width - 0.1) | (xy[..., :1] < -1.0)
         )
         return extra
@@ -242,6 +243,18 @@ class DirectionParkourMDP(ParkourMDP):
         extra = super()._advance_task_state(physical_state, state)
         vx = physical_state[self.entity, "body_twist_w"][..., self._root_body_index, :1]
         state["filtered_vx"] = torch.lerp(vx, state["filtered_vx"], self._alpha)
+        return extra
+
+
+@dataclass
+class PerceptiveParkourMDP(DirectionParkourMDP):
+    min_base_height: float = -0.15
+
+    @override
+    def _advance_task_state(self, physical_state: TensorDict, state: TensorDict) -> dict[str, torch.Tensor]:
+        extra = super()._advance_task_state(physical_state, state)
+        # Include a ground strike in both curriculum demotion and finish exclusion.
+        state["failed"] = state["failed"] | physical_state["base_ground", "loaded"]
         return extra
 
 

@@ -6,7 +6,7 @@ normalized vector observation (late fusion). Learners keep their MLP trunks and
 feed them the fused features.
 """
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, override
 
@@ -34,7 +34,7 @@ def _normalize_spatial(
     return torch.where(count == 0, values, (values - mean) / std).to(torch.bfloat16)
 
 
-def spatial_shapes(mdp: "MDP", keys: tuple[str, ...]) -> dict[str, torch.Size]:
+def spatial_shapes(mdp: "MDP", keys: Iterable[str]) -> dict[str, torch.Size]:
     """Shapes of the listed spatial groups that the task defines, in order.
 
     Listed groups the task does not define are skipped: most tasks have no
@@ -57,37 +57,50 @@ def spatial_shapes(mdp: "MDP", keys: tuple[str, ...]) -> dict[str, torch.Size]:
 class ConvEncoderConfig:
     channels: tuple[int, ...] = (16, 32, 32)
     features: int = 64
+    strides: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.features < 1 or not self.channels or min(self.channels) < 1:
             raise ValueError("Encoder features and channels must be positive")
 
+        if self.strides is not None and (len(self.strides) != len(self.channels) or min(self.strides) < 1):
+            raise ValueError("Choose one positive stride per convolution")
+
     def build(
         self, shape: torch.Size, *, vector_dim: int, group: str,
         obs_keys: tuple[str, ...], env: "StatefulEnvironment | None",
     ) -> nn.Module:
-        return ConvEncoder(shape, self.channels, self.features)
+        return ConvEncoder(shape, self.channels, self.features, self.strides)
 
 
 for group in ("policy_encoder", "critic_encoder"):
     cs.store("cnn", ConvEncoderConfig(), group=group)
 
 
+def default_encoders() -> dict[str, EncoderConfig]:
+    return {
+        "extero": ConvEncoderConfig((16, 32), 128),
+        "depth": ConvEncoderConfig((16, 32), 64, strides=(2, 2)),
+    }
+
+
 class ConvEncoder(nn.Module):
     """Strided 3x3 convolutions, then a projection to ``features`` with LayerNorm.
 
-    The first convolution keeps the resolution; each later one halves it. The
+    By default the first convolution keeps the resolution; each later one halves it. The
     projection is marked ``_non_muon`` like other input layers.
     """
 
-    def __init__(self, shape: torch.Size, channels: tuple[int, ...], features: int) -> None:
+    def __init__(self, shape: torch.Size, channels: tuple[int, ...], features: int,
+                 strides: tuple[int, ...] | None = None) -> None:
         super().__init__()
         if len(shape) != 3 or not channels or min(channels) < 1 or features < 1:
             raise ValueError("ConvEncoder needs a [C, H, W] shape and positive channels and features")
         layers: list[nn.Module] = []
         in_channels = shape[0]
-        for index, out_channels in enumerate(channels):
-            layers += [nn.Conv2d(in_channels, out_channels, 3, stride=1 if index == 0 else 2, padding=1),
+        strides = strides or (1,) + (2,) * (len(channels) - 1)
+        for out_channels, stride in zip(channels, strides, strict=True):
+            layers += [nn.Conv2d(in_channels, out_channels, 3, stride=stride, padding=1),
                        nn.ELU()]
             in_channels = out_channels
         self.convs = nn.Sequential(*layers)
@@ -114,7 +127,7 @@ class ExteroEncoder(nn.Module):
     def __init__(
         self,
         shapes: Mapping[str, torch.Size],
-        config: EncoderConfig,
+        configs: Mapping[str, EncoderConfig],
         *,
         vector_dim: int,
         obs_keys: tuple[str, ...] = (),
@@ -127,10 +140,10 @@ class ExteroEncoder(nn.Module):
             for name, shape in shapes.items()
         })
         self.encoders = nn.ModuleDict({
-            name: config.build(shape, vector_dim=vector_dim, group=name, obs_keys=obs_keys, env=env)
+            name: configs[name].build(shape, vector_dim=vector_dim, group=name, obs_keys=obs_keys, env=env)
             for name, shape in shapes.items()
         })
-        self.width = config.features * len(self.names)
+        self.width = sum(configs[name].features for name in self.names)
 
     def fuse(
         self,

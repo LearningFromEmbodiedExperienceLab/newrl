@@ -32,7 +32,7 @@ from .common.batch import (
     stack_groups,
 )
 from .common.capture import CapturedUpdate
-from .common.encoders import ConvEncoderConfig, ExteroEncoder, spatial_shapes
+from .common.encoders import ExteroEncoder, default_encoders, spatial_shapes
 from .common.modules import NormalActor, Value
 from .common.normalization import EmpiricalNormalization, ReturnNormalization
 from .common.optimizer import build_optimizer
@@ -104,13 +104,13 @@ class PPOConfig:
     policy_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
     # Observation groups concatenated in order for the critic.
     critic_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
-    # Spatial [C, H, W] groups encoded and fused into the actor input.
-    # Groups the task does not define are skipped.
-    policy_extero_keys: tuple[str, ...] = ("extero",)
-    # Spatial groups encoded and fused into the critic input.
-    critic_extero_keys: tuple[str, ...] = ("extero",)
-    policy_encoder: EncoderConfig = field(default_factory=ConvEncoderConfig)
-    critic_encoder: EncoderConfig = field(default_factory=ConvEncoderConfig)
+    # Only spatial groups present in the task are built, in mapping order.
+    policy_encoders: dict[str, EncoderConfig] = field(
+        default_factory=default_encoders, metadata={"item_preset_group": "policy_encoder"},
+    )
+    critic_encoders: dict[str, EncoderConfig] = field(
+        default_factory=default_encoders, metadata={"item_preset_group": "critic_encoder"},
+    )
     # Collect timing metrics for the learner update.
     profile: bool = False
 
@@ -132,8 +132,8 @@ class PPOConfig:
             self,
             policy_dim=group_width(env.mdp, self.policy_obs_keys),
             critic_dim=group_width(env.mdp, self.critic_obs_keys),
-            policy_extero=spatial_shapes(env.mdp, self.policy_extero_keys),
-            critic_extero=spatial_shapes(env.mdp, self.critic_extero_keys),
+            policy_extero=spatial_shapes(env.mdp, self.policy_encoders),
+            critic_extero=spatial_shapes(env.mdp, self.critic_encoders),
             action_dim=env.action_dim,
             env=env,
             device=env.device,
@@ -167,22 +167,21 @@ class PPO(nn.Module):
         activation = _ACTIVATIONS[cfg.activation]
         self.clip_eps = clip_bounds(cfg.clip_eps)
         policy_extero, critic_extero = dict(policy_extero or {}), dict(critic_extero or {})
+        self.policy_extero = ExteroEncoder(
+            policy_extero, cfg.policy_encoders, vector_dim=policy_dim, obs_keys=cfg.policy_obs_keys, env=env,
+        )
+        self.critic_extero = ExteroEncoder(
+            critic_extero, cfg.critic_encoders, vector_dim=critic_dim, obs_keys=cfg.critic_obs_keys, env=env,
+        )
         self.actor = NormalActor(
-            policy_dim + cfg.policy_encoder.features * len(policy_extero),
+            policy_dim + self.policy_extero.width,
             action_dim,
             cfg.actor_hidden,
             activation,
             min_std=cfg.min_std,
             max_std=cfg.max_std,
         )
-        self.critic = Value(critic_dim + cfg.critic_encoder.features * len(critic_extero), cfg.critic_hidden, activation)
-        # Built after the trunks, so blind tasks keep their initialization and checkpoints.
-        self.policy_extero = ExteroEncoder(
-            policy_extero, cfg.policy_encoder, vector_dim=policy_dim, obs_keys=cfg.policy_obs_keys, env=env,
-        )
-        self.critic_extero = ExteroEncoder(
-            critic_extero, cfg.critic_encoder, vector_dim=critic_dim, obs_keys=cfg.critic_obs_keys, env=env,
-        )
+        self.critic = Value(critic_dim + self.critic_extero.width, cfg.critic_hidden, activation)
         # Raw spatial groups stored once per transition for both encoders.
         self._extero_names = tuple(dict.fromkeys((*self.policy_extero.names, *self.critic_extero.names)))
         self.policy_norm = EmpiricalNormalization(policy_dim)

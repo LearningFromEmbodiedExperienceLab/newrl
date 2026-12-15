@@ -18,7 +18,9 @@ class ParkourRouteTests(unittest.TestCase):
         task = AS2LocoParkourRoutes(foot_positions=True)
         self.assertEqual(load(dump(task)), task)
         baseline = AS2LocoParkourDiverse(foot_positions=True)
-        self.assertEqual(task.mdp, baseline.mdp)
+        self.assertEqual(task.mdp.hold_steps, 1200)
+        self.assertEqual(task.mdp.truncations["timeout"].steps, 1200)
+        self.assertEqual(baseline.mdp.hold_steps, 750)
         self.assertEqual(baseline.terrain, ParkourTerrainConfig(length=8, width=3))
         self.assertEqual(AS2LocoParkour().terrain, ParkourTerrainConfig())
         for cfg in (baseline, AS2LocoParkour()):
@@ -44,9 +46,9 @@ class ParkourRouteTests(unittest.TestCase):
         for anchor, gate in zip(terrain.spawn_locations, terrain.meta["gates"], strict=True):
             x, y, _ = anchor
             first, last, side, width = gate
-            walls = np.isclose(high[:, 2], 0.9) & (centers == y) & (low[:, 0] > x) & (low[:, 0] < x + 8)
-            np.testing.assert_allclose(low[walls, 0] - x, [first, last], atol=3e-6)
-            np.testing.assert_allclose(high[walls, 1] - low[walls, 1], width, atol=1e-6)
+            walls = np.isclose(high[:, 2], 0.9) & np.isclose(low[:, 2], 0) & (centers == y) & (low[:, 0] > x) & (low[:, 0] < x + terrain.meta["finish"])
+            np.testing.assert_allclose(low[walls, 0] - x, [first, last], atol=5e-6)
+            np.testing.assert_allclose(high[walls, 1] - low[walls, 1], width, atol=2e-6)
             self.assertEqual(np.sign(low[walls, 1] + high[walls, 1] - 2*y).tolist(), [-side, side])
         self.assertGreater(terrain.meta["gates"][-1][3], 1.5)
         other = replace(config, seed=5).build(newton.ModelBuilder())
@@ -56,34 +58,66 @@ class ParkourRouteTests(unittest.TestCase):
         config = AS2LocoParkourRoutes().terrain
         terrain = config.build(newton.ModelBuilder())
         boxes = np.asarray(terrain.mesh.vertices).reshape(-1, 8, 3)
-        self.assertEqual(config.courses, ("stairs", "gaps", "stones", "bridge", "overhang"))
+        self.assertEqual(config.courses, ("stairs", "gaps", "stones", "bridge", "overhang", "platform_gap", "corridor"))
         for level in (0, 7):
             def local_boxes(course):
                 index = level * len(config.courses) + config.courses.index(course)
                 relative = boxes - terrain.spawn_locations[index]
                 centers = relative.mean(1)
-                return relative[(abs(centers[:, 1]) < 1.5) & (abs(centers[:, 0] - 4.25) < 1)]
+                return relative[(abs(centers[:, 1]) < 1.5) & (abs(centers[:, 0] - 6.25) < 3.25)]
 
             spans = local_boxes("bridge")
-            self.assertEqual(len(spans), 2)
-            # The two long deck edges have opposite slopes.
+            self.assertEqual(len(spans), 3)
+            self.assertEqual(terrain.meta["finish"], 12)
+            stairs = local_boxes("stairs")
+            self.assertEqual(len(stairs), 15)
+            self.assertAlmostEqual(np.ptp(stairs[:, :, 0]), 6.5, places=5)
+            heights = stairs[:, 4, 2]
+            self.assertTrue(np.all(np.diff(heights[:8]) > 0))
+            self.assertTrue(np.all(np.diff(heights[7:]) < 0))
+            banks = local_boxes("platform_gap")
+            self.assertEqual(len(banks), 2)
+            np.testing.assert_allclose(banks[:, 4, 2], 0.06 if level == 0 else 0.30)
+            self.assertAlmostEqual(banks[1, :, 0].min() - banks[0, :, 0].max(),
+                                   0.10 if level == 0 else 0.65, places=5)
+            corridor = local_boxes("corridor")
+            walls = corridor[corridor[:, 4, 2] > 1]
+            self.assertEqual(len(walls), 6)
+            self.assertEqual(len(corridor), 9)
+            # Consecutive wall centerlines intersect inside both wall segments.
+            for a, b in zip(walls[:4], walls[2:], strict=True):
+                start_a, end_a = a[[0, 3]].mean(0), a[[1, 2]].mean(0)
+                start_b, end_b = b[[0, 3]].mean(0), b[[1, 2]].mean(0)
+                matrix = np.column_stack((end_a - start_a, start_b - end_b))
+                intersection = np.linalg.solve(matrix[:2], (start_b - start_a)[:2])
+                self.assertTrue(((intersection > 0) & (intersection < 1)).all())
+            slopes = walls[:, 1, 1] - walls[:, 0, 1]
+            self.assertTrue(np.all(slopes[2:] * slopes[:-2] < 0))
+            # Adjacent bridge spans turn in opposite directions.
             edges = spans[:, 1] - spans[:, 0]
             self.assertLess(edges[0, 1] * edges[1, 1], 0)
+            self.assertLess(edges[1, 1] * edges[2, 1], 0)
+            if level:
+                self.assertGreater(edges[0, 2], 0.32)
+                self.assertLess(edges[2, 2], -0.32)
+            else:
+                np.testing.assert_allclose(edges[:, 2], 0)
             widths = np.linalg.norm(spans[:, 3] - spans[:, 0], axis=1)
             np.testing.assert_allclose(widths, 1.0 if level == 0 else 0.52, atol=2e-6)
             self.assertGreater(spans[0, :, 0].max(), spans[1, :, 0].min())
-            roof, = local_boxes("overhang")
+            floor, roof = local_boxes("overhang")
             self.assertAlmostEqual(roof[:, 2].min(), 0.50 if level == 0 else 0.37, places=6)
-            np.testing.assert_allclose(np.ptp(roof, axis=0), [1 + 0.75 * level / 7, 3, 0.55], atol=3e-6)
+            self.assertGreater(np.ptp(roof[:, 0]), 5.49)
+            np.testing.assert_allclose(np.ptp(roof, axis=0)[1:], [3, 0.55], atol=3e-6)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_balanced_reset(self):
-        task = replace(AS2LocoParkourRoutes(), num_envs=40, compile_mdp=False)
+        task = replace(AS2LocoParkourRoutes(), num_envs=56, compile_mdp=False)
         task.mdp.curriculum = False
         env = StatefulEnvironment(task)
         obs = env.reset()
-        self.assertEqual(obs["observation", "extero"].shape, (40, 2, 31, 31))
+        self.assertEqual(obs["observation", "extero"].shape, (56, 2, 31, 31))
         torch.testing.assert_close(env.mdp_state["origin"], env.scene.spawn_locations[:, :2])
         before = env.mdp_state.clone()
-        env.reset_masked(torch.arange(40, device=env.device) % 2 == 0)
+        env.reset_masked(torch.arange(56, device=env.device) % 2 == 0)
         torch.testing.assert_close(env.mdp_state[1::2], before[1::2], atol=0, rtol=0)

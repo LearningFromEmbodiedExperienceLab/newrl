@@ -16,6 +16,8 @@ class Terrain:
 
     spawn_locations: SpawnLocations = ()
     meta: dict[str, object] = field(default_factory=dict)
+    # Global builder shape IDs, for filtering solved terrain contacts.
+    shape_groups: dict[str, tuple[int, ...]] = field(default_factory=dict)
     tile_origins: SpawnLocations = ()
     mesh: newton.Mesh | None = field(default=None, compare=False, repr=False)
 
