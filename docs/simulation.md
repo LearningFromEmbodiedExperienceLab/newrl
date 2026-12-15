@@ -1034,3 +1034,51 @@ channels. Request a spatial group on its own with
 trail scan as the spatial group `extero`. Learners that only concatenate
 vectors (`group_width`) reject spatial groups; PPO and PPO SymAug encode them
 (see the [training reference](training.md#spatial-observations-in-ppo)).
+
+### SpatialRT in Office
+
+Use the optional SpatialRT backend for Spot's head camera on CUDA. The
+first run needs `nvcc` for the renderer. Newton remains the default.
+
+```sh
+uv run --extra spatialrt newrl play 'task=SpotLocoOffice(cameras=(rgb,depth),camera_backend=spatialrt)' task.num_envs=4 viewer=none steps=10
+```
+
+The camera bakes the Office terrain mesh into shared RGB-D cubemaps at
+startup. It selects walkable points about a metre apart on both floors
+and the stairs and places probes 0.72 m above them. The default layout
+uses 629 probes at 128 pixels per face edge, about 413 MiB of RGB and
+depth data. Adjust `task.sensors.head.face_resolution` for detail and
+`task.sensors.head.max_scratch_cams` for the dynamic rendering batch size.
+
+The bake uses matte shading and a sky colour. Depth near occlusions and
+thin furniture is approximate. Moving visuals must be identical meshes
+across worlds. The camera simplifies those meshes to fit SpatialRT's
+per-tile triangle limit. Physics uses the original geometry. Each capture
+renders only due worlds, which requires synchronizing the selection with
+the CPU and disables reset graph capture. Physics graph capture is unchanged.
+The existing `extero_rgb`, `extero_depth` and `head.frame_index` fields
+keep their usual formats.
+
+### OptiX for static scenes
+
+On Linux x86-64 with an NVIDIA GPU, run the Office camera with
+
+```sh
+scripts/optix.sh -m newrl.cli play 'task=SpotLocoOffice(cameras=(rgb,depth),camera_backend=optix)' task.num_envs=4 viewer=none steps=10
+```
+
+The launcher enables the OptiX extra on Python 3.13 and overlays NVIDIA's Warp
+1.19.0 CUDA 12.9 wheel for this command. The installed OptiX compiler rejected
+the CUDA 13.4 build's ray argument types. Both wheels share the Warp version,
+so the launcher also separates their compiled kernel caches. Allow time for the
+first physics compilation. Ordinary runs keep their default Warp dependency.
+
+`OptixCameraConfig` follows the body mount, timing and observation conventions
+of `CameraConfig`. It traces a shared static triangle mesh. Moving bodies,
+including the camera carrier, are invisible. All triangles are opaque.
+Office uses matte terrain shading. For textured scenes, pair
+`MeshTerrainConfig(source=folder / "collision.ply")` with
+`OptixCameraConfig(surface=str(folder / "optix/surface.npz"), outputs=("rgb", "depth"))`
+on the appropriate robot body. Keep both files in the same world frame.
+See the [interior cooker](../tools/interiors/README.md) for bake and benchmark commands.
