@@ -8,7 +8,7 @@ from time import perf_counter
 
 import numpy as np
 import warp as wp
-from validate import compare
+from validate import compare, encode, read
 from visibility import cubemap
 
 from newrl.sensors.optix_camera import OptixCameraConfig, StaticRenderer
@@ -55,7 +55,7 @@ def project(
     texels[i] = wp.vec3ub(wp.uint8(col[0] + 0.5), wp.uint8(col[1] + 0.5), wp.uint8(col[2] + 0.5))
 
 
-def bake(root, geometry, output):
+def bake(root, geometry, output, direct=False):
     geom = np.load(geometry)
     vertices, faces = geom["vertices"], geom["faces"]
     a, b, c = vertices[faces].transpose(1, 0, 2)
@@ -68,6 +68,36 @@ def bake(root, geometry, output):
         raise ValueError("Surface exceeds 32-bit texel offsets")
     tiles = np.stack([end - counts, sizes], axis=1).astype(np.int32)
     owner = np.repeat(np.arange(len(faces), dtype=np.int32), counts)
+    if direct:
+        from scipy.ndimage import map_coordinates
+
+        atlas = np.load(root / "atlas.npz")
+        settings = json.loads((root / "render.json").read_text())
+        texels = np.empty((len(owner), 3), np.uint8)
+        image = atlas["radiance"]
+        uv = atlas["uv"]
+        if uv.shape != (len(faces), 3, 2) or not np.isfinite(uv).all():
+            raise ValueError("Invalid atlas coordinates")
+        for start in range(0, len(owner), 262144):
+            rows = slice(start, start + 262144)
+            ids = owner[rows]
+            local = np.arange(start, start + len(ids)) - tiles[ids, 0]
+            n = sizes[ids]
+            u, v = local % n, local // n
+            denom = np.maximum(n - 1, u + v) + 0.3
+            u, v = (u + 0.1) / denom, (v + 0.1) / denom
+            coords = np.einsum("ij,ijk->ki", np.stack([1 - u - v, u, v], axis=1), uv[ids])
+            pixels = coords[::-1] * image.shape[0] - 0.5
+            linear = np.stack(
+                [
+                    map_coordinates(channel, pixels, order=1, mode="nearest")
+                    for channel in image.transpose(2, 0, 1)
+                ],
+                axis=1,
+            )
+            texels[rows] = encode(linear * 2 ** settings["exposure"])
+        np.savez(output, vertices=vertices, faces=faces, tiles=tiles, texels=texels)
+        return
     cap = np.load(root / "capsule.npz")
     radii = cap["probes_rad_cm"]
     size = radii.shape[-1]
@@ -89,10 +119,16 @@ def bake(root, geometry, output):
     np.savez(output, vertices=vertices, faces=faces, tiles=tiles, texels=texels.numpy())
 
 
-def benchmark(root, folder):
+def benchmark(root, folder, direct=False):
     path = np.load(root / "path.npz")
-    ref = np.load(root / "frames.npz")
-    z = ref["reference_z"]
+    if direct:
+        settings = json.loads((root / "render.json").read_text())
+        colors, depths = zip(*(read(root, f"ref-{i}", settings) for i in range(len(path["xyz"]))))
+        reference = np.stack(colors).astype(np.float32) / 255
+        z = np.stack(depths)
+    else:
+        ref = np.load(root / "frames.npz")
+        reference, z = ref["reference"], ref["reference_z"]
     n, h, w = z.shape
     if json.loads((root / "render.json").read_text())["horizontal_fov"] != 90:
         raise ValueError("Expected a 90 degree horizontal field of view")
@@ -128,7 +164,7 @@ def benchmark(root, folder):
         samples.append((perf_counter() - start) * 1000 / 24)
     render(0)
     d = depth[:n].numpy().astype(np.float32)
-    metrics = compare(folder, rgb[:n].numpy().astype(np.float32) / 255, d, ref["reference"], z)
+    metrics = compare(folder, rgb[:n].numpy().astype(np.float32) / 255, d, reference, z, renderer="OptiX")
     near = (z > 0) & (z < 1)
     metrics.update(
         batch=batch,
@@ -144,9 +180,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--geometry", type=Path)
+    parser.add_argument("--direct", action="store_true")
     args = parser.parse_args()
     folder = args.root / "optix"
     folder.mkdir(exist_ok=True)
     with wp.ScopedDevice("cuda:0"):
-        bake(args.root, args.geometry or args.root / "geometry.npz", folder / "surface.npz")
-        benchmark(args.root, folder)
+        bake(args.root, args.geometry or args.root / "geometry.npz", folder / "surface.npz", args.direct)
+        benchmark(args.root, folder, args.direct)

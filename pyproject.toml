@@ -27,6 +27,7 @@ dependencies = [
 
 [project.optional-dependencies]
 optix = ["warp-optix==0.4.0"]
+interiors = ["openexr>=3.5", "pillow", "trimesh"]
 viser = ["viser>=1.1.1"]
 gsrender = ["gsrender[gsplat] @ git+https://github.com/LearningFromEmbodiedExperienceLab/gsrender.git@c6e4d2e67767923360e60533ac6fcf3f1bfbffc6"]
 spatialrt = ["spatialrt @ git+https://github.com/xkqin/SpatialRT.git@75a88d5b30e387ac81f63453e81fac9475bfbad0"]

@@ -11,6 +11,14 @@ from PIL import Image, ImageDraw, ImageFont
 from scipy.ndimage import gaussian_filter
 
 
+def encode(color):
+    # Fixed tone curve on both probe and reference pixels, then sRGB encoding.
+    x = np.maximum(0, color)
+    x = x / (1 + x)
+    rgb = np.where(x < 0.0031308, 12.92*x, 1.055*x**(1/2.4) - 0.055)
+    return np.rint(rgb * 255).astype(np.uint8)
+
+
 def read(root, name, settings, center=None):
     import OpenEXR
 
@@ -19,17 +27,13 @@ def read(root, name, settings, center=None):
     color = data["Bake.Combined"].pixels[..., :3] * 2**settings["exposure"]
     if not np.isfinite(color).all():
         raise ValueError(f"Invalid Cycles color in {name}")
-    # Fixed tone curve on both probe and reference pixels, then sRGB encoding.
-    x = np.maximum(0, color)
-    x = x / (1 + x)
-    rgb = np.where(x < 0.0031308, 12.92*x, 1.055*x**(1/2.4) - 0.055)
     z = data["Bake.Depth.Z"].pixels * settings["scale"]
     if center is None:
         depth = z
     else:
         points = np.stack([data["Bake.Position." + axis].pixels for axis in "XYZ"], -1)
         depth = np.linalg.norm(points * settings["scale"] - center, axis=-1)
-    return np.rint(rgb * 255).astype(np.uint8), np.where(z >= 1e8, 200, depth)
+    return encode(color), np.where(z >= 1e8, 200, depth)
 
 
 def pack(root, settings, probes):
@@ -54,7 +58,7 @@ def ssim(a, b):
                          ((x*x+y*y+c)*(smooth(a*a+b*b)-x*x-y*y+d))))
 
 
-def compare(root, rgb, depth, ref, z):
+def compare(root, rgb, depth, ref, z, renderer="SpatialRT"):
     valid_a, valid_b = (depth > 0) & (depth <= 8), (z > 0) & (z <= 8)
     both = valid_a & valid_b
     err = abs(depth-z)
@@ -77,7 +81,7 @@ def compare(root, rgb, depth, ref, z):
         draw = ImageDraw.Draw(canvas)
         for k, (label, array) in enumerate([
             ("Blender Cycles", np.rint(ref[i]*255).astype(np.uint8)),
-            ("SpatialRT", np.rint(rgb[i]*255).astype(np.uint8)),
+            (renderer, np.rint(rgb[i]*255).astype(np.uint8)),
             ("Depth error   /   orange ≥ 50 cm", colors[i]),
         ]):
             draw.text((480*k+10, 8), label, font=font)

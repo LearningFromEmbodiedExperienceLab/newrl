@@ -169,3 +169,63 @@ within 8 m against Cycles on the rough-material flights.
 | Flat | 529,233 | 1,209,095 | 0.14 |
 | Loft | 538,291 | 1,251,872 | 11.82 |
 | Server hall | 528,847 | 1,233,155 | 0.03 |
+
+## Static RoboHome homes
+
+Use RoboHome's final Blender scene with all linked assets available. Set the doors,
+lights and ceiling visibility in Blender before cooking. The saved pose stays fixed.
+The importer merges evaluated visible meshes in world coordinates and omits
+`99_Collision_Proxies`, door swing keepouts and `delivery_visual_only` objects.
+Collision uses the same triangles with duplicate faces removed. Hidden colliders
+and transparent windows need review when they differ from visible geometry.
+
+From the NewRL root, with Blender and FFmpeg on PATH, run
+
+```sh
+uv sync --extra interiors --extra optix --inexact
+scripts/optix.sh tools/interiors/cook.py home.blend benchmark-results/my-home \
+  --robohome --bounds 0 0 -0.1 11 11 0.15 --frames 96
+```
+
+Adjust the bounds in metres for the actual floor. This validates Newton terrain
+support and runs a held-out camera flight. Use a fresh output directory. The
+runtime files are `collision.ply`, `navigation.npz` and `optix/surface.npz`.
+Use `optix/flight.mp4` to compare Cycles, OptiX and depth errors.
+
+The 128-sample Cycles bake uses a second UV layer, a single 2048² linear
+radiance atlas and no probes. Increase `--atlas-size` for dense homes. The
+packer resamples this atlas into the OptiX camera's triangle tiles. The
+reference pass reopens the source and renders the original objects with the
+same roughening policy. Check appearance for materials that depend on local
+object coordinates, since merging changes them. Glass and glossy surfaces
+cannot reproduce view-dependent effects.
+
+### Reproduce the local examples
+
+The external furniture pool is unnecessary for these two examples.
+RoboHome generates the empty homes. The demo script adds fixed procedural
+furniture, reveals ceilings and sets up interior lighting. Use a fresh case
+inside RoboHome's engine for each shell.
+
+```bash
+export RHG_BLENDER="$(command -v blender)"
+rh=../references/RoboHome
+out=benchmark-results/homes-repeat
+mkdir -p "$out"
+for name in studio corridor; do
+  description="A home with 1 bedroom, a kitchen and a living room"
+  if [[ $name == corridor ]]; then
+    description="A home with 2 bedrooms, a kitchen, a living room, and a balcony"
+  fi
+  case_dir="$rh/src/engine/runs/$name"
+  .venv/bin/python "$rh/scene_workflow.py" build-shell --case "$(realpath -m "$case_dir")" \
+    --description "$description" --blender "$RHG_BLENDER" --execute
+  blender -b -noaudio "$case_dir"/layout/*/*.blend --python-exit-code 1 \
+    -P tools/interiors/robohome_demo.py -- "$out/$name.blend"
+  scripts/optix.sh tools/interiors/cook.py "$out/$name.blend" "$out/$name" \
+    --robohome --bounds 0 0 -0.1 11 11 0.15 --frames 96
+done
+```
+
+The furniture positions assume the bundled demo_1br and demo_2br_corridor plans.
+Check the selected plan in native_shell_preparation.json when changing RoboHome versions.

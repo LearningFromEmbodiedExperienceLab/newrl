@@ -13,11 +13,22 @@ parser = argparse.ArgumentParser()
 parser.add_argument("root", type=Path)
 parser.add_argument("--face-size", type=int, default=128)
 parser.add_argument("--original-materials", action="store_true")
+parser.add_argument("--direct", choices=("bake","reference"))
+parser.add_argument("--atlas-size",type=int,default=2048)
 args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
 root = args.root.resolve()
 output = root / "cycles"
-output.mkdir(exist_ok=True)
+output.mkdir(parents=True,exist_ok=True)
 scene = bpy.context.scene
+if args.direct:
+    sys.path.insert(0,str(Path(__file__).parent))
+    import direct
+    if args.direct=="bake":
+        mesh, keep = direct.merge(scene,root)
+    else:
+        for obj in scene.objects:
+            if direct.excluded(obj):
+                obj.hide_render = True
 changed = 0
 if not args.original_materials:
     # Operate only in the unsaved bake session. Keep glass, lights and color maps.
@@ -96,9 +107,13 @@ axes = [((1, 0, 0), (0, 0, 1)), ((-1, 0, 0), (0, 0, 1)),
         ((0, -1, 0), (0, 0, 1)), ((0, 1, 0), (0, 0, 1)),
         ((0, 0, 1), (-1, 0, 0)), ((0, 0, -1), (1, 0, 0))]
 start = time.monotonic()
+if args.direct=="bake":
+    direct.lightmap(scene,mesh,keep,root,args.atlas_size)
+    print("Surface baked",time.monotonic()-start,flush=True)
+    sys.exit(0)
 render.resolution_x = render.resolution_y = args.face_size
 cam.data.angle = np.pi / 2
-for i, pos in enumerate(np.load(root / "navigation.npz")["probes"]):
+for i, pos in enumerate([] if args.direct else np.load(root / "navigation.npz")["probes"]):
     for face, (forward, up) in enumerate(axes):
         capture(f"probe-{i}-{face}", pos, forward, up)
 baked = time.monotonic()

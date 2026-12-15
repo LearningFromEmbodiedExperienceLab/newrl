@@ -39,7 +39,7 @@ def _walk(mesh: wp.uint64, samples: wp.array[wp.vec3], result: wp.array2d[float]
         result[i, 1] = margin
 
 
-def prepare(root, bounds, cell, radius, height, step, eye, spacing, frames):
+def prepare(root, bounds, cell, radius, height, step, eye, spacing, frames, no_probes=False):
     if frames < 8 or frames % 8 or frames > 256:
         raise ValueError("Choose a multiple of eight frames from 8 to 256 for the report and camera batch")
     if min(cell, radius, height, eye, spacing) <= 0 or not 0 < step < height or height < step + 2 * radius:
@@ -84,9 +84,9 @@ def prepare(root, bounds, cell, radius, height, step, eye, spacing, frames):
     if len(xyz) < 10:
         raise ValueError("No connected walking area. Inspect bounds and clearance.")
     # Geodesic farthest-point coverage keeps separate probes on opposite sides of walls.
-    sites = [0]
+    sites = [] if no_probes else [0]
     nearest = dijkstra(graph, indices=0)
-    while nearest.max() > spacing:
+    while sites and nearest.max() > spacing:
         sites.append(nearest.argmax())
         nearest = np.minimum(nearest, dijkstra(graph, indices=sites[-1]))
     probes = xyz[sites].copy()
@@ -112,6 +112,7 @@ def prepare(root, bounds, cell, radius, height, step, eye, spacing, frames):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("root", type=Path)
+    parser.add_argument("--no-probes", action="store_true")
     parser.add_argument("--bounds", nargs=6, type=float)
     for name, default in dict(cell=0.10, radius=0.30, height=0.90, step=0.20,
                               eye=0.72, spacing=0.75, frames=96).items():
