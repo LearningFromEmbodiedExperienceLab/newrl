@@ -1,7 +1,7 @@
 """Parkour courses with alternating openings and a traversable middle section."""
 
 from dataclasses import dataclass
-from math import atan2, cos, hypot, sin
+from math import atan2, cos, hypot, pi, sin
 from typing import ClassVar, override
 
 import newton
@@ -14,7 +14,7 @@ from newrl.terrains.parkour import COURSES
 
 @dataclass(frozen=True, kw_only=True)
 class ParkourRoutesConfig(TerrainConfig):
-    courses: ClassVar[tuple[str, ...]] = (*COURSES, "bridge", "overhang", "platform_gap", "corridor")
+    courses: ClassVar[tuple[str, ...]] = (*COURSES, "bridge", "overhang", "platform_gap", "corridor", "precision_stones")
     levels: int = 8
     seed: int = 0
     mirrored: bool = False
@@ -145,6 +145,27 @@ class ParkourRoutesConfig(TerrainConfig):
                             wall_half = dx / (2 * cos(yaw)) + wall * slope / 2 + 0.01
                             box(mid - wall_half, mid + wall_half, 1.05, offset / cos(yaw), wall,
                                 bottom=0.0, yaw=yaw, group="wall")
+                elif course == "precision_stones":
+                    # Two pairs of foot tracks diverge twice. At the waist all four
+                    # tracks have normal stance spacing so the robot can switch sides.
+                    size = 0.238 - 0.156 * difficulty
+                    jitter = 0.003 + 0.027 * difficulty
+                    relief = 0.05 * difficulty
+                    rows = 26
+                    bends = rng.uniform(0.8, 1.0, (2, 2)) * (0.08 + 0.56 * difficulty)
+                    for row in range(rows):
+                        t = (row + 0.5) / rows
+                        offset = (0.5 - t) * 0.56 * difficulty
+                        fork, step = divmod(row, rows // 2)
+                        spread = sin(pi * step / (rows // 2 - 1)) ** 2
+                        for branch, bend in zip((-1, 1), bends[fork], strict=True):
+                            center = offset + branch * (0.26 + bend * spread)
+                            for foot in (-1, 1):
+                                dx, dy = rng.uniform(-jitter, jitter, 2)
+                                cx = start + t * length + dx
+                                cy = center + foot * 0.13 + dy
+                                top = rng.uniform(-relief, relief)
+                                box(cx - size / 2, cx + size / 2, top, cy, size, bottom=top - 0.06)
                 box(end, 13.5)
         return Terrain(tuple(anchors), meta={
             "courses": self.courses, "parkour_levels": self.levels, "finish": 12.0, "half_width": 1.5, "gates": tuple(gates),

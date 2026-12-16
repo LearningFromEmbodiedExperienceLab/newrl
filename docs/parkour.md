@@ -115,7 +115,7 @@ test recovery from spawn offsets. They do not require routing around barriers.
 
 ## Steering around barriers
 
-`AS2LocoParkourRoutes` and `AS2LocoParkourPerceptive` share seven 12 m tracks
+`AS2LocoParkourRoutes` and `AS2LocoParkourPerceptive` share eight 12 m tracks
 at eight levels. Each has a 6.5 m obstacle section between two staggered
 90 cm barriers. The time limit and command duration are both 1,200 steps
 (24 seconds). Commands, rewards and spawn distribution follow the previous
@@ -136,9 +136,17 @@ samples centered 0.8 m ahead.
   gap and a raised landing of equal height before the descent.
 - `corridor` has three angled passages with two turns, 1.05 m walls and
   clear width decreasing from 1.45 m to 90 cm. There is no outside path.
+- `precision_stones` has four winding rows of 26 isolated, 6 cm thick footholds.
+  The rows split into two pairs twice, coming together halfway so the robot
+  can switch routes. Each branch bends independently by 6.4–64 cm depending
+  on seed and difficulty. Centers are nominally 25 cm apart along the course
+  and 26 cm across within each pair. Level zero starts with level 23.8 cm
+  square tops and ±0.3 cm XY jitter. As difficulty rises the tops shrink
+  to 8.2 cm, jitter grows to ±3 cm and height variation reaches ±5 cm.
+  Select it with `task.mdp.fixed_course=precision_stones`.
 
 For a preview without a policy run `uv run newrl play task=AS2LocoParkourRoutes
-task.mdp.fixed_level=7 num_envs=7`. Add `task.mdp.fixed_course=bridge` or
+task.mdp.fixed_level=7 num_envs=8`. Add `task.mdp.fixed_course=bridge` or
 `task.mdp.fixed_course=overhang` and use one world to isolate a track.
 Each family and level has one layout per seed.
 
@@ -165,7 +173,7 @@ opening during traversal. It does not measure limb clearance or contact.
 
 ## Memoryless AS2 perception
 
-`AS2LocoParkourPerceptive` uses the seven Routes tracks. It samples roof
+`AS2LocoParkourPerceptive` uses the eight Routes tracks. It samples roof
 thickness independently of clearance from 40 to 75 cm per overhang tile.
 `AS2LocoParkourRoutes` retains its original sensor and contact rules.
 

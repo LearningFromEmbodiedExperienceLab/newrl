@@ -58,7 +58,8 @@ class ParkourRouteTests(unittest.TestCase):
         config = AS2LocoParkourRoutes().terrain
         terrain = config.build(newton.ModelBuilder())
         boxes = np.asarray(terrain.mesh.vertices).reshape(-1, 8, 3)
-        self.assertEqual(config.courses, ("stairs", "gaps", "stones", "bridge", "overhang", "platform_gap", "corridor"))
+        self.assertEqual(config.courses, ("stairs", "gaps", "stones", "bridge", "overhang", "platform_gap", "corridor",
+                                          "precision_stones"))
         for level in (0, 7):
             def local_boxes(course):
                 index = level * len(config.courses) + config.courses.index(course)
@@ -110,14 +111,56 @@ class ParkourRouteTests(unittest.TestCase):
             self.assertGreater(np.ptp(roof[:, 0]), 5.49)
             np.testing.assert_allclose(np.ptp(roof, axis=0)[1:], [3, 0.55], atol=3e-6)
 
+    def test_precision_stones(self):
+        config = AS2LocoParkourRoutes().terrain
+        for seed in (0, 42):
+            terrain = replace(config, seed=seed).build(newton.ModelBuilder())
+            boxes = np.asarray(terrain.mesh.vertices).reshape(-1, 8, 3)
+            for level in range(config.levels):
+                index = level * len(config.courses) + config.courses.index("precision_stones")
+                relative = boxes - terrain.spawn_locations[index]
+                centers = relative.mean(1)
+                pads = relative[(abs(centers[:, 1]) < 1.5) & (abs(centers[:, 0] - 6.25) < 3.25)]
+                self.assertEqual(len(pads), 104)
+                sizes = np.ptp(pads, axis=1)
+                difficulty = level / (config.levels - 1)
+                np.testing.assert_allclose(sizes[:, :2], 0.238 - 0.156 * difficulty, atol=8e-6)
+                np.testing.assert_allclose(sizes[:, 2], 0.06, atol=1e-6)
+                if level == config.levels - 1:
+                    # At full difficulty two feet cannot fit even along the diagonal.
+                    self.assertTrue((np.linalg.norm(sizes[:, :2] - 0.056, axis=1) < 0.056).all())
+                tops = pads[:, :, 2].max(1)
+                self.assertLessEqual(abs(tops).max(), 0.05 * difficulty + 1e-6)
+                if level:
+                    self.assertGreater(np.ptp(tops), 0.05 * difficulty)
+                else:
+                    np.testing.assert_array_equal(tops, 0.)
+                xy = pads.mean(1).reshape(26, 4, 3)
+                lateral = xy[:, :, 1]
+                spacing = abs(np.diff(lateral, axis=1))
+                self.assertTrue((spacing > sizes[0, 1]).all())
+                self.assertTrue((spacing[:, ::2] <= 0.32).all())
+                # Check both forks open and close, with no continuous straight track.
+                self.assertTrue((spacing[[0, 12, 13, 25], 1] <= 0.32).all())
+                self.assertTrue((spacing[[6, 19], 1] > 0.37 + 0.48 * difficulty).all())
+                for fork in np.split(lateral, 2):
+                    self.assertTrue((np.ptp(fork, axis=0) > 0.05 + 0.24 * difficulty).all())
+                self.assertLess(abs(lateral).max() + sizes[0, 1] / 2, 1.5)
+                pitch = np.diff(xy[:, :, 0], axis=0)
+                self.assertGreater(pitch.std(), 0.001)
+                self.assertGreater(pitch.min(), sizes[0, 0])
+                self.assertTrue(((pitch > 0.19) & (pitch < 0.31)).all())
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_balanced_reset(self):
-        task = replace(AS2LocoParkourRoutes(), num_envs=56, compile_mdp=False)
+        task = AS2LocoParkourRoutes()
+        worlds = task.terrain.levels * len(task.terrain.courses)
+        task = replace(task, num_envs=worlds, compile_mdp=False)
         task.mdp.curriculum = False
         env = StatefulEnvironment(task)
         obs = env.reset()
-        self.assertEqual(obs["observation", "extero"].shape, (56, 2, 31, 31))
+        self.assertEqual(obs["observation", "extero"].shape, (worlds, 2, 31, 31))
         torch.testing.assert_close(env.mdp_state["origin"], env.scene.spawn_locations[:, :2])
         before = env.mdp_state.clone()
-        env.reset_masked(torch.arange(56, device=env.device) % 2 == 0)
+        env.reset_masked(torch.arange(worlds, device=env.device) % 2 == 0)
         torch.testing.assert_close(env.mdp_state[1::2], before[1::2], atol=0, rtol=0)
