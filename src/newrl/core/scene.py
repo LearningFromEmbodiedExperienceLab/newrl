@@ -20,6 +20,7 @@ from newrl.core.sensors import Sensor
 from newrl.core.terrain import TERRAIN_CONTACT_DAMPING, TERRAIN_CONTACT_STIFFNESS, Terrain, TerrainConfig
 from newrl.terrains import PlaneTerrainConfig, static_terrain_warp_mesh, warp_mesh
 from newrl.core.mechanisms import Mechanism, apply_mechanisms
+from newrl.utils.math import quat_mul, quat_rotate
 from newrl.utils.symmetry import SymmetryTransform
 from newrl.utils.string import resolve_scene_names
 
@@ -31,6 +32,46 @@ if TYPE_CHECKING:
 _ENTITY_FIELDS = frozenset({
     "joint_pos", "joint_vel", "body_pose_w", "body_twist_w", "projected_gravity",
 })
+
+
+@dataclass(frozen=True)
+class Sites:
+    """Bound reference points, indexed by world and site, with XYZW rotations."""
+
+    bodies: torch.Tensor
+    local_pose: torch.Tensor
+    body_com: torch.Tensor
+
+    def pose(self, state: newton.State) -> torch.Tensor:
+        body = wp.to_torch(state.body_q)[self.bodies]
+        rotation = body[..., 3:]
+        position = body[..., :3] + quat_rotate(rotation, self.local_pose[..., :3])
+        return torch.cat((position, quat_mul(rotation, self.local_pose[..., 3:])), -1)
+
+    def jacobian(self, model: newton.Model, state: newton.State) -> torch.Tensor:
+        """World point Jacobians [world, site, 6, max_dofs] in articulation order.
+
+        Angular rows are unchanged. Linear rows shift from the body COM to
+        the site, with zero padding for shorter articulations.
+        """
+        joint = torch.full((model.body_count,), -1, device=self.bodies.device, dtype=torch.long)
+        joint[wp.to_torch(model.joint_child).long()] = torch.arange(model.joint_count, device=joint.device)
+        parent = joint[self.bodies]
+        articulation = wp.to_torch(model.joint_articulation)[parent].long()
+        link = parent - wp.to_torch(model.articulation_start)[articulation]
+        matrix = wp.to_torch(newton.eval_jacobian(model, state)).unflatten(1, (-1, 6))
+        linear, angular = matrix[articulation, link].chunk(2, -2)
+        rotation = wp.to_torch(state.body_q)[self.bodies][..., 3:]
+        arm = quat_rotate(rotation, self.local_pose[..., :3] - self.body_com)
+        return torch.cat((linear + torch.linalg.cross(angular, arm.unsqueeze(-1), dim=-2), angular), -2)
+
+    def twist(self, state: newton.State) -> torch.Tensor:
+        """World velocity at the site origin, followed by angular velocity."""
+        rotation = wp.to_torch(state.body_q)[self.bodies][..., 3:]
+        arm = quat_rotate(rotation, self.local_pose[..., :3] - self.body_com)
+        velocity = wp.to_torch(state.body_qd)[self.bodies]
+        omega = velocity[..., 3:]
+        return torch.cat((velocity[..., :3] + torch.linalg.cross(omega, arm), omega), -1)
 
 
 @dataclass(kw_only=True)
@@ -46,6 +87,21 @@ class Entity:
     body_mirror: dict[str, tuple[str, int]] = field(default_factory=dict)
     root_qd_indices: torch.Tensor | None = None
     model_parameters: dict[str, torch.Tensor] = field(default_factory=dict)
+
+    site_names: tuple[str, ...] = ()
+    site_indices: torch.Tensor | None = None
+
+    def find_sites(self, names: str | Sequence[str], preserve_order: bool = False):
+        """Resolve entity-local site indices and labels, like find_bodies."""
+        indices = resolve_scene_names(names, self.site_names, preserve_order)
+        return indices, [self.site_names[index] for index in indices]
+
+    def bind_sites(self, model: newton.Model, names: str | Sequence[str]) -> Sites:
+        """Resolve fixed site transforms once, preserving requested channel order."""
+        indices, _ = self.find_sites(names, preserve_order=True)
+        shapes = self.site_indices[:, indices]
+        bodies = wp.to_torch(model.shape_body)[shapes].long()
+        return Sites(bodies, wp.to_torch(model.shape_transform)[shapes], wp.to_torch(model.body_com)[bodies])
 
     def write_joint_state(
         self, state: newton.State, env_ids: torch.Tensor | slice, *,
@@ -310,6 +366,9 @@ class Scene:
         body_offsets = wp.to_torch(model.body_world_start)[:config.num_envs, None].long()
         self.entities: dict[str, Entity] = {}
         self.robots: dict[str, RobotEntity] = {}
+        # Shape counts can differ between object variants. Resolve sites once per
+        # distinct world template, then gather offsets in replication order.
+        shape_offsets = wp.to_torch(model.shape_world_start)[:config.num_envs, None].long()
         for name, (joints, bodies, roots) in layouts.items():
             joint_ids = joint_offsets + torch.tensor(joints, device=device, dtype=torch.long)
             body_ids = body_offsets + torch.tensor(list(bodies), device=device, dtype=torch.long)
@@ -334,6 +393,19 @@ class Scene:
                 root_qd_indices=root_qd_indices,
                 default_position=wp.to_torch(model.joint_q)[joint_q_indices],
             )
+            site_rows = {}
+            for selection, world in templates.items():
+                sites = [i for i, b in enumerate(world.shape_body)
+                         if b in bodies and world.shape_flags[i] & newton.ShapeFlags.SITE]
+                names = tuple(world.shape_label[i] for i in sites)
+                if site_rows and names != fields["site_names"]:
+                    raise ValueError(f"Object variants must have matching site labels for {name!r}")
+                fields["site_names"] = names
+                site_rows[selection] = sites
+            if fields["site_names"]:
+                rows = ([site_rows[key] for key in zip(*self.object_variant_ids.values(), strict=True)]
+                        if self.object_variant_ids else [site_rows[()]])
+                fields["site_indices"] = shape_offsets + torch.tensor(rows, device=device)
             if name in robots:
                 robot = robots[name]
                 self.robots[name] = RobotEntity(
@@ -348,15 +420,22 @@ class Scene:
         self.mechanisms: dict[str, Mechanism] = {}
         self._mechanism_fields: dict[tuple[str, str], Mechanism] = {}
         owned_dofs = [torch.empty(0, dtype=torch.long, device=device)]
-        for name, robot in robots.items():
-            for mechanism_config in robot.mechanisms:
+        unknown = config.object_mechanisms.keys() - config.objects.keys()
+        if unknown:
+            raise ValueError(f"Unknown mechanism objects: {sorted(unknown)}")
+        bindings = {name: robot.mechanisms for name, robot in robots.items()}
+        for name, configs in (bindings | config.object_mechanisms).items():
+            for mechanism_config in configs:
+                if f"{name}.{mechanism_config.name}" in self.mechanisms:
+                    raise ValueError(f"Duplicate mechanism {name}.{mechanism_config.name}")
                 mechanism = mechanism_config.bind(self, name)
                 for field_name in mechanism.fields:
                     if field_name in _ENTITY_FIELDS or (name, field_name) in self._mechanism_fields:
                         raise ValueError(f"Mechanism field {name}/{field_name} is already defined")
                     self._mechanism_fields[name, field_name] = mechanism
                 self.mechanisms[f"{name}.{mechanism_config.name}"] = mechanism
-                owned_dofs.append(mechanism.dofs.flatten())
+                if (dofs := mechanism.dofs) is not None:
+                    owned_dofs.append(dofs.flatten())
         # Mechanisms on a shared joint add their forces to one cleared entry.
         self._mechanism_dofs = wp.from_torch(torch.cat(owned_dofs).unique().int())
 
@@ -410,7 +489,7 @@ class Scene:
         return mdp
 
     def apply_mechanisms(self, state: newton.State, control: newton.Control) -> None:
-        """Write this substep's mechanism joint forces. Graph safe."""
+        """Accumulate mechanism joint forces and body wrenches. Graph safe."""
         apply_mechanisms(tuple(self.mechanisms.values()), self._mechanism_dofs, state, control)
 
     def enable_camera_previews(self) -> None:

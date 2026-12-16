@@ -79,7 +79,7 @@ class _Viewer:
 
 def _stub_env(worlds):
     scene = SimpleNamespace(
-        physical_read_plan={}, cameras={}, sensors={},
+        physical_read_plan={}, cameras={}, sensors={}, mechanisms={},
         resolve_physical_fields=lambda fields: {}, read=lambda *args, **kwargs: None,
     )
     return SimpleNamespace(

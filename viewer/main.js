@@ -221,6 +221,44 @@ function drawCurves(marker, degree, controls) {
   marker.curves.geometry.instanceCount = capacity;
 }
 
+function signedMeter(spec, input, arrow) {
+  const row = document.createElement("div");
+  row.className = "signed-meter";
+  const track = document.createElement("div");
+  const bar = document.createElement("div");
+  const reading = document.createElement("span");
+  track.append(bar);
+  row.append(spec.name.split("/").at(-1), track, reading);
+  input.parentElement.parentElement.append(row);
+  row.hidden = !input.checked;
+  input.addEventListener("change", () => { row.hidden = !input.checked; });
+
+  // Keep site arrows legible through opaque geometry, even at low loads.
+  const material = new THREE.MeshBasicMaterial({
+    depthTest: false, depthWrite: false, transparent: true, toneMapped: false,
+  });
+  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 8), material);
+  arrow.line.visible = false;
+  arrow.cone.material = material;
+  shaft.renderOrder = arrow.cone.renderOrder = 5;
+  arrow.add(shaft);
+  return value => {
+    const ratio = THREE.MathUtils.clamp(value / spec.signed_limit, -1, 1);
+    const color = value < 0 ? 0xff893e : spec.color;
+    row.style.color = value === 0 ? "#aab5c0" : "#" + color.toString(16).padStart(6, "0");
+    bar.style.transform = "scaleX(" + ratio + ")";
+    const label = (value > 0 ? "+" : "") + value.toFixed(2);
+    if (reading.textContent !== label) reading.textContent = label;
+    const length = spec.size * (0.15 + 0.85 * Math.sqrt(Math.abs(ratio)));
+    const head = Math.min(length * 0.45, spec.size * 0.14);
+    const radius = spec.size * (row.matches(":hover") ? 0.032 : 0.016);
+    material.color.setHex(color);
+    arrow.setLength(length, head, radius * 6);
+    shaft.scale.set(radius, length - head, radius);
+    shaft.position.y = (length - head) / 2;
+  };
+}
+
 function addMarkers(scene, specifications, sections) {
   const panel = document.querySelector("#markers");
   return specifications.map(spec => {
@@ -267,7 +305,8 @@ function addMarkers(scene, specifications, sections) {
     geometry.quaternion.fromArray(spec.pose, 3);
     root.visible = input.checked && spec.body === null;
     scene.add(root);
-    return {spec, root, geometry, input, arrow, points: null, line, trajectory: null, curves: null, drawn: null};
+    const meter = spec.signed_limit != null ? signedMeter(spec, input, arrow) : null;
+    return {spec, root, geometry, input, arrow, meter, points: null, line, trajectory: null, curves: null, drawn: null};
   });
 }
 
@@ -798,10 +837,11 @@ async function main() {
           marker.points.instanceMatrix.needsUpdate = true;
           continue;
         }
-        if (Object.hasOwn(to.markerVectors, spec.name)) {
-          const next = to.markerVectors[spec.name][selected?.world];
+        if (marker.meter || Object.hasOwn(to.markerVectors, spec.name)) {
+          const next = to.markerVectors[spec.name]?.[selected?.world];
           const previous = from.markerVectors[spec.name]?.[selected?.world] ?? next;
           if (!next) {
+            marker.meter?.(0);
             root.visible = false;
             continue;
           }
@@ -811,11 +851,18 @@ async function main() {
           geometry.position.lerp(position, t);
           root.position.fromArray(selected.offset);
           arrowVector.fromArray(previous, 3).lerp(position.fromArray(next, 3), t);
+          let value;
+          if (marker.meter) {
+            value = THREE.MathUtils.lerp(previous[6], next[6], t);
+            if (Math.abs(value) < 0.005) value = 0;
+            marker.meter(value);
+            if (value < 0) arrowVector.negate();
+          }
           const magnitude = arrowVector.length();
-          root.visible = magnitude > 1e-5;
+          root.visible = magnitude > 1e-5 && value !== 0;
           if (root.visible) {
             arrow.setDirection(arrowVector.multiplyScalar(1 / magnitude));
-            arrow.setLength(spec.size * magnitude);
+            if (!marker.meter) arrow.setLength(spec.size * magnitude);
           }
           continue;
         }

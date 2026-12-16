@@ -50,6 +50,12 @@ class Action(ABC):
     channels: tuple[ActionChannel, ...]
     joint_outputs: tuple[JointOutput, ...] = ()
     every_substep: bool = False
+    # Pairs of qualified mechanism name and command buffer name.
+    mechanism_outputs: tuple[tuple[str, str], ...] = ()
+    command_buffers: dict[tuple[str, str], torch.Tensor]
+
+    def update_control(self, state: newton.State) -> None:
+        """Read decision-time physics after actions and commands, once per step."""
 
     def _initialize(self, scene: "Scene", outputs: Mapping[Target, torch.Tensor]) -> None:
         """Bind output views keyed by target field and allocate any runtime state."""
@@ -207,7 +213,19 @@ class ActionLayout:
                     outputs[name][target] = values[:, start:end]
                     target_views[name].append((field, indices_for_component, outputs[name][target]))
                     start = end
+        owners = {}
         for name, component in self._components.items():
+            component.command_buffers = {}
+            for key in component.mechanism_outputs:
+                mechanism, command = key
+                if key in owners:
+                    raise ValueError(f"Duplicate mechanism command {key} from {owners[key]} and {name}")
+                try:
+                    buffer = scene.mechanisms[mechanism].commands[command]
+                except KeyError as exc:
+                    raise ValueError(f"Unknown mechanism command {key} for action {name}") from exc
+                owners[key] = name
+                component.command_buffers[key] = buffer
             component._initialize(scene, outputs[name])
         self._substep_components = tuple(
             component for component in self._components.values() if component.every_substep
@@ -239,6 +257,10 @@ class ActionLayout:
             self._components.values(), action.split(self._widths, dim=-1), strict=True
         ):
             component.process_action(values)
+
+    def update_control(self, state: newton.State) -> None:
+        for component in self._components.values():
+            component.update_control(state)
 
     def process_commands(self, mdp_state: TensorDict) -> None:
         for component in self._components.values():

@@ -118,3 +118,27 @@ Projects using assetx can additionally register a namespaced `Recipe` under
 namespace subdirectories. List and explicitly rebuild recipes with
 `newrl assets list` and `newrl assets rebuild my_project:MyRobot`.
 Projects control acquisition of all other assets through their own factories.
+
+## Body forces and mechanism commands
+
+Attach mechanisms to a robot through `RobotConfig.mechanisms` or to a named
+object through `EnvironmentConfig.object_mechanisms`. All variants of an object
+share the same mechanism configuration. A body-only mechanism can leave
+`dofs` unset. In `apply_substep`, add a world-frame force and torque about the
+body COM to `state.body_f`. The environment clears forces before perturbations
+and mechanisms. Use capture-safe Warp kernels and preserve other contributions.
+
+Expose held tensors in `Mechanism.commands`, include them in `checkpoint_views`
+and clear selected rows on reset. An action declares pairs such as
+`mechanism_outputs = (("vehicle.motors", "throttle"),)`. During initialization
+the layout binds those keys in `self.command_buffers` and rejects duplicate
+writers. After action and command processing, `update_control(state)` runs once
+per control step outside the captured physics loop. Write into the existing
+buffers in place. Optional `visualizations(name)` returns marker and state
+sampler pairs for browser playback.
+
+Use `entity.find_sites(pattern)` for names and local indices. During binding,
+`entity.bind_sites(scene.model, names)` resolves asset sites in query order.
+The bound sites expose world pose, twist at the site origin and a world
+Jacobian with articulation-local columns. Pose quaternions are XYZW. Twist and
+Jacobian rows are linear first. All variants must agree on site names and order.

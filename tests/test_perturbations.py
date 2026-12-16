@@ -95,6 +95,7 @@ class ForcePulseTests(unittest.TestCase):
         torch.testing.assert_close(wrench[0], torch.tensor([-6., 0., 0., 0., -3., 4.5]))
 
         # Playback can publish the force without a task visualization or MDP read.
+        scene.mechanisms = {}
         scene.sensors = {}
         scene.cameras = {}
         scene.physical_read_plan = {}

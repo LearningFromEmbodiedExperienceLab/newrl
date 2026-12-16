@@ -368,6 +368,7 @@ class _EnvironmentCore:
             action = action.to(device=self.device, dtype=torch.float32).clone()
             self.scene.actions.process_actions(action)
             self.scene.actions.process_commands(mdp_state)
+            self.scene.actions.update_control(self.state)
         for perturbation in self.perturbations.values():
             with self._profile_stage("perturbation"):
                 perturbation.begin_step(self.state)

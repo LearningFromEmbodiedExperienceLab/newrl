@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 
 import newton
 
+from newrl.core.mechanisms import MechanismConfig
 from newrl.core.objects import ObjectConfig, ObjectVariants
 from newrl.core.robots import RobotConfig
 from newrl.collision import CollisionConfig, NewtonCollisionConfig
@@ -34,6 +35,8 @@ class EnvironmentConfig:
         default_factory=dict, metadata={"item_preset_group": "robot"}
     )
     objects: dict[str, ObjectConfig | ObjectVariants] = field(default_factory=dict)
+    # Shared across all geometry variants of the named object.
+    object_mechanisms: dict[str, tuple[MechanismConfig, ...]] = field(default_factory=dict)
     object_seed: int = 0
     mdp: MDP = field(default_factory=MDP)
     output_physical_fields: tuple[tuple[str, str], ...] = ()

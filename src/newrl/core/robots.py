@@ -212,7 +212,7 @@ class RobotConfig:
     no_collision_bodies: str | Sequence[str] = ()
     """Bodies whose collision shapes are dropped; visuals stay."""
     mechanisms: tuple[MechanismConfig, ...] = ()
-    """Stateful joint-space behavior bound to this robot, such as a door latch."""
+    """Joint or body force behavior bound to this robot, such as a door latch."""
 
     def __post_init__(self) -> None:
         names = [mechanism.name for mechanism in self.mechanisms]

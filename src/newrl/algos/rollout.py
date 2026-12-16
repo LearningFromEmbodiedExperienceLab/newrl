@@ -145,7 +145,7 @@ class EpisodeStats:
         successor = transition["next"]
         groups, done = successor["reward"], successor["done"]
         reward = (torch.cat([group.sum(-1, keepdim=True) for group in groups.values()], -1)
-                  if len(groups) else done.new_zeros((*done.shape[:-1], 0), dtype=torch.float32))
+                  if len(groups.keys()) else done.new_zeros((*done.shape[:-1], 0), dtype=torch.float32))
         if self.returns is None:
             self.returns = torch.zeros_like(reward)
         self.returns.add_(reward)

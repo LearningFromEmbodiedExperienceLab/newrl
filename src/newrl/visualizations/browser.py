@@ -535,12 +535,13 @@ class BrowserViewer(newton.viewer.ViewerNull):
         self._marker_poses[name] = pose
 
     def set_marker_vectors(self, name: str, vectors: "Tensor") -> None:
-        """Supply XYZ origin and vector per world to a world-space arrow."""
+        """Supply XYZ origin and vector, or origin, axis and signed value for meters."""
         marker = self._markers[name]
         if marker.kind != "arrow" or marker.body is not None:
             raise ValueError("Batched vectors require a world-space arrow marker")
-        if vectors.shape != (self.num_worlds, 6):
-            raise ValueError("Marker vectors require shape [num_worlds, 6]")
+        width = 7 if marker.signed_limit is not None else 6
+        if vectors.shape != (self.num_worlds, width):
+            raise ValueError(f"Marker vectors require shape [num_worlds, {width}]")
         values = vectors.detach().cpu().numpy()
         self._marker_vectors[name] = np.where(
             np.isfinite(values).all(axis=1, keepdims=True), values, 0

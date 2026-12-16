@@ -41,8 +41,18 @@ class Marker:
     segments: int = 16
     """Straight pieces each Bézier curve is drawn with."""
 
+    signed_limit: float | None = None
+    """Full scale for a signed arrow meter. Supply origin, positive axis and
+    signed scalar per world. Arrow length uses a square root scale up to size.
+    """
+
     def __post_init__(self) -> None:
         check_pose(self.pose)
+        if self.signed_limit is not None and (
+            self.kind != "arrow" or self.body is not None
+            or not isfinite(self.signed_limit) or self.signed_limit <= 0
+        ):
+            raise ValueError("Signed meters require a world-space arrow and a positive limit")
         if self.kind not in ("frame", "arrow", "point", "points", "trajectory", "bezier"):
             raise ValueError("Unknown marker kind")
         if self.section is not None and not self.section.strip():

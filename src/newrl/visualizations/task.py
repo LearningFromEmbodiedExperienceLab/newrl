@@ -69,9 +69,10 @@ class TaskVisualizationPlayback:
     ) -> None:
         self.env = env
         self.viewer = viewer
-        self.perturbation_markers = tuple(
+        self.scene_markers = tuple(
             overlay
-            for name, source in env.perturbations.items()
+            for sources in (env.perturbations, env.scene.mechanisms)
+            for name, source in sources.items()
             for overlay in source.visualizations(name)
         )
         labeled = [(term, "Task") for term in env.mdp.visualizations()]
@@ -118,7 +119,7 @@ class TaskVisualizationPlayback:
                     self.ghosts.add(marker.name)
                 else:
                     self.viewer.add_marker(marker, section=section)
-        for marker, _ in self.perturbation_markers:
+        for marker, _ in self.scene_markers:
             self.viewer.add_marker(marker, section="Scene")
         self.trajectories = {
             marker.name: TrajectoryHistory(marker.length)
@@ -162,7 +163,7 @@ class TaskVisualizationPlayback:
         if jump:
             for history in self.trajectories.values():
                 history.clear()
-        if not self.components and not self.perturbation_markers:
+        if not self.components and not self.scene_markers:
             return
         env = self.env
         with env._stream():
@@ -186,5 +187,5 @@ class TaskVisualizationPlayback:
                             self.viewer.set_ghost_poses(name, sample)
                         else:
                             self.viewer.set_marker_vectors(name, sample)
-            for marker, sample in self.perturbation_markers:
+            for marker, sample in self.scene_markers:
                 self.viewer.set_marker_vectors(marker.name, sample(env.state))
