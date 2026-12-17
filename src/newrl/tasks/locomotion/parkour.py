@@ -273,6 +273,7 @@ class CourseCommand:
 
 @dataclass(frozen=True)
 class DirectionTracking:
+    speed_floor: float = field(default=1.0, kw_only=True)
     stall_weight: float = 0.8
     overspeed_cap: float = 0.1
     _base: int = field(default=0, repr=False)
@@ -290,8 +291,45 @@ class DirectionTracking:
         velocity = physical_state["robot", "body_twist_w"][..., self._base, :2]
         pose = physical_state["robot", "body_pose_w"][..., self._base, :]
         target = mdp_state["speed"]
-        progress = (velocity[..., :1] / target).clamp(-1, 1)
-        error = (velocity.norm(dim=-1, keepdim=True) - target).clamp_max(self.overspeed_cap)
+        minimum = self.speed_floor * target
+        progress = (velocity[..., :1] / minimum).clamp(-1, 1)
+        speed = velocity.norm(dim=-1, keepdim=True)
+        error = (speed - minimum).clamp_max(0) + (speed - target).clamp(0, self.overspeed_cap)
         heading = _course_direction(pose)[..., :1]
         stall = (1 - mdp_state["filtered_vx"] / (0.25 * target)).clamp(0, 1)
         return 1.5 * progress + 0.5 * torch.exp(-4 * error.square()) + 0.2 * heading - self.stall_weight * stall
+
+
+@dataclass(frozen=True)
+class PrecisionTouchdown:
+    """Reward clearance from a stone edge once per landing after a swing."""
+
+    weight: float
+    _course: int = field(default=-1, repr=False)
+    _pads: torch.Tensor | None = field(default=None, repr=False, compare=False)
+    physical_fields: ClassVar[frozenset] = frozenset(
+        ("feet_ground", key) for key in ("first_contact", "last_air_time", "current_contact_pose_w",
+                                         "current_contact_pose_valid")
+    )
+
+    @property
+    def range(self) -> tuple[float, float]:
+        return 0., 4 * self.weight
+
+    def _initialize(self, scene: "Scene") -> Self:
+        meta = scene.terrain.meta
+        pads = scene.spawn_locations.new_tensor(meta["footholds"])
+        return replace(self, _course=meta["courses"].index("precision_stones"), _pads=pads)
+
+    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
+        feet = physical_state["feet_ground"]
+        contact = feet["current_contact_pose_w"][..., :3]
+        pads = self._pads.index_select(0, mdp_state["level"].flatten())
+        delta = (contact.unsqueeze(-2) - pads[:, None, :, :3]).abs()
+        margin = pads[:, None, :, 3] - delta[..., :2].amax(-1)
+        # Reject side contacts below the top. Full credit at one AS2 foot radius.
+        clearance = torch.where(delta[..., 2] <= 0.012, margin, 0.).amax(-1)
+        landed = feet["first_contact"] & feet["current_contact_pose_valid"] & (feet["last_air_time"] >= 0.06)
+        moving = (mdp_state["course"] == self._course) & (mdp_state["filtered_vx"] > 0.20)
+        score = (clearance / 0.028).clamp(0, 1)
+        return self.weight * (score * (landed & moving)).sum(-1, keepdim=True)

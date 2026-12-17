@@ -10,7 +10,7 @@ from tensordict import TensorDict
 
 from newrl.core.env import StatefulEnvironment, StatelessEnvironment
 from newrl.tasks.locomotion.configs import AS2LocoParkour, AS2LocoParkourDiverse
-from newrl.tasks.locomotion.parkour import CourseFinish, CourseTracking, DirectionTracking
+from newrl.tasks.locomotion.parkour import CourseFinish, CourseTracking, DirectionTracking, PrecisionTouchdown
 from newrl.terrains.parkour import COURSES, FINISH, ParkourTerrainConfig
 from newrl.utils.config import dump, load
 
@@ -91,6 +91,34 @@ class DirectionParkourTests(unittest.TestCase):
         np.testing.assert_array_equal(np.diff(anchors[:, :, 1], axis=1), 4)
         np.testing.assert_array_equal(np.diff(anchors[:, :, 0], axis=0), 12)
         self.assertEqual(AS2LocoParkour().terrain.length, 5)
+
+    def test_precision_touchdown(self):
+        term = PrecisionTouchdown(1., _course=7, _pads=torch.tensor([[[0., 0., 0., 0.05]]]))
+        state = TensorDict({"level": torch.zeros(4, 1, dtype=torch.long),
+                            "course": torch.tensor([[7], [7], [7], [3]]),
+                            "filtered_vx": torch.tensor([[0.5], [0.5], [0.], [1.]])}, [4])
+        pose = torch.zeros(4, 4, 7)
+        pose[:, :, 0] = torch.tensor([0., 0.036, 0.055, 0.])
+        pose[:, 3, 2] = -0.03
+        feet = TensorDict({"first_contact": torch.ones(4, 4, dtype=torch.bool),
+                           "last_air_time": torch.full((4, 4), 0.1),
+                           "current_contact_pose_valid": torch.ones(4, 4, dtype=torch.bool),
+                           "current_contact_pose_w": pose}, [4])
+        feet["first_contact"][1, 0] = False
+        feet["last_air_time"][1, 1] = 0.01
+        torch.testing.assert_close(term(TensorDict({"feet_ground": feet}, [4]), state)[:, 0],
+                                   torch.tensor([1.5, 0., 0., 0.]))
+
+    def test_speed_band(self):
+        pose = torch.zeros(4, 1, 7)
+        pose[..., 6] = 1
+        twist = torch.zeros(4, 1, 6)
+        twist[:, 0, 0] = torch.tensor([0., 0.55, 0.8, 1.])
+        physical = TensorDict({("robot", "body_pose_w"): pose, ("robot", "body_twist_w"): twist}, [4])
+        state = TensorDict({"speed": torch.ones(4, 1), "filtered_vx": twist[:, 0, :1]}, [4])
+        score = DirectionTracking(speed_floor=0.55)(physical, state)
+        self.assertLess(score[0].item(), 0)
+        torch.testing.assert_close(score[1:], torch.full((3, 1), 2.2))
 
     def test_detour_and_stall(self):
         pose = torch.zeros(5, 1, 7)

@@ -32,6 +32,7 @@ class ParkourRoutesConfig(TerrainConfig):
         mesh = TerrainMesh()
         anchors = []
         gates = []
+        footholds = []
         for level in range(self.levels):
             difficulty = level / (self.levels - 1)
             for i, course in enumerate(self.courses):
@@ -151,6 +152,7 @@ class ParkourRoutesConfig(TerrainConfig):
                     size = 0.238 - 0.156 * difficulty
                     jitter = 0.003 + 0.027 * difficulty
                     relief = 0.05 * difficulty
+                    footholds.append([])
                     rows = 26
                     bends = rng.uniform(0.8, 1.0, (2, 2)) * (0.08 + 0.56 * difficulty)
                     for row in range(rows):
@@ -165,8 +167,10 @@ class ParkourRoutesConfig(TerrainConfig):
                                 cx = start + t * length + dx
                                 cy = center + foot * 0.13 + dy
                                 top = rng.uniform(-relief, relief)
+                                footholds[-1].append((x + cx, y + side * cy, top, size / 2))
                                 box(cx - size / 2, cx + size / 2, top, cy, size, bottom=top - 0.06)
                 box(end, 13.5)
         return Terrain(tuple(anchors), meta={
+            "footholds": tuple(map(tuple, footholds)),
             "courses": self.courses, "parkour_levels": self.levels, "finish": 12.0, "half_width": 1.5, "gates": tuple(gates),
         }, mesh=mesh.to_mesh(), shape_groups={k: tuple(v) for k, v in groups.items()})
