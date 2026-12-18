@@ -31,14 +31,17 @@ W&B and stores logs under `outputs_train/<task>/wandb/` relative to the
 working directory. Use `logger.name` or `logger.group` to override the display
 suffix after the index, or the W&B group.
 
-W&B groups training metrics into three sections.
+W&B groups charts by source and aggregation.
 
 | Section | Horizontal axis | Metrics |
 | --- | --- | --- |
 | `learning` | `env_frames` | Episode return and length, reward, and termination and truncation rates |
 | `performance` | `iteration` | Rollout, update, and iteration time in ms, throughput in environment steps/s, and sampled GPU memory in MiB |
-| `diagnostics/reward_terms` | `env_frames` | Mean reward per term |
-| Other `diagnostics` | `iteration` | Learner metrics such as KL and losses |
+| `reward_episode`, `metric_episode` | `env_frames` | Mean of completed episode sums per term |
+| `reward_active`, `metric_active` | `env_frames` | Mean over active transitions per term |
+| `episode_native`, `episode_prior` | `env_frames` | SAC episode counts, return, length and optional success by reset origin when prior resets are enabled |
+| `endings` | `env_frames` | Individual termination and truncation causes |
+| `diagnostics` | `iteration` | Learner metrics such as KL and losses |
 
 `episode_log_interval=500` reports every 500 environment control steps, including
 warmup. One step advances all worlds on all workers. With 4096 worlds in total,
@@ -48,8 +51,27 @@ only complete windows are logged. Losses and performance still log every update.
 `learning/episodes` is cumulative. `learning/episodes_in_window` counts the
 episodes used for the current return, length and ending rates, including their
 full histories if they started earlier. If none finished, those averages and
-rates are omitted. Per-frame rewards and metrics still appear. Termination
+rates are omitted. Active means still appear for terms with samples. Termination
 and truncation can coincide, so their rates need not sum to one.
+
+A reward or metric term can return a tensor for all steps or a pair
+`(value, active)`. Both have shape `[*batch, 1]` on the same device and
+`active` is boolean. Include zero-valued failures in the mask when they
+represent valid attempts. For example, a terminal success term can return
+
+```python
+final = state["episode_step"] + 1 >= horizon
+return (final & success).float() * 10, final
+```
+
+The mask affects only the active mean. Raw values determine episode sums
+and training rewards. A window with no active samples omits that mean.
+Workers pool sums and counts before division. With 80 successes in 100
+attempts, both reward charts show 8 for the example above. A separate
+unit-valued success metric reports 0.8. For prior starts, length counts
+actions executed after restoration and return excludes the demonstration
+prefix. Compare `episode_native/success` across runs with different reset
+probabilities.
 
 `env_frames` counts transitions across all workers, including learner warmup.
 `iteration` counts completed training updates starting at one. Rollout
@@ -98,7 +120,7 @@ in one panel. Use separate panels for the `*_peak_allocated_mib` series
 (PyTorch allocator peaks) and the `*_device_used_mib` series (whole-device
 usage at phase boundaries, including other processes). Both memory series
 come from rank zero and appear only on sampled iterations. The
-`diagnostics/profile` table holds stage timings, detailed memory samples,
+`performance/profile` table holds stage timings, detailed memory samples,
 and buffer inventories with the iteration, environment frame count, and unit.
 It is logged in batches and flushed at run finish.
 

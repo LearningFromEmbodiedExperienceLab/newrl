@@ -31,8 +31,8 @@ class TrainingStatusTests(unittest.TestCase):
             "train/reward_mean": 0.25, "train/episode_len": 48,
             "train/termination_rate": 1 / 3, "train/truncation_rate": 2 / 3,
             "train/termination/tilt": 1 / 3, "train/truncation/timeout": 2 / 3,
-            "train/reward_terms/g/small": 0.03, "train/reward_terms/g/large": -0.8,
-            "train/metrics/speed_error": 0.12,
+            "train/reward_episode/g/small": 0.03, "train/reward_episode/g/large": -0.8,
+            "train/metric_active/speed_error": 0.12,
         }
 
     def render(self, size=(100, 25)):
@@ -53,7 +53,7 @@ class TrainingStatusTests(unittest.TestCase):
         self.assertLess(text.index("large"), text.index("small"))
 
     def test_reward_labels_keep_groups_only_for_duplicate_terms(self):
-        self.display.record_window(1000 * 4090, self.window | {"train/reward_terms/another/large": 0.1})
+        self.display.record_window(1000 * 4090, self.window | {"train/reward_episode/another/large": 0.1})
         text = " ".join(self.render())
         self.assertIn("g/large", text)
         self.assertIn("another/large", text)

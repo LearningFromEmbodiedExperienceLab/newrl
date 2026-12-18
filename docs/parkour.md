@@ -49,7 +49,7 @@ the lane by more than 0.9 m from its center terminates the episode. A failure
 or timeout demotes the world. Mastering the last level sends the world to a
 random level of the same family. Changes happen on explicit reset. Monitor
 `train/truncation/finish`, `train/termination/course_failure`,
-`train/truncation/timeout` and `train/metrics/level`.
+`train/truncation/timeout` and `train/metric_active/level`.
 
 ## Evaluation
 
@@ -189,7 +189,7 @@ thickness independently of clearance from 40 to 75 cm per overhang tile.
 - A base strike against a wall or roof costs 0.5 per loaded step per group.
   Either contact alone allows recovery. Base support contact, world Z below
   −0.15 m, tilt and course bounds count as failure. Feet and calves sense
-  supporting shapes only. `train/metrics/base_ground`, `base_wall` and
+  supporting shapes only. `train/metric_active/base_ground`, `base_wall` and
   `base_ceiling` measure loaded frame fractions at a 1 N threshold.
   Classification is per shape, so vertical faces of stair boxes count as
   support. PPO reward flooring can reduce the effective penalty.

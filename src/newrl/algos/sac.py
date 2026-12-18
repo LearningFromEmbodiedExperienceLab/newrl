@@ -106,6 +106,7 @@ class SACConfig:
     critic_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
     prior_data: str | None = None
     prior_data_ratio: float = 0.4
+    prior_reset_probability: float = 0.0
     prior_fraction: float = 1.0
     prior_fraction_seed: int = 0
     # Temporally correlated exploration noise in place of i.i.d. Gaussian noise,
@@ -156,6 +157,8 @@ class SACConfig:
             raise ValueError("SAC amp must be 'none' or 'bf16'")
         if not 0 <= self.prior_data_ratio <= 1 or not 0 < self.prior_fraction <= 1:
             raise ValueError("Invalid prior sampling ratio or fraction")
+        if not 0 <= self.prior_reset_probability <= 1:
+            raise ValueError("prior_reset_probability must be between zero and one")
 
     def build(self, env: "StatefulEnvironment") -> "SAC":
         groups = tuple(env.mdp.rewards)
@@ -326,7 +329,7 @@ class SAC(nn.Module):
         )
         self.entropy_scale = 1 / math.sqrt(action_dim)
         self.replay = None
-        self.episode_stats = EpisodeStats()
+        self.episode_stats = EpisodeStats(split_origins=cfg.prior_data is not None and cfg.prior_reset_probability > 0)
         self.prior = None
         self._use_bf16 = cfg.amp == "bf16" and self.device.type == "cuda"
         compile_opts = {"triton.cudagraphs": False}
@@ -440,12 +443,33 @@ class SAC(nn.Module):
                 self.prior.to(self.device)
         self._observation_moments = [norm.sum.new_zeros((2, *norm.sum.shape))
                                      for norm in (self.policy_norm, self.critic_norm)]
-        carry, stats = collect_rollout(env, self, steps, carry, self.episode_stats)
+        carry, stats = collect_rollout(
+            env, self, steps, carry, self.episode_stats, reset_fn=self._reset_after_done,
+        )
         for norm, moments in zip((self.policy_norm, self.critic_norm), self._observation_moments, strict=True):
             norm.sum.mul_(norm.decay).add_(moments[0])
             norm.sum_sq.mul_(norm.decay).add_(moments[1])
             norm.count.mul_(norm.decay).add_(steps * env.num_envs)
         return carry, stats
+
+    @torch.no_grad()
+    def _reset_after_done(self, env: "StatefulEnvironment", done: torch.Tensor) -> TensorDict:
+        """Reset completed worlds, optionally restoring states from prior data."""
+        if self.prior is None or self.cfg.prior_reset_probability == 0:
+            ids = done.nonzero(as_tuple=True)[0]
+            return env.reset(ids)
+        selected = done & (torch.rand_like(done.float()) < self.cfg.prior_reset_probability)
+        # Reset all completed worlds once, then overwrite the selected subset
+        # with exact prior checkpoints. This preserves non-completed worlds.
+        result = env.reset(done.nonzero(as_tuple=True)[0])
+        if selected.any():
+            sim, mdp = self.prior.sample_checkpoints(int(selected.sum()), env.device)
+            restored = env.reset_to(sim, mdp, env_ids=selected.nonzero(as_tuple=True)[0])
+            mask = selected
+            for key in result.keys(True, True):
+                result[key][mask] = restored[key][mask]
+            self.episode_stats.mark_prior(selected)
+        return result
 
     def warmup(self, env: "StatefulEnvironment", carry: TensorDict) -> tuple[TensorDict, CollectionStats]:
         return self._collect(env, max(self.cfg.warmup_steps, self.cfg.n_steps), carry)

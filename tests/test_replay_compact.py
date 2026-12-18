@@ -50,6 +50,26 @@ class CompactReplayTest(unittest.TestCase):
             self.worlds * 32 * 60, dtype=torch.float32
         ).reshape(self.worlds, 32, *GRID)
 
+    def test_checkpoint_archive_round_trip_and_sampling(self) -> None:
+        replay = ReplayBuffer(2, self.worlds, "cpu")
+        for step in range(2):
+            row = transition(torch.full((self.worlds,), step, dtype=torch.int64),
+                             torch.zeros(self.worlds, dtype=torch.bool), self.frames)
+            if replay.storage is None:
+                replay.build(row)
+            replay.add_checkpoint(
+                TensorDict({"joint_q": torch.full((self.worlds, 4), step)}, [self.worlds]),
+                TensorDict({"episode_step": torch.full((self.worlds, 1), step, dtype=torch.long)}, [self.worlds]),
+            )
+            replay.add(row)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "prior.pt"
+            replay.save(path)
+            restored = ReplayBuffer.from_rollout(path)
+            sim, mdp = restored.sample_checkpoints(5, "cpu")
+            self.assertEqual(sim.batch_size, torch.Size([5]))
+            self.assertEqual(mdp.batch_size, torch.Size([5]))
+
     def fill(self, capacity: int, *, margin: int = 2, ends: tuple[int, ...] = ()) -> ReplayBuffer:
         replay = ReplayBuffer(
             capacity, self.worlds, "cpu", compact=[CompactField("extero", INTERVAL, margin)]

@@ -20,13 +20,22 @@ class WandbLoggingTests(unittest.TestCase):
                 ]
             )
 
+            for section in ("reward_episode", "reward_active", "metric_episode", "metric_active",
+                            "episode_native", "episode_prior", "endings"):
+                run.define_metric.assert_any_call(f"{section}/*", step_metric="env_frames", step_sync=False)
             logger.log(
                 {
                     "env_frames": 128,
                     "train/return": 2.5,
                     "timing/mdp_ms": 0.5,
                     "timing_share/mdp": 10.0,
-                    "train/reward_terms/task/tracking": 0.6,
+                    "train/reward_episode/task/tracking": 0.6,
+                    "train/reward_active/task/tracking": 1.0,
+                    "train/metric_episode/success": 1.0,
+                    "train/metric_active/success": 1.0,
+                    "train/episode_prior/length": 1.0,
+                    "train/episode_native/return": 1.0,
+                    "train/termination/fall": 0.2,
                     "actor/kl": 0.01,
                     "performance/rollout_time": 0.02,
                     "performance/training_time": 0.03,
@@ -44,7 +53,13 @@ class WandbLoggingTests(unittest.TestCase):
                     "learning/return": 2.5,
                     "timing/mdp_ms": 0.5,
                     "timing_share/mdp": 10.0,
-                    "diagnostics/reward_terms/task/tracking": 0.6,
+                    "reward_episode/task/tracking": 0.6,
+                    "reward_active/task/tracking": 1.0,
+                    "metric_episode/success": 1.0,
+                    "metric_active/success": 1.0,
+                    "episode_prior/length": 1.0,
+                    "episode_native/return": 1.0,
+                    "endings/termination/fall": 0.2,
                     "diagnostics/actor/kl": 0.01,
                     "performance/rollout_ms": 20,
                     "performance/update_ms": 30,
@@ -81,7 +96,7 @@ class WandbLoggingTests(unittest.TestCase):
             run.log.assert_called_once_with({"iteration": 1, "env_frames": 128}, commit=True)
             logger.finish()
 
-            table = run.log.call_args.args[0]["diagnostics/profile"]
+            table = run.log.call_args.args[0]["performance/profile"]
             self.assertEqual(table.columns, ["iteration", "env_frames", "metric", "value", "unit"])
             self.assertEqual(
                 table.data,

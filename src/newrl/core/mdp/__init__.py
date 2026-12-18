@@ -3,7 +3,7 @@ from .base import MDP
 from .groups import ObservationGroup, RewardGroup
 from .history import History
 from .perturbations import Perturbation, PerturbationConfig
-from .terms import EpisodeEndTerm, MetricTerm, ObservationTerm, RewardTerm
+from .terms import EpisodeEndTerm, MetricTerm, ObservationTerm, RewardTerm, TermOutput
 
 __all__ = [
     "Action",
@@ -20,4 +20,5 @@ __all__ = [
     "PerturbationConfig",
     "RewardGroup",
     "RewardTerm",
+    "TermOutput",
 ]

@@ -87,8 +87,8 @@ class TrainingStatus:
         elif not ep.get("train/episodes_in_window"):
             score.append("No completed episodes")
         footer = [row for row in (gpu, f"wandb  {wandb_path}" if wandb_path else None) if row]
-        rewards = [(k.removeprefix("train/reward_terms/"), v)
-                   for k, v in ep.items() if k.startswith("train/reward_terms/")]
+        rewards = [(k.removeprefix("train/reward_episode/"), v)
+                   for k, v in ep.items() if k.startswith("train/reward_episode/")]
         counts = Counter(key.partition("/")[2] for key, _ in rewards)
         for i, (key, value) in enumerate(rewards):
             name = key.partition("/")[2]
@@ -139,16 +139,16 @@ class TrainingStatus:
             sections.append((f"ROLLOUT   {total:.2f} ms/step   reported at step {self.profile_step:,}",
                              [(k, f"{v:.2f} ms {self.profile[f'timing_share/{k}']:4.1f}%") for k, v in stages]))
         if rewards:
-            sections.append(("REWARD / STEP", [(k, _number(v)) for k, v in rewards]))
+            sections.append(("REWARD / EPISODE", [(k, _number(v)) for k, v in rewards]))
         endings = [(k.removeprefix("train/").replace("termination/", "term/").replace("truncation/", "trunc/"), v)
                    for k, v in ep.items() if k.startswith(("train/termination/", "train/truncation/"))]
         if endings:
             endings.sort(key=lambda pair: -pair[1])
             sections.append(("ENDING RATES", [(k, f"{v:.1%}") for k, v in endings]))
-        diagnostics = [(k.removeprefix("train/metrics/"), _number(v))
-                       for k, v in ep.items() if k.startswith("train/metrics/")]
+        diagnostics = [(k.removeprefix("train/metric_active/"), _number(v))
+                       for k, v in ep.items() if k.startswith("train/metric_active/")]
         if diagnostics:
-            sections.append(("TASK METRICS", diagnostics))
+            sections.append(("METRICS / ACTIVE STEP", diagnostics))
 
         available = max(0, height - len(rows) - len(footer))
         sections = sections[:available // 2]

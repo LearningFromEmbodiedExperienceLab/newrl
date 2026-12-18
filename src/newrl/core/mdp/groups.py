@@ -11,7 +11,7 @@ from tensordict import TensorDict
 
 from newrl.utils.symmetry import SymmetryTransform
 
-from .terms import ObservationTerm, RewardTerm
+from .terms import ObservationTerm, RewardTerm, TermOutput
 
 if TYPE_CHECKING:
     from newrl.core.scene import Scene
@@ -44,6 +44,19 @@ def _require_groups(groups: dict, kind: str, group_type: type) -> None:
             raise TypeError(
                 f"{kind} group {name!r} must be a {group_type.__name__}, got {type(group).__name__}"
             )
+
+
+def _term_value(name: str, output: TermOutput, masks: dict[str, torch.Tensor] | None) -> torch.Tensor:
+    if isinstance(output, torch.Tensor):
+        return output
+    value, active = output
+    if not isinstance(active, torch.Tensor) or active.dtype != torch.bool:
+        raise TypeError(f"Expected a boolean active mask for {name!r}")
+    if active.shape != value.shape or active.device != value.device:
+        raise ValueError(f"Active mask must match the shape and device of {name!r}")
+    if masks is not None:
+        masks[name] = active
+    return value
 
 
 def _check_column_shape(
@@ -219,18 +232,18 @@ class RewardGroup:
         self,
         physical_state: TensorDict,
         mdp_state: TensorDict,
-        /,
+        /, *, masks: dict[str, torch.Tensor] | None = None,
     ) -> dict[str, torch.Tensor]:
         return {
-            name: term(physical_state, mdp_state) for name, term in self.terms
+            name: _term_value(name, term(physical_state, mdp_state), masks) for name, term in self.terms
         }
 
     def __call__(
         self,
         physical_state: TensorDict,
         mdp_state: TensorDict,
-        /,
+        /, *, masks: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        values = self.contributions(physical_state, mdp_state)
+        values = self.contributions(physical_state, mdp_state, masks=masks)
         _check_column_shape(values, (*mdp_state.batch_size, 1))
         return torch.cat(tuple(values.values()), dim=-1)

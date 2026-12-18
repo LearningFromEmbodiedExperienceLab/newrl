@@ -553,6 +553,56 @@ class StatefulEnvironment(_EnvironmentCore):
             return transition
 
     @torch.no_grad()
+    def reset_to(
+        self,
+        sim_state: TensorDict,
+        mdp_state: TensorDict,
+        *,
+        env_ids: torch.Tensor | None = None,
+    ) -> TensorDict:
+        """Restore decision states and return their observations.
+
+        Checkpoints may describe the whole environment or only ``env_ids``.
+        The latter is the fast path used by prior-state collection. The
+        restored state is not passed through reset randomization.
+        """
+        if sim_state.batch_size != mdp_state.batch_size:
+            raise ValueError("sim_state and mdp_state must have matching batches")
+        if env_ids is None and sim_state.batch_size != torch.Size([self.num_envs]):
+            raise ValueError("A full checkpoint must contain one state per world")
+        if env_ids is not None and sim_state.batch_size not in (torch.Size([self.num_envs]), torch.Size([env_ids.numel()])):
+            raise ValueError("A selective checkpoint must be full-batch or match env_ids")
+        if self.mdp_state is None:
+            raise RuntimeError("Call reset() before reset_to()")
+        with self._stream(), self._profile_stage("checkpoint_reset"):
+            current_sim, current_mdp = self._snapshot(), self.mdp_state.clone()
+            if env_ids is None:
+                merged_sim, merged_mdp = sim_state, mdp_state
+            else:
+                mask = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+                mask[env_ids.to(self.device, torch.long)] = True
+                merged_sim, merged_mdp = current_sim.clone(), current_mdp.clone()
+                source_sim, source_mdp = sim_state.to(self.device), mdp_state.to(self.device)
+                for key in current_sim.keys(True, True):
+                    value = source_sim[key] if source_sim.batch_size == torch.Size([self.num_envs]) else source_sim[key]
+                    merged_sim[key][mask] = value[mask] if value.shape[0] == self.num_envs else value
+                for key in current_mdp.keys(True, True):
+                    value = source_mdp[key] if source_mdp.batch_size == torch.Size([self.num_envs]) else source_mdp[key]
+                    merged_mdp[key][mask] = value[mask] if value.shape[0] == self.num_envs else value
+            self._restore(merged_sim.to(self.device))
+            self._refit_camera_bvh()
+            self.mdp_state = merged_mdp.to(self.device).clone()
+            physical = self.scene.read(self.state, self.observables)
+            result = TensorDict(
+                {"observation": self.mdp.compute_observation(physical, self.mdp_state)},
+                batch_size=[self.num_envs], device=self.device,
+            )
+            result = self._transition(physical, self.mdp_state, result)
+            if self.nan_guard:
+                check_finite(result, "checkpoint reset")
+            return result
+
+    @torch.no_grad()
     def step_(self, step_inputs: TensorDict) -> TensorDict:
         """Advance physics and attach the true successor to the input transition."""
         if self.mdp_state is None:

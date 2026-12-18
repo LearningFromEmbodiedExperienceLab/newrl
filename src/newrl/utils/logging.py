@@ -8,6 +8,10 @@ import sys
 from newrl.utils.config import config_for_logging
 
 
+_TASK_SECTIONS = ("reward_episode", "reward_active", "metric_episode", "metric_active",
+                  "episode_native", "episode_prior", "endings")
+
+
 _PERFORMANCE_METRICS = {
     "performance/rollout_time": ("performance/rollout_ms", 1000),
     "performance/training_time": ("performance/update_ms", 1000),
@@ -86,7 +90,8 @@ class RunLogger:
         self._run.define_metric("learning/*", step_metric="env_frames", step_sync=False)
         self._run.define_metric("performance/*", step_metric="iteration", step_sync=False)
         self._run.define_metric("diagnostics/*", step_metric="iteration", step_sync=False)
-        self._run.define_metric("diagnostics/reward_terms/*", step_metric="env_frames", step_sync=False)
+        for section in _TASK_SECTIONS:
+            self._run.define_metric(f"{section}/*", step_metric="env_frames", step_sync=False)
         self._run.define_metric("timing/*", step_metric="env_frames", step_sync=False)
         self._run.define_metric("timing_share/*", step_metric="env_frames", step_sync=False)
         print("W&B initialized.", flush=True)
@@ -123,8 +128,14 @@ class RunLogger:
                 profile_rows.append((iteration, env_frames, key, value, unit))
             elif key.startswith("performance/") and key.endswith("_time"):
                 profile_rows.append((iteration, env_frames, key, value * 1000, "ms"))
-            elif key.startswith("train/") and not key.startswith("train/reward_terms/"):
-                row[f"learning/{key.removeprefix('train/')}"] = value
+            elif key.startswith("train/"):
+                name = key.removeprefix("train/")
+                if name.startswith(("termination/", "truncation/")):
+                    row[f"endings/{name}"] = value
+                elif name.partition("/")[0] in _TASK_SECTIONS:
+                    row[name] = value
+                else:
+                    row[f"learning/{name}"] = value
             else:
                 row[f"diagnostics/{key.removeprefix('train/')}"] = value
 
@@ -140,7 +151,7 @@ class RunLogger:
                 self._profile_table.add_data(*profile_row)
             self._pending_profile_rows += len(profile_rows)
             if self._pending_profile_rows >= 256:
-                row["diagnostics/profile"] = self._profile_table
+                row["performance/profile"] = self._profile_table
                 self._pending_profile_rows = 0
         self._run.log(row, commit=True)
 
@@ -151,7 +162,7 @@ class RunLogger:
     def finish(self) -> None:
         if self._run is not None:
             if self._pending_profile_rows:
-                self._run.log({"diagnostics/profile": self._profile_table})
+                self._run.log({"performance/profile": self._profile_table})
             self._run.finish()
             self._run = None
             self._profile_table = None

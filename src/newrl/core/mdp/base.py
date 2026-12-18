@@ -16,6 +16,7 @@ from .groups import (
     _bind,
     _check_column_shape,
     _require_groups,
+    _term_value,
 )
 from .history import History
 from .perturbations import PerturbationConfig
@@ -247,10 +248,11 @@ class MDP:
         """
         state = mdp_state.clone()
         state["action"] = action
-        reward = self.compute_reward(physical_state, state)
+        reward_masks, metric_masks = {}, {}
+        reward = self.compute_reward(physical_state, state, masks=reward_masks if observe else None)
         # Metrics see exactly what rewards see, so a reward term reused as a
         # metric reports the number the reward scored.
-        metrics = self.compute_metrics(physical_state, state) if observe else None
+        metrics = self.compute_metrics(physical_state, state, masks=metric_masks) if observe else None
         del state["action"]
         state["episode_step"] += 1
         # Oldest first: drop the oldest action, append the one just applied.
@@ -273,6 +275,8 @@ class MDP:
                 **extra,
                 "reward": reward,
                 **({} if metrics is None else {"metrics": metrics}),
+                **({"reward_active": reward_masks} if reward_masks else {}),
+                **({"metric_active": metric_masks} if metric_masks else {}),
                 "termination_terms": termination_terms,
                 "truncation_terms": truncation_terms,
                 "terminated": terminated,
@@ -296,16 +300,25 @@ class MDP:
             batch_size=mdp_state.batch_size, device=mdp_state.device,
         )
 
-    def compute_reward(self, physical_state: TensorDict, mdp_state: TensorDict) -> TensorDict:
-        """Evaluate reward groups; action-dependent terms require mdp_state.action."""
-        return TensorDict(
-            {name: group(physical_state, mdp_state) for name, group in self.rewards.items()},
-            batch_size=mdp_state.batch_size, device=mdp_state.device,
-        )
+    def compute_reward(
+        self, physical_state: TensorDict, mdp_state: TensorDict, *, masks: dict[str, torch.Tensor] | None = None,
+    ) -> TensorDict:
+        """Collect masks only for groups containing explicitly conditional terms."""
+        values = {}
+        for name, group in self.rewards.items():
+            columns = {}
+            values[name] = group(physical_state, mdp_state, masks=columns if masks is not None else None)
+            if columns and masks is not None:
+                dense = torch.ones_like(values[name][..., :1], dtype=torch.bool)
+                masks[name] = torch.cat([columns.get(key, dense) for key, _ in group.terms], -1)
+        return TensorDict(values, batch_size=mdp_state.batch_size, device=mdp_state.device)
 
-    def compute_metrics(self, physical_state: TensorDict, mdp_state: TensorDict) -> TensorDict:
+    def compute_metrics(
+        self, physical_state: TensorDict, mdp_state: TensorDict, *, masks: dict[str, torch.Tensor] | None = None,
+    ) -> TensorDict:
         """Evaluate named diagnostic scalars without changing either input."""
-        values = {name: term(physical_state, mdp_state) for name, term in self.metrics.items()}
+        values = {name: _term_value(name, term(physical_state, mdp_state), masks)
+                  for name, term in self.metrics.items()}
         _check_column_shape(values, (*mdp_state.batch_size, 1))
         return TensorDict(values, batch_size=mdp_state.batch_size, device=mdp_state.device)
 

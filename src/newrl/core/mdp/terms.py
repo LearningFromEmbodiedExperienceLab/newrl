@@ -27,6 +27,9 @@ class ObservationTerm(Protocol):
         ...
 
 
+TermOutput = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+
+
 class RewardTerm(Protocol):
     @property
     def range(self) -> tuple[float, float]:
@@ -42,8 +45,8 @@ class RewardTerm(Protocol):
         physical_state: TensorDict,
         mdp_state: TensorDict,
         /,
-    ) -> torch.Tensor:
-        """Return rewards with shape `[num_envs, 1]`."""
+    ) -> TermOutput:
+        """Return rewards of shape `[num_envs, 1]`, optionally paired with a boolean active column."""
         ...
 
 
@@ -60,8 +63,8 @@ class MetricTerm(Protocol):
         physical_state: TensorDict,
         mdp_state: TensorDict,
         /,
-    ) -> torch.Tensor:
-        """Return metric values with shape `[num_envs, 1]`."""
+    ) -> TermOutput:
+        """Return metric values of shape `[num_envs, 1]`, optionally paired with a boolean active column."""
         ...
 
 

@@ -12,6 +12,7 @@ from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import torch
+from collections.abc import Callable
 
 from newrl.core.learners import TrainingLearner, CollectionStats
 from newrl.utils.distributed import reduce_sum, world_size
@@ -23,7 +24,7 @@ if TYPE_CHECKING:
     from newrl.core.env import StatefulEnvironment
 
 
-_ENDING_FIELDS = ("reward", "terminated", "truncated", "done", "termination_terms", "truncation_terms")
+_ENDING_FIELDS = ("reward", "metrics", "reward_active", "metric_active", "terminated", "truncated", "done", "termination_terms", "truncation_terms")
 
 
 def learner_reset(policy: "TrainingLearner | None", carry: TensorDict) -> TensorDict:
@@ -44,6 +45,7 @@ def collect_rollout(
     steps: int,
     carry: TensorDict,
     stats: "EpisodeStats",
+    reset_fn: Callable[["StatefulEnvironment", torch.Tensor], TensorDict] | None = None,
 ) -> tuple[TensorDict, CollectionStats]:
     """Collect ``steps`` transitions for every world.
 
@@ -108,7 +110,11 @@ def collect_rollout(
                 needs_reset = finished.numel() > 0
         if needs_reset:
             with sampler.stage("reset") if profile else nullcontext():
-                reset = env.reset_masked(done) if finished is None else env.reset(finished)
+                reset = (
+                    reset_fn(env, done)
+                    if reset_fn is not None
+                    else (env.reset_masked(done) if finished is None else env.reset(finished))
+                )
                 reset = learner_reset(policy, reset)
             with sampler.stage("carry") if profile else nullcontext():
                 # Only carry successor fields. Explicit device zeros avoid host
@@ -126,42 +132,75 @@ def collect_rollout(
 class EpisodeStats:
     """Accumulate compact episode metrics on the device across collection calls."""
 
-    def __init__(self, interval: int = 500) -> None:
+    def __init__(self, interval: int = 500, *, split_origins: bool = False) -> None:
         if type(interval) is not int or interval < 1:
             raise ValueError("Episode logging interval must be a positive integer")
         self.interval = interval
-        self.returns: torch.Tensor | None = None
+        self.split_origins = split_origins
+        self.prior: torch.Tensor | None = None
+        self.running: torch.Tensor | None = None
+        self.group_names: tuple[str, ...] = ()
+        self.metric_names: tuple[str, ...] = ()
         self.completed_episodes = 0
         self.steps = 0
         self.frames = 0
         self.totals: dict[str, torch.Tensor] = {}
 
     def reset(self, env_ids: torch.Tensor) -> None:
-        """Discard unfinished episode returns for explicitly reset worlds."""
-        if self.returns is not None:
-            self.returns[env_ids] = 0
+        """Discard unfinished statistics for explicitly reset worlds."""
+        if self.running is not None:
+            self.running[env_ids] = 0
+        if self.prior is not None:
+            self.prior[env_ids] = False
 
+    def mark_prior(self, selected: torch.Tensor) -> None:
+        """Tag the next episode even when its checkpoint is at step zero."""
+        if self.prior is not None:
+            self.prior.logical_or_(selected.unsqueeze(-1))
+
+    @torch.no_grad()
     def record(self, transition: TensorDict) -> None:
         successor = transition["next"]
         groups, done = successor["reward"], successor["done"]
-        reward = (torch.cat([group.sum(-1, keepdim=True) for group in groups.values()], -1)
-                  if len(groups.keys()) else done.new_zeros((*done.shape[:-1], 0), dtype=torch.float32))
-        if self.returns is None:
-            self.returns = torch.zeros_like(reward)
-        self.returns.add_(reward)
-        completed_returns = torch.where(done, self.returns, 0)
+        metrics = successor.get("metrics", {})
+        # Pack terms in group order, then metrics and the executed step count.
+        if self.running is None:
+            self.group_names = tuple(groups.keys())
+            self.metric_names = tuple(metrics.keys())
+        terms = [(groups, "reward_active", self.group_names), (metrics, "metric_active", self.metric_names)]
+        columns = [data[name] for data, _, names in terms for name in names]
+        columns.append(torch.ones_like(done, dtype=torch.float32))
+        row = torch.cat(columns, -1)
+        if self.running is None:
+            self.running = torch.zeros_like(row)
+            if self.split_origins:
+                self.prior = torch.zeros_like(done)
+        self.running.add_(row)
+        completed = torch.where(done, self.running, 0)
         values = {
             "completed": done.sum(),
-            "reward": reward.sum(),
-            "length": torch.where(done, transition["mdp_state", "episode_step"] + 1, 0).sum(),
+            "episode": completed.sum(0),
             "terminated": (successor["terminated"] & done).sum(),
             "truncated": (successor["truncated"] & done).sum(),
         }
-        for index, (name, group) in enumerate(groups.items()):
-            values[f"return/{name}"] = completed_returns[:, index].sum()
-            values[f"terms/{name}"] = group.sum(0)
-        for name, value in successor.get("metrics", {}).items():
-            values[f"metrics/{name}"] = value.sum()
+        if self.prior is not None:
+            values["prior_count"] = (self.prior & done).sum()
+            values["prior_episode"] = torch.where(self.prior, completed, 0).sum(0)
+            self.prior.masked_fill_(done, False)
+        # Pool active samples across worlds. Always retain raw rewards for returns.
+        values["sum"] = row.sum(0)
+        if "reward_active" in successor.keys() or "metric_active" in successor.keys():
+            dense = torch.ones_like(done)
+            masks = []
+            for data, key, names in terms:
+                active = successor.get(key, {})
+                masks.extend(active.get(name, dense.expand_as(data[name])) for name in names)
+            mask = torch.cat([*masks, dense], -1)
+            values["active"] = torch.where(mask, row, 0).sum(0)
+            values["count"] = mask.sum(0)
+        else:
+            values["active"] = values["sum"].clone()
+            values["count"] = torch.full_like(values["sum"], transition.numel(), dtype=torch.long)
         for kind in ("termination", "truncation"):
             for name, flag in successor.get(f"{kind}_terms", {}).items():
                 values[f"{kind}/{name}"] = (flag & done).sum()
@@ -170,35 +209,55 @@ class EpisodeStats:
                 self.totals[name] = value
             else:
                 self.totals[name].add_(value)
-        self.returns.masked_fill_(done, 0)
+        self.running.masked_fill_(done, 0)
         self.steps += 1
         self.frames += transition.numel()
 
     def finish(self, reward_groups) -> dict[str, float | int]:
-        """Close the current window, preserving returns for unfinished worlds."""
-        totals = {name: reduce_sum(value).tolist() for name, value in self.totals.items()}
+        """Reduce sums and counts together before dividing. Keep unfinished worlds."""
+        packed = torch.cat([v.reshape(-1).double() for v in self.totals.values()])
+        reduced = reduce_sum(packed).cpu().split([v.numel() for v in self.totals.values()])
+        totals = {k: v.reshape(original.shape).tolist()
+                  for (k, original), v in zip(self.totals.items(), reduced, strict=True)}
         frames = self.frames * world_size()
         completed = int(totals["completed"])
         self.completed_episodes += completed
         metrics = {"train/episodes": self.completed_episodes,
-                   "train/episodes_in_window": completed,
-                   "train/reward_mean": totals["reward"] / frames}
+                   "train/episodes_in_window": completed}
+        labels = [("reward", f"{name}/{term}") for name in self.group_names for term in reward_groups[name].keys]
+        reward_width = len(labels)
+        labels.extend(("metric", name) for name in self.metric_names)
+        for (kind, label), value, count in zip(labels, totals["active"][:-1], totals["count"][:-1], strict=True):
+            if count:
+                metrics[f"train/{kind}_active/{label}"] = value / count
+        metrics["train/reward_mean"] = sum(totals["sum"][:reward_width]) / frames
         if completed:
-            metrics.update({"train/episode_len": totals["length"] / completed,
+            episodes = totals["episode"]
+            metrics.update({"train/episode_len": episodes[-1] / completed,
                             "train/termination_rate": totals["terminated"] / completed,
-                            "train/truncation_rate": totals["truncated"] / completed,
-                            "train/return": sum(totals[f"return/{name}"] for name in reward_groups) / completed})
-            for name in reward_groups:
-                metrics[f"train/return/{name}"] = totals[f"return/{name}"] / completed
+                            "train/truncation_rate": totals["truncated"] / completed})
+            for (kind, label), value in zip(labels, episodes[:-1], strict=True):
+                metrics[f"train/{kind}_episode/{label}"] = value / completed
+            for name, group in reward_groups.items():
+                metrics[f"train/return/{name}"] = sum(
+                    metrics[f"train/reward_episode/{name}/{term}"] for term in group.keys
+                )
+            metrics["train/return"] = sum(metrics[f"train/return/{name}"] for name in reward_groups)
             for key, value in totals.items():
                 if key.startswith(("termination/", "truncation/")):
                     metrics[f"train/{key}"] = value / completed
-        for key, value in totals.items():
-            if key.startswith("metrics/"):
-                metrics[f"train/{key}"] = value / frames
-        for name, group in reward_groups.items():
-            for term, value in zip(group.keys, totals[f"terms/{name}"], strict=True):
-                metrics[f"train/reward_terms/{name}/{term}"] = value / frames
+            if self.split_origins:
+                prior = totals["prior_episode"]
+                n = int(totals["prior_count"])
+                native = [a - b for a, b in zip(episodes, prior, strict=True)]
+                for origin, count, sums in (("native", completed - n, native), ("prior", n, prior)):
+                    prefix = f"train/episode_{origin}"
+                    metrics[f"{prefix}/episodes"] = count
+                    if count:
+                        metrics[f"{prefix}/length"] = sums[-1] / count
+                        metrics[f"{prefix}/return"] = sum(sums[:reward_width]) / count
+                        if ("metric", "success") in labels:
+                            metrics[f"{prefix}/success"] = sums[labels.index(("metric", "success"))] / count
         self.steps = self.frames = 0
         self.totals.clear()
         return metrics

@@ -201,7 +201,7 @@ class MetricCollectionTests(unittest.TestCase):
         self.assertEqual(ended["train/termination/fall"], 0)
         self.assertEqual(empty, {
             "train/episodes": 1, "train/episodes_in_window": 0, "train/reward_mean": 1.0,
-            "train/metrics/feet_contact": 2.0, "train/reward_terms/tracking/tracking": 1.0,
+            "train/metric_active/feet_contact": 2.0, "train/reward_active/tracking/tracking": 1.0,
         })
         env._observation[0] = 0
         _, third = collect_rollout(env, policy, 1, carry, totals)
@@ -220,7 +220,7 @@ class MetricCollectionTests(unittest.TestCase):
         _, stats = policy.collect(env, env.reset())
         # Every collected frame scores 2.0, and the mean is per frame, not per episode.
         self.assertEqual(stats.frames, 6)
-        self.assertAlmostEqual(stats.episode_windows[0][1]["train/metrics/feet_contact"], 2.0, places=6)
+        self.assertAlmostEqual(stats.episode_windows[0][1]["train/metric_active/feet_contact"], 2.0, places=6)
         self.assertNotIn("metrics", policy.rollout.storage["next"].keys())
 
 

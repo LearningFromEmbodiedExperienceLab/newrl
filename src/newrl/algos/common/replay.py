@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from newrl.core.env import StatefulEnvironment
 
 
-ARCHIVE_VERSION = 2
+ARCHIVE_VERSION = 3
 
 
 def rollout_row(
@@ -165,6 +165,7 @@ class ReplayBuffer:
         # Counted on device: reading it every sample would synchronize.
         self._evicted = torch.zeros((), dtype=torch.int64, device=device)
         self.ptr = self.filled = 0
+        self.checkpoint_rows: list[tuple[TensorDict, TensorDict]] = []
 
     def build(self, transition: TensorDict) -> None:
         """Allocate storage for one real transition's schema.
@@ -194,7 +195,8 @@ class ReplayBuffer:
         for field in self.compact:
             grid = template[field.keys[0]]
             rows = field.frames_per_world(self.capacity)
-            self.frames[field.group] = grid.new_empty((self.num_envs, rows, *grid.shape[1:]))
+            # Archives include unused slots, so these must also be finite.
+            self.frames[field.group] = grid.new_zeros((self.num_envs, rows, *grid.shape[1:]))
             self.frame_slot_ids[field.group] = torch.full(
                 (self.num_envs, rows), -1, dtype=torch.int64, device=self.device
             )
@@ -241,7 +243,7 @@ class ReplayBuffer:
         contradict it.
         """
         payload = torch.load(path, map_location="cpu", weights_only=True)
-        if payload.get("version") != ARCHIVE_VERSION:
+        if payload.get("version") not in (2, ARCHIVE_VERSION):
             raise ValueError("Unsupported replay archive version")
         prior = _validated_archive(payload["transitions"], f"prior replay archive {path}")
         worlds, steps = prior.batch_size
@@ -252,6 +254,12 @@ class ReplayBuffer:
         ])
         replay.storage = prior.transpose(0, 1).contiguous()
         replay.filled = steps
+        checkpoints = payload.get("checkpoints")
+        if checkpoints is not None:
+            sims, mdps = checkpoints.get("sim"), checkpoints.get("mdp")
+            if not isinstance(sims, list) or not isinstance(mdps, list) or len(sims) != steps or len(mdps) != steps:
+                raise ValueError("Checkpoint archive must contain one row per transition step")
+            replay.checkpoint_rows = list(zip(sims, mdps, strict=True))
         for group, entry in stored.items():
             frames, ids = entry["frames"], entry["ids"]
             if frames.shape[0] != worlds or ids.shape != (worlds, steps, 2):
@@ -265,6 +273,29 @@ class ReplayBuffer:
             replay.frame_ids[group] = ids.transpose(0, 1).contiguous()
             replay._epoch[group] = entry["epoch"]
         return replay
+
+    @torch.no_grad()
+    def add_checkpoint(self, sim_state: TensorDict, mdp_state: TensorDict) -> None:
+        """Record the exact decision state corresponding to the next row."""
+        if sim_state.batch_size != torch.Size([self.num_envs]) or mdp_state.batch_size != torch.Size([self.num_envs]):
+            raise ValueError("Checkpoint batch must match replay worlds")
+        if len(self.checkpoint_rows) >= self.capacity:
+            self.checkpoint_rows.pop(0)
+        self.checkpoint_rows.append((sim_state.detach().to("cpu"), mdp_state.detach().to("cpu")))
+
+    def sample_checkpoints(self, count: int, device: torch.device | str) -> tuple[TensorDict, TensorDict]:
+        """Sample independent world/time checkpoints for prior-state resets."""
+        if len(self.checkpoint_rows) != self.filled:
+            raise ValueError("This replay does not contain complete checkpoints")
+        if count < 1:
+            raise ValueError("Checkpoint sample count must be positive")
+        sims, mdps = [], []
+        for _ in range(count):
+            step = int(torch.randint(self.filled, ()).item())
+            world = int(torch.randint(self.num_envs, ()).item())
+            sims.append(self.checkpoint_rows[step][0][world])
+            mdps.append(self.checkpoint_rows[step][1][world])
+        return TensorDict.stack(sims, 0).to(device), TensorDict.stack(mdps, 0).to(device)
 
     def save(self, path: str | Path) -> dict:
         """Write the stored transitions as a rollout archive.
@@ -304,10 +335,15 @@ class ReplayBuffer:
                 "epoch": self._epoch[field.group].to("cpu"),
             }
         path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(
-            {"version": ARCHIVE_VERSION, "transitions": prior.to_dict(), "compact": compact},
-            path,
-        )
+        payload = {"version": ARCHIVE_VERSION, "transitions": prior.to_dict(), "compact": compact}
+        if self.checkpoint_rows:
+            if len(self.checkpoint_rows) != self.filled:
+                raise ValueError("Checkpoint count must match filled replay transitions")
+            payload["checkpoints"] = {
+                "sim": [sim.to("cpu") for sim, _ in self.checkpoint_rows],
+                "mdp": [mdp.to("cpu") for _, mdp in self.checkpoint_rows],
+            }
+        torch.save(payload, path)
         metadata = self._metadata(path, prior, compact)
         path.with_suffix(".json").write_text(json.dumps(metadata, indent=2) + "\n")
         return metadata
@@ -334,6 +370,7 @@ class ReplayBuffer:
             "action_dim": int(prior["action"].shape[-1]),
             "episodes_ended": int(prior["next", "done"].sum()),
             "reward_groups": sorted(rewards.keys()) if rewards is not None else [],
+            "checkpoints": bool(self.checkpoint_rows),
             "fields": fields,
             "compact": {
                 group: {
@@ -365,6 +402,11 @@ class ReplayBuffer:
             self.frame_slot_ids[group] = self.frame_slot_ids[group][indices].contiguous()
             self.frame_ids[group] = self.frame_ids[group][:, indices].contiguous()
             self._epoch[group] = self._epoch[group][indices].contiguous()
+        if self.checkpoint_rows:
+            selected = indices.cpu().tolist()
+            self.checkpoint_rows = [
+                (sim[selected], mdp[selected]) for sim, mdp in self.checkpoint_rows
+            ]
         self.num_envs = count
 
     def compute_return(self, gamma: float, collate_reward: Callable[[TensorDict], torch.Tensor]) -> None:
