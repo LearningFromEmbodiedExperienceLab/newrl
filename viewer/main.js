@@ -13,6 +13,7 @@ import { setupOffice } from "./office.js";
 import { setupCameraPreview } from "./camera-preview.js";
 import { setupRecording } from "./recording.js";
 import { setupTimeline } from "./timeline.js";
+import { connectStream } from "./stream.js";
 
 const status = document.querySelector("#status");
 const targetSelect = document.querySelector("#target");
@@ -36,16 +37,50 @@ function visibilityControl(name, checked, container = entities) {
   return {input, message};
 }
 
-async function latest(url, onHeaders) {
-  const response = await fetch(url, {cache: "no-store"});
+async function latest(url, options = {cache: "no-store"}, onHeaders) {
+  const response = await fetch(url, options);
   if (!response.ok) throw new Error(`HTTP ${response.status} for ${url}`);
-  onHeaders?.(response.headers);
   if (response.status === 204) return null;
+  onHeaders?.(response.headers);
   try {
     return await response.json();
   } catch (cause) {
     throw new Error(`Invalid JSON from ${url}: ${cause.message}`, {cause});
   }
+}
+
+// Undo the server's byte shuffle, which groups the bytes of 4-byte words by significance.
+function unshuffle(bytes, offset, length) {
+  const count = length / 4;
+  const out = new Uint8Array(length);
+  for (let lane = 0; lane < 4; lane++) {
+    const source = bytes.subarray(offset + lane * count, offset + (lane + 1) * count);
+    for (let i = 0; i < count; i++) out[4 * i + lane] = source[i];
+  }
+  return out.buffer;
+}
+
+// Geometry bundles are content-addressed, so the browser cache serves them
+// without a request when a later run uses the same meshes.
+async function loadBundle(url, onBytes) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`HTTP ${response.status} for ${url}`);
+  const parts = [];
+  let length = 0;
+  for (const reader = response.body.getReader(); ;) {
+    const {done, value} = await reader.read();
+    if (done) break;
+    parts.push(value);
+    length += value.length;
+    onBytes(value.length);
+  }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const part of parts) {
+    bytes.set(part, offset);
+    offset += part.length;
+  }
+  return bytes;
 }
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -420,33 +455,69 @@ async function main() {
 
   let manifest;
   status.textContent = "Loading scene…";
-  while (!(manifest = await latest("/scene.json"))) await delay(150);
-  const sceneTiming = performance.getEntriesByName(new URL("/scene.json", location.href).href).at(-1);
-  if (sceneTiming) {
-    document.querySelector("#scene-transfer").textContent =
-      `${(sceneTiming.encodedBodySize / 1048576).toFixed(2)} MiB / ${(sceneTiming.duration / 1000).toFixed(2)} s`;
-  }
-  if (manifest.protocol !== 12) {
+  const loading = document.querySelector("#scene-loading");
+  const progress = document.querySelector("#scene-progress");
+  const progressLabel = document.querySelector("#scene-progress-label");
+  loading.hidden = false;
+  progress.removeAttribute("value");
+  progressLabel.textContent = "Downloading scene manifest…";
+  // Revalidate the manifest: the same port can serve a different scene on another run.
+  let sceneTag;
+  while (!(manifest = await latest("/scene.json", {cache: "no-cache"}, headers => {
+    sceneTag = headers.get("ETag");
+  }))) await delay(150);
+  if (manifest.protocol !== 13) {
     throw new Error("Viewer protocol mismatch. Rebuild the viewer on the simulation host and reload.");
   }
   recordingActive = setupRecording(renderer.domElement, resize);
   const geometries = new Map();
   const textures = new Map();
-  await Promise.all(Object.entries(manifest.meshes).map(async ([name, mesh]) => {
+  const meshEntries = Object.entries(manifest.meshes);
+  const bundleSizes = new Map();
+  for (const [, mesh] of meshEntries) {
+    for (const key of ["points", "indices", "normals", "uvs"]) {
+      if (mesh[key]) bundleSizes.set(mesh.bundle, (bundleSizes.get(mesh.bundle) ?? 0) + mesh[key][1]);
+    }
+  }
+  const totalBytes = [...bundleSizes.values()].reduce((a, b) => a + b, 0);
+  let loadedBytes = 0;
+  const sceneStart = performance.now();
+  progress.value = 0;
+  const showProgress = () => {
+    progress.value = loadedBytes / Math.max(1, totalBytes);
+    progressLabel.textContent =
+      `Loading scene geometry · ${(loadedBytes / 1048576).toFixed(1)} / ${(totalBytes / 1048576).toFixed(1)} MiB`;
+  };
+  showProgress();
+  const bundles = new Map([...bundleSizes.keys()].map(url => [url, loadBundle(url, bytes => {
+    loadedBytes += bytes;
+    showProgress();
+  })]));
+  await Promise.all(meshEntries.map(async ([name, mesh]) => {
+    const bytes = await bundles.get(mesh.bundle);
+    const array = key => unshuffle(bytes, ...mesh[key]);
     const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(Uint8Array.fromBase64(mesh.points).buffer), 3));
-    geometry.setIndex(new THREE.BufferAttribute(new Uint32Array(Uint8Array.fromBase64(mesh.indices).buffer), 1));
-    if (mesh.normals) geometry.setAttribute("normal", new THREE.BufferAttribute(new Float32Array(Uint8Array.fromBase64(mesh.normals).buffer), 3));
+    geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(array("points")), 3));
+    geometry.setIndex(new THREE.BufferAttribute(new Uint32Array(array("indices")), 1));
+    if (mesh.normals) geometry.setAttribute("normal", new THREE.BufferAttribute(new Float32Array(array("normals")), 3));
     else geometry.computeVertexNormals();
     if (mesh.texture) {
       const {url, hasAlpha} = mesh.texture;
-      geometry.setAttribute("uv", new THREE.BufferAttribute(new Float32Array(Uint8Array.fromBase64(mesh.uvs).buffer), 2));
+      geometry.setAttribute("uv", new THREE.BufferAttribute(new Float32Array(array("uvs")), 2));
       if (!textures.has(url)) textures.set(url, loadTexture(mesh.texture));
       const map = await textures.get(url);
       geometry.userData.baseColor = {map, hasAlpha};
     }
     geometries.set(name, geometry);
   }));
+  const sceneBytes = ["/scene.json", ...bundleSizes.keys(), ...textures.keys()]
+    .map(url => performance.getEntriesByName(new URL(url, location.href).href).at(-1)?.transferSize ?? 0)
+    .reduce((a, b) => a + b, 0);
+  document.querySelector("#scene-transfer").textContent =
+    `${(sceneBytes / 1048576).toFixed(2)} MiB / ${((performance.now() - sceneStart) / 1000).toFixed(2)} s`;
+  progress.value = 1;
+  progressLabel.textContent = "Scene ready";
+  setTimeout(() => { loading.hidden = true; }, 700);
   const layers = new Map();
   for (const batch of Object.values(manifest.instances)) {
     for (const name of batch.layers.flat()) layers.set(name, null);
@@ -543,6 +614,9 @@ async function main() {
 
   const frames = [];
   let liveFrame;
+  let lastArrival;
+  let arrivalJitter = 0;
+  let interpolationDelay = 60;
   let lastRender = performance.now();
   let statsAt = lastRender;
   let renderCount = 0;
@@ -552,8 +626,7 @@ async function main() {
   let previousSimulationTime;
   let previousReceivedBytes = receivedBytes;
   let receivedFrames = 0;
-  let requestTimeSum = 0;
-  let requestCount = 0;
+  let maxFrameGap = 0;
   const stats = Object.fromEntries(
     ["fps", "cpu", "draws", "sim-speed", "gpu-util", "gpu-memory", "network-total", "network-rate", "frame-latency", "frame-rate", "first-frame"]
       .map(id => [id, document.getElementById(id)])
@@ -606,15 +679,22 @@ async function main() {
     }
   }
   function showFrame(frame, jump = false) {
-    for (const poses of [frame.poses, frame.ghostPoses]) {
-      for (const name in poses) {
-        if (typeof poses[name] === "string") {
-          poses[name] = new Float32Array(Uint8Array.fromBase64(poses[name]).buffer);
-        }
-      }
+    const arrival = performance.now();
+    const last = frames.at(-1);
+    if (last?.frame.id === frame.id && !jump) {
+      // A resend after showing hidden data: keep the arrival time.
+      last.frame = frame;
+      return;
     }
+    if (last && lastArrival !== undefined && frame.time > last.frame.time) {
+      // Compare arrivals with the simulated interval, which already reflects skipped frames.
+      const expected = 1000 * (frame.time - last.frame.time) / Number(speed.value);
+      arrivalJitter += (Math.abs(arrival - lastArrival - expected) - arrivalJitter) * 0.08;
+      interpolationDelay = THREE.MathUtils.clamp(expected + arrivalJitter * 2, 40, 300);
+    }
+    lastArrival = arrival;
     if (jump || (frames.length && frames.at(-1).frame.epoch !== frame.epoch)) frames.length = 0;
-    frames.push({time: performance.now(), frame});
+    frames.push({time: arrival, frame});
     if (frames.length > 16) frames.shift();
   }
   const resetSelectedButton = document.querySelector("#reset-selected");
@@ -646,6 +726,7 @@ async function main() {
     }
   });
   const timeline = manifest.timeline ? setupTimeline({
+    numWorlds: manifest.numWorlds,
     getSpeed: () => Number(speed.value),
     setPaused,
     showFrame,
@@ -711,37 +792,53 @@ async function main() {
       else togglePause();
     }
   });
-  async function poll() {
-    try {
-      const request = pauseButton.disabled ? null : pauseRequest;
-      const speedVersion = speed.disabled ? null : speedRequest;
-      const requestStart = performance.now();
-      const frame = await latest("/frame.json", headers => {
-        if (speedVersion === speedRequest) {
-          const value = String(Number(headers.get("X-Playback-Speed")));
-          if (speed.value !== value) speed.value = value;
-        }
-        if (request === pauseRequest) {
-          updatePauseButton(headers.get("X-Simulation-Paused") === "1");
-        }
-      });
-      requestTimeSum += performance.now() - requestStart;
-      requestCount++;
-      if (frame && frame.id !== liveFrame?.id) {
-        receivedFrames++;
-        if (!liveFrame) stats["first-frame"].textContent = `${(performance.now() / 1000).toFixed(2)} s`;
-        if (frame.epoch !== liveFrame?.epoch) previousSimulationTime = undefined;
-        liveFrame = frame;
-        simulationTime = frame.time;
-        if (!timeline?.isHistorical()) showFrame(frame);
+  let lastFrameAt;
+  const stream = connectStream({
+    numWorlds: manifest.numWorlds,
+    onStatus: text => { status.textContent = text; },
+    // A restarted viewer may serve another scene on the same port.
+    onReconnect: async () => {
+      // Revalidation returns the cached body when the scene is unchanged.
+      const response = await fetch("/scene.json", {cache: "no-cache"});
+      if (response.headers.get("ETag") !== sceneTag) location.reload();
+    },
+    onBytes: bytes => { receivedBytes += bytes; },
+    onState: ({paused: serverPaused, speed: serverSpeed}) => {
+      // Ignore pushed state while this client's own change is in flight.
+      if (serverPaused !== undefined && !pauseButton.disabled) updatePauseButton(serverPaused);
+      if (serverSpeed !== undefined && !speed.disabled) {
+        const value = String(Number(serverSpeed));
+        if (speed.value !== value) speed.value = value;
       }
-    } catch {
-      status.textContent = "Playback disconnected";
+    },
+    onFrame: frame => {
+      const now = performance.now();
+      receivedFrames++;
+      if (liveFrame) maxFrameGap = Math.max(maxFrameGap, now - lastFrameAt);
+      else stats["first-frame"].textContent = `${(now / 1000).toFixed(2)} s`;
+      lastFrameAt = now;
+      if (frame.epoch !== liveFrame?.epoch) previousSimulationTime = undefined;
+      liveFrame = frame;
+      simulationTime = frame.time;
+      if (!timeline?.isHistorical()) showFrame(frame);
+    },
+  });
+  // Hidden layers and markers are not streamed; terrain is static and sent once.
+  const hiddenKeys = () => {
+    const keys = [];
+    for (const [name, batch] of Object.entries(manifest.instances)) {
+      const names = batch.layers.flat();
+      if (names.includes("Ground") || names.includes("Scan mesh")) continue;
+      if (!names.some(layer => layers.get(layer)?.checked)) keys.push(`pose/${name}`);
     }
-    setTimeout(poll, 20);
-  }
-  status.textContent = "Live";
-  poll();
+    for (const {spec, input} of ghosts) if (!input.checked) keys.push(`ghost/${spec.name}`);
+    for (const {spec, input} of markers) {
+      if (!input.checked) keys.push(...["vectors", "points", "trajectory", "curves"].map(kind => `${kind}/${spec.name}`));
+    }
+    return keys;
+  };
+  stream.setHidden(hiddenKeys());
+  document.addEventListener("change", () => stream.setHidden(hiddenKeys()));
   pollGpu();
   renderer.setAnimationLoop(() => {
     const now = performance.now();
@@ -750,7 +847,7 @@ async function main() {
     let poseFrame;
     if (frames.length) {
       // Render behind the newest packet so regular jitter cannot skip poses.
-      const renderTime = now - Math.max(60, 30 / Number(speed.value));
+      const renderTime = now - Math.max(interpolationDelay, 30 / Number(speed.value));
       while (frames.length > 1 && frames[1].time <= renderTime) frames.shift();
       const start = frames[0];
       const end = frames[1] ?? start;
@@ -772,8 +869,8 @@ async function main() {
           image.material.needsUpdate = true;
         }
         if (!body.visible) continue;
-        const world = selected.world;
-        interpolatePose(body, from.cameraBodies[i][world], to.cameraBodies[i][world], alpha);
+        const index = (i * manifest.numWorlds + selected.world) * 7;
+        interpolatePose(body, from.cameraBodies, to.cameraBodies, alpha, index);
         body.position.add(worldOffset);
       }
       for (const marker of markers) {
@@ -781,13 +878,14 @@ async function main() {
         root.visible = input.checked;
         if (!root.visible) continue;
         if (spec.kind === "trajectory") {
-          const encoded = to.markerTrajectories?.[spec.name]?.[selected?.world];
-          root.visible = Boolean(encoded);
+          const entry = to.markerTrajectories[spec.name];
+          root.visible = Boolean(entry && selected);
           if (!root.visible) continue;
           root.position.fromArray(selected.offset);
-          if (marker.trajectory !== encoded) {
-            marker.trajectory = encoded;
-            const points = new Float32Array(Uint8Array.fromBase64(encoded).buffer);
+          if (marker.trajectory !== entry || marker.drawnWorld !== selected.world) {
+            marker.trajectory = entry;
+            marker.drawnWorld = selected.world;
+            const points = entry.world(selected.world);
             const segments = marker.line.geometry.attributes.instanceStart.data;
             const count = points.length / 3 - 1;
             for (let i = 0; i < count; i++) segments.array.set(points.subarray(3 * i, 3 * i + 6), 6 * i);
@@ -798,24 +896,26 @@ async function main() {
           continue;
         }
         if (spec.kind === "bezier") {
-          const entry = to.markerCurves?.[spec.name];
-          const encoded = entry?.worlds[selected?.world];
-          root.visible = Boolean(encoded);
+          const entry = to.markerCurves[spec.name];
+          const controls = selected && entry?.world(selected.world);
+          root.visible = Boolean(controls?.length);
           if (!root.visible) continue;
           root.position.fromArray(selected.offset);
-          if (marker.drawn !== encoded) {
-            marker.drawn = encoded;
-            drawCurves(marker, entry.degree, new Float32Array(Uint8Array.fromBase64(encoded).buffer));
+          if (marker.drawn !== entry || marker.drawnWorld !== selected.world) {
+            marker.drawn = entry;
+            marker.drawnWorld = selected.world;
+            drawCurves(marker, entry.degree, controls);
           }
           root.visible = marker.curves.geometry.instanceCount > 0;
           continue;
         }
         if (spec.kind === "points") {
-          const positions = to.markerPoints[spec.name]?.[selected?.world];
-          root.visible = Boolean(positions?.length);
+          const positions = selected && to.markerPoints[spec.name]?.world(selected.world);
+          const count = (positions?.length ?? 0) / 3;
+          root.visible = count > 0;
           if (!root.visible) continue;
           root.position.fromArray(selected.offset);
-          if (!marker.points || marker.points.instanceMatrix.count < positions.length) {
+          if (!marker.points || marker.points.instanceMatrix.count < count) {
             marker.points?.removeFromParent();
             marker.points?.dispose();
             marker.points?.geometry.dispose();
@@ -823,23 +923,28 @@ async function main() {
             marker.points = new THREE.InstancedMesh(
               new THREE.SphereGeometry(spec.size, 8, 6),
               new THREE.MeshBasicMaterial({color: spec.color}),
-              positions.length
+              count
             );
             marker.points.frustumCulled = false;
             root.add(marker.points);
           }
           const matrix = new THREE.Matrix4();
-          positions.forEach((point, i) => {
-            matrix.makeTranslation(...point);
+          for (let i = 0; i < count; i++) {
+            matrix.makeTranslation(positions[3 * i], positions[3 * i + 1], positions[3 * i + 2]);
             marker.points.setMatrixAt(i, matrix);
-          });
-          marker.points.count = positions.length;
+          }
+          marker.points.count = count;
           marker.points.instanceMatrix.needsUpdate = true;
           continue;
         }
         if (marker.meter || Object.hasOwn(to.markerVectors, spec.name)) {
-          const next = to.markerVectors[spec.name]?.[selected?.world];
-          const previous = from.markerVectors[spec.name]?.[selected?.world] ?? next;
+          const slice = values => {
+            if (!values || !selected) return undefined;
+            const width = values.length / manifest.numWorlds;
+            return values.subarray(selected.world * width, (selected.world + 1) * width);
+          };
+          const next = slice(to.markerVectors[spec.name]);
+          const previous = slice(from.markerVectors[spec.name]) ?? next;
           if (!next) {
             marker.meter?.(0);
             root.visible = false;
@@ -874,9 +979,9 @@ async function main() {
         const next = Object.hasOwn(to.markerPoses, spec.name) ? to.markerPoses[spec.name] : spec.pose;
         interpolatePose(geometry, previous, next, alpha);
       }
-      if (to.targets[target]) {
-        followTarget.fromArray(from.targets[target]);
-        position.fromArray(to.targets[target]);
+      if (selected && 3 * target < to.targets.length) {
+        followTarget.fromArray(from.targets, 3 * target);
+        position.fromArray(to.targets, 3 * target);
         followTarget.lerp(position, followTarget.distanceToSquared(position) > 1 ? 1 : alpha);
         if (follow.checked) {
           delta.subVectors(followTarget, orbit.target).multiplyScalar(1 - Math.exp(-12 * dt));
@@ -929,10 +1034,10 @@ async function main() {
     if (elapsed >= 1000) {
       stats["network-total"].textContent = `${(receivedBytes / 1048576).toFixed(2)} MiB`;
       stats["network-rate"].textContent = `${((receivedBytes - previousReceivedBytes) * 1000 / elapsed / 1024).toFixed(1)} KiB/s`;
-      stats["frame-latency"].textContent = requestCount ? `${(requestTimeSum / requestCount).toFixed(1)} ms` : "—";
+      stats["frame-latency"].textContent = receivedFrames > 1 ? `${maxFrameGap.toFixed(0)} ms` : "—";
       stats["frame-rate"].textContent = (1000 * receivedFrames / elapsed).toFixed(1);
       previousReceivedBytes = receivedBytes;
-      receivedFrames = requestCount = requestTimeSum = 0;
+      receivedFrames = maxFrameGap = 0;
       stats.fps.textContent = (1000 * renderCount / elapsed).toFixed(1);
       stats.cpu.textContent = `${(cpuMs / renderCount).toFixed(1)} ms`;
       stats.draws.textContent = (drawCount / renderCount).toFixed(0);

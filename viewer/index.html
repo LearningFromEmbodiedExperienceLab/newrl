@@ -53,9 +53,9 @@
 <dt>Draw calls / frame</dt><dd id="draws">—</dd>
 <dt>Initial scene transfer</dt><dd id="scene-transfer">—</dd>
 <dt>Time to first frame</dt><dd id="first-frame">—</dd>
-<dt>HTTP received</dt><dd id="network-total">—</dd>
+<dt>Received</dt><dd id="network-total">—</dd>
 <dt>Receive rate</dt><dd id="network-rate">—</dd>
-<dt>Frame request time</dt><dd id="frame-latency">—</dd>
+<dt>Longest frame gap</dt><dd id="frame-latency">—</dd>
 <dt>Received frames / s</dt><dd id="frame-rate">—</dd>
 <dt>Simulation speed</dt><dd id="sim-speed">—</dd>
 <dt>Host GPU utilization</dt><dd id="gpu-util">—</dd>
@@ -67,6 +67,11 @@
 <span id="record-status" role="status"></span>
 </div>
 <div id="status" role="status">Connecting…</div>
+<div id="scene-loading" hidden>
+<label for="scene-progress">Scene loading</label>
+<progress id="scene-progress" max="1"></progress>
+<span id="scene-progress-label">Connecting…</span>
+</div>
 </div>
 <details id="camera-preview" hidden>
 <summary><i data-lucide="camera" aria-hidden="true"></i> Camera preview</summary>

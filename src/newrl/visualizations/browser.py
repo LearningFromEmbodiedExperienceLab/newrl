@@ -6,12 +6,16 @@ import hashlib
 import json
 import re
 import shutil
-from dataclasses import asdict, replace
+import socket
+import struct
+from collections import deque
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
+from functools import cached_property
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from subprocess import SubprocessError, run
-from threading import Event, Lock, Thread
+from threading import Condition, Event, Lock, Thread
 from time import monotonic, sleep
 from typing import override, TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -32,8 +36,171 @@ if TYPE_CHECKING:
     from torch import Tensor
 
 
-def _pack(values, dtype):
-    return base64.b64encode(np.ascontiguousarray(values, dtype=dtype)).decode("ascii")
+PROTOCOL = 13
+FRAME_MAGIC = b"NRF2"
+# Unacknowledged live-frame bytes and frames per client. Over a slow link or a
+# busy browser these bound the stale data queued in TCP and SSH buffers; the
+# client then skips to the newest frame instead of replaying a backlog. Twelve
+# frames sustain 50 Hz up to a 240 ms round trip.
+STREAM_BUDGET = 256 * 1024
+STREAM_FRAMES = 12
+# Meshes at least this large get their own cacheable geometry bundle so a
+# change elsewhere in the scene does not invalidate them.
+LARGE_MESH_BYTES = 1 << 20
+_WEBSOCKET_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def _raw(values, dtype):
+    return np.ascontiguousarray(values, dtype=dtype).tobytes()
+
+
+def _ragged(keep, values):
+    """Pack per-world uint32 counts of kept rows, then the kept rows as float32 in world order."""
+    return _raw(keep.sum(axis=1), "<u4") + _raw(values[keep], "<f4")
+
+
+def _shuffle(raw: bytes) -> bytes:
+    """Group the bytes of 4-byte words by significance so gzip finds their redundancy."""
+    return np.frombuffer(raw, np.uint8).reshape(-1, 4).T.tobytes()
+
+
+def _quat_multiply(a, b):
+    ax, ay, az, aw = np.moveaxis(a, -1, 0)
+    bx, by, bz, bw = np.moveaxis(b, -1, 0)
+    return np.stack((
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ), axis=-1)
+
+
+def _quat_rotate(q, v):
+    u, w = q[..., :3], q[..., 3:]
+    t = 2.0 * np.cross(u, v)
+    return v + w * t + np.cross(u, t)
+
+
+def _transform_multiply(a, b):
+    """Compose ``[px, py, pz, qx, qy, qz, qw]`` transforms like ``wp.transform_multiply``."""
+    return np.concatenate(
+        (a[..., :3] + _quat_rotate(a[..., 3:], b[..., :3]), _quat_multiply(a[..., 3:], b[..., 3:])),
+        axis=-1,
+    )
+
+
+class _Asset:
+    """Immutable response body, gzip-compressed once on first use."""
+
+    def __init__(self, raw: bytes, level: int = 6):
+        self.raw = raw
+        self.level = level
+        self._lock = Lock()
+
+    @cached_property
+    def etag(self) -> str:
+        return '"' + hashlib.sha256(self.raw).hexdigest()[:32] + '"'
+
+    @property
+    def compressed(self) -> bytes:
+        with self._lock:
+            return self._compressed
+
+    @cached_property
+    def _compressed(self) -> bytes:
+        return gzip.compress(self.raw, compresslevel=self.level)
+
+
+@dataclass(frozen=True)
+class _Frame:
+    """A published snapshot. Chunks are immutable and versioned by the frame that last changed them."""
+
+    id: int
+    meta: dict
+    chunks: dict[str, bytes]
+    versions: dict[str, int]
+
+    def encode(self, meta: dict, keys) -> bytes:
+        """Encode ``keys`` as little-endian arrays after a JSON header padded to 4-byte alignment."""
+        layout = {}
+        payload = []
+        offset = 0
+        for key in keys:
+            raw = self.chunks[key]
+            layout[key] = (offset, len(raw))
+            payload.append(raw)
+            offset += len(raw)
+        header = json.dumps({**self.meta, **meta, "chunks": layout}, separators=(",", ":")).encode()
+        header += b" " * (-len(header) % 4)
+        return FRAME_MAGIC + struct.pack("<I", len(header)) + header + b"".join(payload)
+
+    def keyframe(self) -> bytes:
+        return self.encode({}, self.chunks)
+
+
+@dataclass
+class _StreamClient:
+    """Per-connection delivery state guarded by the viewer's frame condition."""
+
+    sent: dict[str, int] = field(default_factory=dict)
+    hidden: frozenset[str] = frozenset()
+    inflight: deque = field(default_factory=deque)
+    inflight_bytes: int = 0
+    frame_sent: int | None = None
+    state_sent: dict | None = None
+    resend: bool = False
+    closed: bool = False
+
+    def deliverable(self, frame: _Frame | None) -> bool:
+        return frame is not None and (self.resend or frame.id != self.frame_sent) and (
+            not self.inflight
+            or (self.inflight_bytes < STREAM_BUDGET and len(self.inflight) < STREAM_FRAMES)
+        )
+
+    def acknowledge(self, frame_id: int) -> None:
+        while self.inflight and self.inflight[0][0] <= frame_id:
+            self.inflight_bytes -= self.inflight.popleft()[1]
+
+    def hide(self, keys: frozenset[str]) -> None:
+        for key in self.hidden - keys:
+            # Shown again: send its current value even if it has not changed.
+            self.sent.pop(key, None)
+            self.resend = True
+        self.hidden = keys
+
+
+def _websocket_send(stream, payload: bytes, opcode: int = 2) -> None:
+    size = len(payload)
+    if size < 126:
+        header = struct.pack("!BB", 0x80 | opcode, size)
+    elif size < 1 << 16:
+        header = struct.pack("!BBH", 0x80 | opcode, 126, size)
+    else:
+        header = struct.pack("!BBQ", 0x80 | opcode, 127, size)
+    stream.write(header + payload)
+    stream.flush()
+
+
+def _websocket_receive(stream, limit: int = 1 << 20):
+    """Return ``(opcode, payload)`` for one masked client frame, or ``None`` at end of stream."""
+    head = stream.read(2)
+    if len(head) < 2:
+        return None
+    opcode, size = head[0] & 0x0F, head[1] & 0x7F
+    if not head[1] & 0x80 or not head[0] & 0x80:
+        raise ValueError("Clients must send masked, unfragmented WebSocket frames")
+    if size == 126:
+        size = struct.unpack("!H", stream.read(2))[0]
+    elif size == 127:
+        size = struct.unpack("!Q", stream.read(8))[0]
+    if size > limit:
+        raise ValueError("WebSocket message is too large")
+    mask = stream.read(4)
+    data = stream.read(size)
+    if len(mask) < 4 or len(data) < size:
+        return None
+    unmasked = (np.frombuffer(data, np.uint8) ^ np.resize(np.frombuffer(mask, np.uint8), size)).tobytes()
+    return opcode, unmasked
 
 
 class ViewportRecordings:
@@ -100,22 +267,24 @@ class BrowserViewer(newton.viewer.ViewerNull):
                 "Build the browser viewer with npm --prefix viewer ci and npm --prefix viewer run build"
             )
         protocol = assets / "protocol.txt"
-        if not protocol.is_file() or protocol.read_text().strip() != "12":
+        if not protocol.is_file() or protocol.read_text().strip() != str(PROTOCOL):
             raise RuntimeError(
                 "Browser viewer assets are out of date. "
                 "Run npm --prefix viewer run build in the NewRL checkout."
             )
         super().__init__()
-        self.meshes = {}
-        self._textures: dict[str, tuple[bytes, bytes]] = {}
+        self.meshes: dict[str, dict] = {}
+        # Content-addressed mesh bundles and textures, cached by the browser across sessions.
+        self._assets: dict[str, _Asset] = {}
         self.instances = {}
-        self.poses = {}
-        self.manifest = None
-        self.manifest_gzip = None
-        self.frame = None
+        self.poses: dict[str, bytes] = {}
+        self.manifest: _Asset | None = None
+        self._frame: _Frame | None = None
+        self._dynamic_poses = None
         self.frame_id = 0
         self.frame_epoch = 0
-        self.speed = 1.0
+        self._frame_condition = Condition()
+        self._speed = 1.0
         self._deadline = 0.0
         self._last_frame_time = None
         self._paused = Event()
@@ -205,11 +374,20 @@ class BrowserViewer(newton.viewer.ViewerNull):
         viewer = self
 
         class Handler(BaseHTTPRequestHandler):
+            # Keep the SSH-forwarded TCP connection alive so asset and control
+            # requests reuse connections instead of paying a handshake each.
+            protocol_version = "HTTP/1.1"
+
+            def _same_origin(self):
+                """Accept only pages served by this viewer, under any forwarded loopback port."""
+                host = self.headers.get("Host", "")
+                hostname = host.rsplit(":", 1)[0] if not host.endswith("]") else host
+                return hostname in ("127.0.0.1", "localhost", "[::1]") and (
+                    self.headers.get("Origin") == f"http://{host}"
+                )
+
             def do_POST(self):
-                port = self.server.server_port
-                if self.headers.get("Origin") not in (
-                    f"http://127.0.0.1:{port}", f"http://localhost:{port}",
-                ):
+                if not self._same_origin():
                     self.send_error(403)
                     return
                 parts = urlsplit(self.path).path.strip("/").split("/")
@@ -276,20 +454,25 @@ class BrowserViewer(newton.viewer.ViewerNull):
                 return viewer.recordings.update(recording_id, action, chunk)
 
             def do_GET(self):
-                route = urlsplit(self.path).path
-                if route.startswith("/textures/"):
-                    texture = viewer._textures.get(route)
-                    if texture is None:
-                        self.send_error(404, "Texture unavailable")
-                        return
-                    raw, compressed = texture
-                    headers = {}
-                    if self._accepts_gzip():
-                        headers["Content-Encoding"] = "gzip"
-                    self._send_payload(
-                        compressed if headers else raw,
-                        content_type="application/octet-stream", headers=headers,
-                    )
+                request = urlsplit(self.path)
+                route = request.path
+                if route == "/stream":
+                    self._stream()
+                    return
+                if route in viewer._assets:
+                    # Content-addressed: the URL changes whenever the bytes do.
+                    self._send_asset(viewer._assets[route], "public, max-age=31536000, immutable")
+                    return
+                if route == "/scene.json":
+                    with viewer._frame_condition:
+                        viewer._frame_condition.wait_for(
+                            lambda: viewer.manifest is not None or not viewer.running, timeout=1.0
+                        )
+                    if viewer.manifest is None:
+                        self._send_payload(None)
+                    else:
+                        # Revalidate: the same port can serve another scene on a later run.
+                        self._send_asset(viewer.manifest, "no-cache", "application/json")
                     return
                 if route.startswith("/camera/"):
                     try:
@@ -327,24 +510,12 @@ class BrowserViewer(newton.viewer.ViewerNull):
                     except (ValueError, KeyError):
                         self.send_error(404, "Timeline frame is no longer available")
                         return
-                    self._send_payload(frame.poses, headers={
+                    self._send_payload(frame.poses, content_type="application/octet-stream", headers={
                         "X-Timeline-Branchable": str(int(frame.checkpoint is not None)),
                     })
                     return
-                if route in ("/scene.json", "/frame.json", "/gpu.json"):
-                    payload = {
-                        "/scene.json": viewer.manifest,
-                        "/frame.json": viewer.frame,
-                        "/gpu.json": viewer.gpu_stats,
-                    }[route]
-                    headers = {
-                        "X-Simulation-Paused": str(int(viewer.is_paused())),
-                        "X-Playback-Speed": str(viewer.speed),
-                    } if route == "/frame.json" else {}
-                    if route == "/scene.json" and payload is not None and self._accepts_gzip():
-                        payload = viewer.manifest_gzip
-                        headers["Content-Encoding"] = "gzip"
-                    self._send_payload(payload, headers=headers)
+                if route == "/gpu.json":
+                    self._send_payload(viewer.gpu_stats)
                     return
                 path = viewer.cloud_paths.get(route)
                 if route == "/":
@@ -382,6 +553,120 @@ class BrowserViewer(newton.viewer.ViewerNull):
                     self.end_headers()
                     shutil.copyfileobj(stream, self.wfile)
 
+            def _send_asset(self, asset, cache_control, content_type="application/octet-stream"):
+                if self.headers.get("If-None-Match") == asset.etag:
+                    self.send_response(304)
+                    self.send_header("ETag", asset.etag)
+                    self.send_header("Cache-Control", cache_control)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                use_gzip = self._accepts_gzip()
+                self._send_payload(
+                    asset.compressed if use_gzip else asset.raw, content_type=content_type,
+                    headers={
+                        "Cache-Control": cache_control, "ETag": asset.etag,
+                        **({"Content-Encoding": "gzip"} if use_gzip else {}),
+                    },
+                )
+
+            def _stream(self):
+                """Push live frames over a WebSocket with acknowledgement-based flow control.
+
+                Each client receives only the chunks that changed since it last
+                received them and that it has not hidden. A frame is sent only
+                while the unacknowledged bytes and frames stay within
+                ``STREAM_BUDGET`` and ``STREAM_FRAMES``, so a slow link or client
+                skips intermediate frames instead of queueing them.
+                """
+                key = self.headers.get("Sec-WebSocket-Key")
+                if (
+                    not self._same_origin() or key is None
+                    or self.headers.get("Upgrade", "").lower() != "websocket"
+                ):
+                    self.send_error(400, "Expected a same-origin WebSocket upgrade")
+                    return
+                accept = base64.b64encode(hashlib.sha1(key.encode() + _WEBSOCKET_GUID).digest()).decode()
+                self.send_response(101)
+                self.send_header("Upgrade", "websocket")
+                self.send_header("Connection", "Upgrade")
+                self.send_header("Sec-WebSocket-Accept", accept)
+                self.end_headers()
+                self.wfile.flush()
+                self.close_connection = True
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                client = _StreamClient()
+                condition = viewer._frame_condition
+
+                def receive():
+                    try:
+                        while (message := _websocket_receive(self.rfile)) is not None:
+                            opcode, data = message
+                            if opcode == 8:
+                                break
+                            if opcode != 1:
+                                continue
+                            payload = json.loads(data)
+                            with condition:
+                                if "ack" in payload:
+                                    client.acknowledge(int(payload["ack"]))
+                                if "hidden" in payload:
+                                    client.hide(frozenset(map(str, payload["hidden"])))
+                                condition.notify_all()
+                    except (OSError, ValueError):
+                        pass
+                    finally:
+                        with condition:
+                            client.closed = True
+                            condition.notify_all()
+
+                reader = Thread(target=receive, daemon=True)
+                reader.start()
+
+                def wanted():
+                    return (
+                        client.closed or not viewer.running or client.deliverable(viewer._frame)
+                        or viewer._playback_state() != client.state_sent
+                    )
+
+                try:
+                    while True:
+                        with condition:
+                            condition.wait_for(wanted, timeout=5.0)
+                            if client.closed or not viewer.running:
+                                break
+                            frame = viewer._frame
+                            state = viewer._playback_state()
+                            if client.deliverable(frame):
+                                keys = [
+                                    key for key, version in frame.versions.items()
+                                    if key not in client.hidden and client.sent.get(key, -1) < version
+                                ]
+                                message = frame.encode(state, keys)
+                                client.sent.update((key, frame.versions[key]) for key in keys)
+                                client.inflight.append((frame.id, len(message)))
+                                client.inflight_bytes += len(message)
+                                client.resend = False
+                                client.frame_sent = frame.id
+                            elif state != client.state_sent:
+                                header = json.dumps(state).encode()
+                                header += b" " * (-len(header) % 4)
+                                message = FRAME_MAGIC + struct.pack("<I", len(header)) + header
+                            else:
+                                continue
+                            client.state_sent = state
+                        _websocket_send(self.wfile, message)
+                except OSError:
+                    pass
+                finally:
+                    with condition:
+                        client.closed = True
+                    try:
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    reader.join(timeout=1.0)
+
             def _accepts_gzip(self):
                 for item in self.headers.get("Accept-Encoding", "").split(","):
                     encoding, *parameters = item.strip().lower().split(";")
@@ -393,12 +678,13 @@ class BrowserViewer(newton.viewer.ViewerNull):
                 return False
 
             def _send_payload(self, payload, *, content_type="application/json", headers=()):
+                headers = dict(headers)
                 self.send_response(200 if payload is not None else 204)
-                self.send_header("Cache-Control", "no-store")
+                self.send_header("Cache-Control", headers.pop("Cache-Control", "no-store"))
                 self.send_header("Vary", "Accept-Encoding")
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(payload or b"")))
-                for name, value in dict(headers).items():
+                for name, value in headers.items():
                     self.send_header(name, value)
                 self.end_headers()
                 if payload is not None:
@@ -462,11 +748,10 @@ class BrowserViewer(newton.viewer.ViewerNull):
             return
         name = "terrain_scan_mesh"
         self.meshes[name] = {
-            "points": _pack(np.asarray(mesh.vertices, dtype=np.float32).reshape(-1, 3), "<f4"),
-            "indices": _pack(np.asarray(mesh.indices, dtype=np.uint32).ravel(), "<u4"),
-            "normals": None,
+            "points": _raw(np.asarray(mesh.vertices).reshape(-1, 3), "<f4"),
+            "indices": _raw(np.asarray(mesh.indices).ravel(), "<u4"),
         }
-        self.poses[name] = _pack([[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]], "<f4")
+        self.poses[name] = _raw([[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]], "<f4")
         self.instances[name] = {
             "mesh": name,
             "count": 1,
@@ -500,7 +785,8 @@ class BrowserViewer(newton.viewer.ViewerNull):
         if poses.shape != (self.num_worlds, len(slots), 7):
             raise ValueError("Ghost poses require shape [num_worlds, num_bodies, 7]")
         values = poses.detach().cpu().numpy()
-        self._ghost_poses[name] = _pack(values, "<f4") if np.isfinite(values).all() else None
+        # An empty chunk hides the ghost until its poses are finite again.
+        self._ghost_poses[name] = _raw(values, "<f4") if np.isfinite(values).all() else b""
 
     def _ghost_manifest(self):
         specs = []
@@ -543,9 +829,9 @@ class BrowserViewer(newton.viewer.ViewerNull):
         if vectors.shape != (self.num_worlds, width):
             raise ValueError(f"Marker vectors require shape [num_worlds, {width}]")
         values = vectors.detach().cpu().numpy()
-        self._marker_vectors[name] = np.where(
-            np.isfinite(values).all(axis=1, keepdims=True), values, 0
-        ).tolist()
+        self._marker_vectors[name] = _raw(
+            np.where(np.isfinite(values).all(axis=1, keepdims=True), values, 0), "<f4"
+        )
 
     def set_marker_points(self, name: str, positions: "Tensor", valid: "Tensor") -> None:
         """Supply world-space point positions and a validity mask for each world."""
@@ -558,16 +844,15 @@ class BrowserViewer(newton.viewer.ViewerNull):
             raise ValueError("Marker validity requires shape [num_worlds, num_points]")
         values = positions.detach().cpu().numpy()
         mask = valid.detach().cpu().numpy().astype(bool) & np.isfinite(values).all(axis=-1)
-        self._marker_points[name] = [
-            points[keep].tolist() for points, keep in zip(values, mask, strict=True)
-        ]
+        self._marker_points[name] = _ragged(mask, values)
 
     def set_marker_trajectory(self, name: str, positions: "Tensor", counts: "Tensor") -> None:
         """Supply each world's trajectory: the first ``counts`` rows of ``positions``, oldest first.
 
         ``positions`` is ``[num_worlds, length, 3]`` in world coordinates. Each
-        world's points travel as packed float32, so the frame size grows with
-        the points actually kept rather than with the marker's capacity.
+        world's kept points travel as packed float32 after a per-world count, so
+        the frame size grows with the points actually kept rather than with the
+        marker's capacity.
         """
         marker = self._markers[name]
         if marker.kind != "trajectory":
@@ -575,17 +860,16 @@ class BrowserViewer(newton.viewer.ViewerNull):
         if positions.shape != (self.num_worlds, marker.length, 3) or counts.shape != (self.num_worlds,):
             raise ValueError("Trajectories require positions [num_worlds, length, 3] and counts [num_worlds]")
         values = positions.detach().cpu().numpy()
-        self._marker_trajectories[name] = [
-            _pack(points[:count], np.float32)
-            for points, count in zip(values, counts.tolist(), strict=True)
-        ]
+        kept = np.arange(marker.length) < counts.detach().cpu().numpy()[:, None]
+        self._marker_trajectories[name] = _ragged(kept, values)
 
     def set_marker_curves(self, name: str, control_points: "Tensor", valid: "Tensor") -> None:
         """Supply each world's Bézier curves as world-space control points.
 
         ``control_points`` is ``[num_worlds, curves, degree + 1, 3]`` and
         ``valid`` ``[num_worlds, curves]``. Only the valid curves travel, as
-        packed float32 control points; the client evaluates them.
+        the degree, per-world curve counts and packed float32 control points;
+        the client evaluates them.
         """
         marker = self._markers[name]
         if marker.kind != "bezier":
@@ -600,10 +884,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
             )
         values = control_points.detach().cpu().numpy()
         keep = valid.detach().cpu().numpy().astype(bool) & np.isfinite(values).all(axis=(-2, -1))
-        self._marker_curves[name] = {
-            "degree": int(values.shape[2]) - 1,
-            "worlds": [_pack(curves[mask], np.float32) for curves, mask in zip(values, keep, strict=True)],
-        }
+        self._marker_curves[name] = _raw([values.shape[2] - 1], "<u4") + _ragged(keep, values)
 
     def _should_show_shape(self, flags, is_static, geo_type=None, *, layer=None):
         # Publish collision poses for client-side visibility without enabling
@@ -633,10 +914,11 @@ class BrowserViewer(newton.viewer.ViewerNull):
     @override
     def log_mesh(self, name, points, indices, normals=None, uvs=None, *, texture=None, **kwargs):
         mesh = {
-            "points": _pack(points.numpy(), "<f4"),
-            "indices": _pack(indices.numpy(), "<u4"),
-            "normals": _pack(normals.numpy(), "<f4") if normals is not None else None,
+            "points": _raw(points.numpy(), "<f4"),
+            "indices": _raw(indices.numpy(), "<u4"),
         }
+        if normals is not None:
+            mesh["normals"] = _raw(normals.numpy(), "<f4")
         if texture is not None and uvs is not None and len(uvs) == len(points):
             image = prepare_viewer_texture(texture)
             if image is not None:
@@ -649,9 +931,9 @@ class BrowserViewer(newton.viewer.ViewerNull):
                 digest = hashlib.sha256(f"{width}x{height}:".encode())
                 digest.update(rgba)
                 url = f"/textures/{digest.hexdigest()}.rgba"
-                if url not in self._textures:
-                    self._textures[url] = (rgba, gzip.compress(rgba, compresslevel=1))
-                mesh["uvs"] = _pack(uvs.numpy(), "<f4")
+                if url not in self._assets:
+                    self._assets[url] = _Asset(rgba, level=1)
+                mesh["uvs"] = _raw(uvs.numpy(), "<f4")
                 mesh["texture"] = {
                     "width": width,
                     "height": height,
@@ -674,7 +956,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
     ):
         if hidden or xforms is None:
             return
-        self.poses[name] = _pack(xforms.numpy(), "<f4")
+        self.poses[name] = _raw(xforms.numpy(), "<f4")
         if self.manifest is None:
             batch = self._batches_by_name.get(name)
             self.instances[name] = {
@@ -695,8 +977,12 @@ class BrowserViewer(newton.viewer.ViewerNull):
     def log_state(self, state):
         if self.time == self._last_frame_time:
             return
-        super().log_state(state)
+        if self.manifest is None:
+            # Newton's per-batch path also records meshes, colors and scales once.
+            super().log_state(state)
         body_poses = state.body_q.numpy()
+        if self.manifest is not None:
+            self._update_dynamic_poses(body_poses)
         self.body_positions = body_poses[[body for _, _, body in self.targets], :3]
         self.camera_body_poses = body_poses[self._camera_bodies]
         self._marker_bodies = {
@@ -704,6 +990,51 @@ class BrowserViewer(newton.viewer.ViewerNull):
             for marker in self._markers.values()
             if marker.body is not None
         }
+
+    def _prepare_dynamic_poses(self):
+        """Gather every published batch with a body-attached shape into one pose update.
+
+        Newton's viewer launches a kernel and copies each batch to the host
+        separately, which costs a device synchronization per batch. Static
+        batches keep their published poses; the rest are recomputed on the host
+        from one ``body_q`` copy.
+        """
+        names, xforms, parents, worlds, sizes = [], [], [], [], []
+        for name in self.poses:
+            batch = self._batches_by_name.get(name)
+            if batch is None:
+                continue
+            batch_parents = batch.parents.numpy()
+            if (batch_parents < 0).all():
+                continue
+            names.append(name)
+            xforms.append(batch.xforms.numpy())
+            parents.append(batch_parents)
+            worlds.append(batch.worlds.numpy())
+            sizes.append(len(batch_parents))
+        if not names:
+            return
+        parents = np.concatenate(parents)
+        worlds = np.concatenate(worlds)
+        offsets = np.zeros((len(worlds), 3), dtype=np.float32)
+        shifted = (worlds >= 0) & (worlds < len(self._offsets))
+        offsets[shifted] = self._offsets[worlds[shifted]]
+        self._dynamic_poses = (
+            names, np.cumsum(sizes)[:-1], np.concatenate(xforms), parents, offsets,
+            np.asarray(self.layer.xform, dtype=np.float32),
+        )
+
+    def _update_dynamic_poses(self, body_poses):
+        if self._dynamic_poses is None:
+            return
+        names, splits, xforms, parents, offsets, layer = self._dynamic_poses
+        attached = parents >= 0
+        poses = xforms.copy()
+        poses[attached] = _transform_multiply(body_poses[parents[attached]], xforms[attached])
+        poses[:, :3] += offsets
+        poses = _transform_multiply(layer, poses)
+        for name, values in zip(names, np.split(poses, splits), strict=True):
+            self.poses[name] = _raw(values, "<f4")
 
     @override
     def begin_frame(self, time, *, jump=False):
@@ -726,72 +1057,135 @@ class BrowserViewer(newton.viewer.ViewerNull):
         else:
             self._deadline += (self.time - self._last_frame_time) / self.speed
         self._last_frame_time = self.time
-        offsets = self.world_offsets.numpy() if self.manifest is None else self._offsets
-        self._offsets = offsets
         if self.manifest is None:
-            manifest = json.dumps(
-                {
-                    "protocol": 12,
-                    "office": asdict(self._office) if self._office else None,
-                    "meshes": self.meshes,
-                    "instances": self.instances,
-                    "clouds": self.clouds,
-                    "cameras": self.cameras,
-                    "ghosts": self._ghost_manifest(),
-                    "markers": [
-                        {
-                            **asdict(marker),
-                            "offset": offsets[self._body_world[marker.body]].tolist()
-                            if marker.body is not None and self._body_world[marker.body] >= 0
-                            else [0, 0, 0],
-                        }
-                        for marker in self._markers.values()
-                    ],
-                    "timeline": self.timeline is not None,
-                    "targets": [
-                        {
-                            "world": world,
-                            "name": name,
-                            "offset": offsets[world].tolist(),
-                        }
-                        for world, name, _ in self.targets
-                    ],
-                },
-                separators=(",", ":"),
-            ).encode()
-            self.manifest_gzip = gzip.compress(manifest, compresslevel=1)
-            self.manifest = manifest
-        targets = [
-            position + offsets[world]
-            for position, (world, _, _) in zip(
-                self.body_positions, self.targets, strict=True
+            self._offsets = self.world_offsets.numpy()
+            self._publish_manifest()
+            self._prepare_dynamic_poses()
+        offsets = self._offsets
+        targets = self.body_positions + offsets[[world for world, _, _ in self.targets]]
+        chunks = {f"pose/{name}": raw for name, raw in self.poses.items()}
+        chunks.update((f"ghost/{name}", raw) for name, raw in self._ghost_poses.items())
+        chunks["cameraBodies"] = _raw(self.camera_body_poses, "<f4")
+        chunks["targets"] = _raw(targets, "<f4")
+        chunks.update((f"vectors/{name}", raw) for name, raw in self._marker_vectors.items())
+        chunks.update((f"points/{name}", raw) for name, raw in self._marker_points.items())
+        chunks.update((f"trajectory/{name}", raw) for name, raw in self._marker_trajectories.items())
+        chunks.update((f"curves/{name}", raw) for name, raw in self._marker_curves.items())
+        frame_id = self.frame_id + 1
+        previous = self._frame
+        versions = {
+            key: previous.versions[key]
+            if previous is not None and key in previous.chunks and (
+                previous.chunks[key] is raw or previous.chunks[key] == raw
             )
-        ]
-        self.frame_id += 1
-        self.frame = json.dumps(
-            {
-                "id": self.frame_id,
-                "epoch": self.frame_epoch,
-                "time": self.time,
-                "poses": self.poses,
-                "targets": [position.tolist() for position in targets],
-                "cameraBodies": self.camera_body_poses.tolist(),
-                "markerPoses": self._marker_poses,
-                "markerVectors": self._marker_vectors,
-                "markerPoints": self._marker_points,
-                "markerTrajectories": self._marker_trajectories,
-                "markerCurves": self._marker_curves,
-                "markerBodies": self._marker_bodies,
-                "ghostPoses": self._ghost_poses,
-            },
-            separators=(",", ":"),
-        ).encode()
+            else frame_id
+            for key, raw in chunks.items()
+        }
+        frame = _Frame(frame_id, {
+            "id": frame_id,
+            "epoch": self.frame_epoch,
+            "time": self.time,
+            "markerPoses": self._marker_poses,
+            "markerBodies": self._marker_bodies,
+        }, chunks, versions)
+        with self._frame_condition:
+            self._frame = frame
+            self.frame_id = frame_id
+            self._frame_condition.notify_all()
         if pace:
             now = monotonic()
             if self._deadline > now:
                 sleep(self._deadline - now)
             else:
                 self._deadline = now
+
+    def keyframe(self) -> bytes:
+        """Encode the latest frame with every chunk, as stored for timeline playback."""
+        return self._frame.keyframe()
+
+    def _publish_manifest(self):
+        """Publish scene metadata and split geometry into content-addressed bundles.
+
+        Small meshes share one bundle and large meshes get their own, so a run
+        that changes the terrain still reuses cached robot geometry. Arrays are
+        byte-shuffled before gzip, which compresses float data noticeably better.
+        """
+        large, small = [], []
+        for name, mesh in self.meshes.items():
+            size = sum(len(value) for value in mesh.values() if isinstance(value, bytes))
+            (large if size >= LARGE_MESH_BYTES else small).append(name)
+        meshes = {}
+        for group in [small] * bool(small) + [[name] for name in large]:
+            parts = []
+            offset = 0
+            for name in group:
+                entry = {}
+                for key, value in self.meshes[name].items():
+                    if isinstance(value, bytes):
+                        entry[key] = (offset, len(value))
+                        parts.append(_shuffle(value))
+                        offset += len(value)
+                    else:
+                        entry[key] = value
+                meshes[name] = entry
+            bundle = _Asset(b"".join(parts))
+            url = f"/geometry/{bundle.etag.strip(chr(34))}.bin"
+            self._assets.setdefault(url, bundle)
+            for name in group:
+                meshes[name]["bundle"] = url
+        offsets = self._offsets
+        manifest = _Asset(json.dumps(
+            {
+                "protocol": PROTOCOL,
+                "office": asdict(self._office) if self._office else None,
+                "meshes": meshes,
+                "instances": self.instances,
+                "clouds": self.clouds,
+                "cameras": self.cameras,
+                "ghosts": self._ghost_manifest(),
+                "markers": [
+                    {
+                        **asdict(marker),
+                        "offset": offsets[self._body_world[marker.body]].tolist()
+                        if marker.body is not None and self._body_world[marker.body] >= 0
+                        else [0, 0, 0],
+                    }
+                    for marker in self._markers.values()
+                ],
+                "timeline": self.timeline is not None,
+                "numWorlds": self.num_worlds,
+                "targets": [
+                    {
+                        "world": world,
+                        "name": name,
+                        "offset": offsets[world].tolist(),
+                    }
+                    for world, name, _ in self.targets
+                ],
+            },
+            separators=(",", ":"),
+        ).encode())
+        with self._frame_condition:
+            self.manifest = manifest
+            self._frame_condition.notify_all()
+        # Compress off the simulation thread before the browser asks.
+        Thread(
+            target=lambda: [asset.compressed for asset in (manifest, *self._assets.values())],
+            daemon=True,
+        ).start()
+
+    @property
+    def speed(self):
+        return self._speed
+
+    @speed.setter
+    def speed(self, value):
+        with self._frame_condition:
+            self._speed = value
+            self._frame_condition.notify_all()
+
+    def _playback_state(self):
+        return {"paused": self.is_paused(), "speed": self._speed}
 
     def is_running(self):
         return self.running
@@ -800,10 +1194,12 @@ class BrowserViewer(newton.viewer.ViewerNull):
         return self._paused.is_set()
 
     def set_paused(self, paused):
-        if paused:
-            self._paused.set()
-        else:
-            self._paused.clear()
+        with self._frame_condition:
+            if paused:
+                self._paused.set()
+            else:
+                self._paused.clear()
+            self._frame_condition.notify_all()
 
     def _apply_view_request(self, payload):
         history = payload.get("history")
@@ -872,6 +1268,8 @@ class BrowserViewer(newton.viewer.ViewerNull):
     @override
     def close(self):
         self.running = False
+        with self._frame_condition:
+            self._frame_condition.notify_all()
         self._stop_stats.set()
         self.server.shutdown()
         self.server.server_close()

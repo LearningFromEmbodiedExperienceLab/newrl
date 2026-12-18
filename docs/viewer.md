@@ -171,15 +171,40 @@ calls, and simulation speed relative to wall time. When `nvidia-smi` is
 available, it also reports device-wide utilization and memory for the host GPU
 running the simulation. The browser can render on a different GPU.
 
-The scene and JavaScript bundle are served with gzip compression when the
-browser supports it. The browser caches versioned JavaScript and CSS assets
-across sessions. The Performance panel reports the compressed scene size and
-request duration, time from navigation to the first received frame, cumulative
-HTTP response bytes, recent receive rate, average frame request duration and
-the rate of distinct live frames received. HTTP totals include assets, camera
-previews and cloud downloads, as reported by browser Resource Timing. These
-measurements describe HTTP responses and exclude SSH transport overhead.
+The viewer is designed for SSH port forwarding, where round trips are long and
+bandwidth is limited. Forward the printed port to any local port and open it on
+the laptop; the viewer accepts same-origin requests from any loopback port.
 
+- **Scene.** `/scene.json` holds only metadata and is revalidated with an ETag
+  on every load, because the same port can serve another scene on a later run.
+  Mesh arrays travel in a few content-addressed `/geometry/<hash>.bin` bundles
+  (one for small meshes, one per mesh of 1 MiB or more), byte-shuffled and
+  gzip-compressed. Their URLs change whenever their bytes do, so the browser
+  caches them, and textures, as immutable across sessions. A reload of an
+  unchanged scene transfers only a `304` for the manifest. When a reconnected
+  tab finds a different manifest, it reloads itself.
+- **Frames.** The `/stream` WebSocket pushes binary frames: a JSON header, then
+  little-endian arrays. Each client receives only the chunks that changed since
+  they were last sent to it, so static terrain is sent once. Pose batches,
+  ghosts and markers hidden in the browser are not sent until shown again. The
+  client acknowledges each frame; the server stops sending while more than
+  256 KiB or 12 frames are unacknowledged, so a slow link or busy tab skips to
+  the newest frame instead of accumulating a backlog. Pause and speed changes
+  are pushed on the same connection. Timeline history stores complete binary
+  frames in the same format.
+- **Publication.** After the first frame, the viewer computes body-attached
+  shape poses on the host from one `body_q` copy instead of one device
+  synchronization per shape batch, and skips static batches.
+
+The Performance panel reports the bytes and time for the initial scene
+(zero when served from the browser cache), time from navigation to the first
+frame, bytes received, receive rate, received frames per second, and the longest
+gap between frames in the last second. Byte counts include HTTP responses
+reported by Resource Timing and WebSocket frames.
+
+The scene loading indicator covers the manifest and every geometry bundle and
+texture before the viewport is marked ready. Gaussian clouds remain lazy and
+load only when enabled in the Scene panel.
 
 Use **Record** and **Stop & Save** to capture the live viewport at up to 30 FPS.
 NewRL saves the video in `recordings/` under the directory where you launched

@@ -10,6 +10,9 @@ summary > svg { width: 15px; height: 15px; vertical-align: -2px; }
 #controls > label { margin-right: 12px; }
 #playback-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 details, #status, #recording { margin-top: 10px; }
+#scene-loading { margin-top: 10px; min-width: 220px; }
+#scene-loading label, #scene-progress-label { display: block; color: #b7c4d2; font-size: 12px; }
+#scene-progress { width: 100%; height: 7px; margin-top: 5px; accent-color: #40c0ff; }
 #record-status { overflow-wrap: anywhere; }
 #timeline { padding: 8px 16px 10px; background: #14191f; border-top: 1px solid #434c58; }
 .timeline-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }

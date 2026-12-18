@@ -53,7 +53,7 @@ def play_timeline(cfg: TimelinePlayConfig) -> None:
         viewer.log_state(env.state)
         viewer.end_frame(pace=False)
         timeline.append(
-            viewer.frame_id, tick, viewer.frame, checkpoint, episode_split=episode_split
+            viewer.frame_id, tick, viewer.keyframe(), checkpoint, episode_split=episode_split
         )
 
     try:

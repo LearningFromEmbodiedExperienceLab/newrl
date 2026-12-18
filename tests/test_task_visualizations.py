@@ -1,4 +1,3 @@
-import base64
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -173,9 +172,10 @@ class TrajectoryTests(unittest.TestCase):
         positions = torch.arange(18, dtype=torch.float32).reshape(2, 3, 3)
         viewer.set_marker_trajectory("trail", positions, torch.tensor([2, 0]))
         packed = viewer._marker_trajectories["trail"]
-        decoded = [np.frombuffer(base64.b64decode(value), dtype=np.float32) for value in packed]
-        np.testing.assert_array_equal(decoded[0], positions[0, :2].reshape(-1).numpy())
-        self.assertEqual(decoded[1].size, 0)
+        np.testing.assert_array_equal(np.frombuffer(packed[:8], dtype="<u4"), [2, 0])
+        np.testing.assert_array_equal(
+            np.frombuffer(packed[8:], dtype="<f4"), positions[0, :2].reshape(-1).numpy()
+        )
         with self.assertRaisesRegex(ValueError, "positions"):
             viewer.set_marker_trajectory("trail", positions[:, :2], torch.tensor([2, 0]))
 
@@ -206,11 +206,13 @@ class BezierMarkerTests(unittest.TestCase):
         control[1, 0, 2, 1] = float("nan")
         valid = torch.tensor([[True, False], [True, True]])
         viewer.set_marker_curves("curve", control, valid)
-        entry = viewer._marker_curves["curve"]
-        self.assertEqual(entry["degree"], 3)
-        decoded = [np.frombuffer(base64.b64decode(value), dtype=np.float32) for value in entry["worlds"]]
-        np.testing.assert_array_equal(decoded[0], control[0, 0].reshape(-1).numpy())
-        np.testing.assert_array_equal(decoded[1], control[1, 1].reshape(-1).numpy())
+        packed = viewer._marker_curves["curve"]
+        # Degree, then the kept curve count of each world, then their control points.
+        np.testing.assert_array_equal(np.frombuffer(packed[:12], dtype="<u4"), [3, 1, 1])
+        np.testing.assert_array_equal(
+            np.frombuffer(packed[12:], dtype="<f4"),
+            torch.cat((control[0, 0], control[1, 1])).reshape(-1).numpy(),
+        )
         with self.assertRaisesRegex(ValueError, "control points"):
             viewer.set_marker_curves("curve", control[..., :2], valid)
 

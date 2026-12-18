@@ -1,4 +1,6 @@
-export function setupTimeline({getSpeed, setPaused, showFrame, showLive, onViewModeChange}) {
+import { fetchKeyframe } from "./stream.js";
+
+export function setupTimeline({numWorlds, getSpeed, setPaused, showFrame, showLive, onViewModeChange}) {
   document.querySelector("#timeline").hidden = false;
   const branches = document.querySelector("#history-branch");
   const slider = document.querySelector("#history-position");
@@ -149,9 +151,8 @@ export function setupTimeline({getSpeed, setPaused, showFrame, showLive, onViewM
       pause ??= setPaused(true);
       await pause;
       if (signal.aborted) return;
-      const response = await fetch(`/timeline/frame/${id}`, {cache: "no-store", signal});
-      if (!response.ok) throw new Error("That frame is no longer in history.");
-      const frame = await response.json();
+      const {response, frame} = await fetchKeyframe(`/timeline/frame/${id}`, numWorlds, {cache: "no-store", signal});
+      if (!frame) throw new Error("That frame is no longer in history.");
       if (current !== request) return;
       const branchable = response.headers.get("X-Timeline-Branchable") === "1";
       const resetId = branchable ? id : id + 1;
