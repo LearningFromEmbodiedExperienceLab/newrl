@@ -40,6 +40,7 @@ class TrainConfig:
     iterations: int = 2000
     logger: WandbConfig = field(default_factory=WandbConfig)
     checkpoint_interval: int = 250
+    preview_interval: int = 0
     episode_log_interval: int = 500
     rollout_profile_interval: int | None = None
     rollout_profile_steps: int = 16
@@ -60,6 +61,8 @@ class TrainConfig:
             raise ValueError("rollout_profile_steps cannot exceed rollout_profile_interval")
         if type(self.episode_log_interval) is not int or self.episode_log_interval < 1:
             raise ValueError("episode_log_interval must be a positive integer")
+        if type(self.preview_interval) is not int or self.preview_interval < 0:
+            raise ValueError("preview_interval must be a nonnegative integer")
         if self.checkpoint_interval < 0:
             raise ValueError("checkpoint_interval must be non-negative")
         if self.memory_profile_iters < 0 or self.memory_profile_warmup < 0:
@@ -116,14 +119,15 @@ def _save_checkpoint(
     cfg: TrainConfig,
     iteration: int,
     frames: int,
+    *, preview: bool = False,
 ) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
-    destination = directory / f"checkpoint_{iteration:06d}.pt"
+    destination = directory / ("preview.pt" if preview else f"checkpoint_{iteration:06d}.pt")
     temporary = destination.with_suffix(".tmp")
     try:
         torch.save(
             {
-                **policy.training_state_dict(),
+                **({"policy": policy.state_dict()} if preview else policy.training_state_dict()),
                 "config": {
                     "version": 1,
                     **{item.name: dump(getattr(cfg, item.name)) for item in fields(cfg)},
@@ -161,7 +165,7 @@ def _train(cfg: TrainConfig) -> None:
         cfg = replace(cfg, rollout_profile_interval=500 if cfg.task.graph_capture else 0)
     checkpoint_dir = (
         _task_output_dir(cfg.task.name) / "checkpoints" / run_id
-        if cfg.checkpoint_interval
+        if cfg.checkpoint_interval or cfg.preview_interval
         else None
     )
     torch.manual_seed(cfg.seed)
@@ -208,7 +212,15 @@ def _train(cfg: TrainConfig) -> None:
         title = f"{logger.name}-ETA:"
         setproctitle(f"{title}--:--:--")
     board = StatusBoard() if cfg.status and primary else None
+    active = None
+    if primary and checkpoint_dir is not None:
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        active = checkpoint_dir / ".preview-enabled"
+        request = checkpoint_dir / ".preview-request"
     try:
+        if active is not None:
+            active.touch()
+            print(f"Monitor with newrl play-attach {checkpoint_dir}", flush=True)
         if world_size() > 1:
             dist.barrier()
             if primary:
@@ -342,7 +354,15 @@ def _train(cfg: TrainConfig) -> None:
                     print(message, flush=True)
                 else:
                     board.event(message)
-            if logger is not None and checkpoint_dir is not None and (completed % cfg.checkpoint_interval == 0 or completed == cfg.iterations):
+            if active is not None:
+                requested = request.exists()
+                if requested:
+                    request.unlink(missing_ok=True)
+                if requested or (cfg.preview_interval and (
+                    completed % cfg.preview_interval == 0 or completed == cfg.iterations
+                )):
+                    _save_checkpoint(checkpoint_dir, policy, cfg, completed, frames, preview=True)
+            if logger is not None and cfg.checkpoint_interval and (completed % cfg.checkpoint_interval == 0 or completed == cfg.iterations):
                 path = _save_checkpoint(checkpoint_dir, policy, cfg, completed, frames)
                 logger.save_checkpoint(path)
                 message = f"Saved checkpoint {path}"
@@ -351,6 +371,9 @@ def _train(cfg: TrainConfig) -> None:
                 else:
                     board.event(message)
     finally:
+        if active is not None:
+            active.unlink(missing_ok=True)
+            request.unlink(missing_ok=True)
         if board is not None:
             board.close()
         if logger is not None:

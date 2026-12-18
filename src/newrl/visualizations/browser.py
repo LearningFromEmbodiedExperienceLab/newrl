@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
 
-PROTOCOL = 13
+PROTOCOL = 14
 FRAME_MAGIC = b"NRF2"
 # Unacknowledged live-frame bytes and frames per client. Over a slow link or a
 # busy browser these bound the stale data queued in TCP and SSH buffers; the
@@ -296,6 +296,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
         self._history_viewing = False
         self.running = True
         self.timeline = timeline
+        self.monitor = None
         self.num_worlds = scene.model.world_count
         self.recordings = ViewportRecordings(recording_dir, task_name)
         self.clouds = []
@@ -406,6 +407,9 @@ class BrowserViewer(newton.viewer.ViewerNull):
                         result = viewer._apply_reset_request(self._json_body())
                     elif parts == ["playback", "view"]:
                         result = viewer._apply_view_request(self._json_body())
+                    elif viewer.monitor is not None and len(parts) == 2 and parts[0] == "training":
+                        viewer.monitor.control(parts[1], self._json_body())
+                        result = viewer.monitor.status()
                     elif timeline is not None and len(parts) == 3 and parts[:2] == ["timeline", "branch"]:
                         timeline.request_branch(int(parts[2]))
                     else:
@@ -500,6 +504,9 @@ class BrowserViewer(newton.viewer.ViewerNull):
                         self.send_header("ETag", tag)
                         self.end_headers()
                         self.wfile.write(payload)
+                    return
+                if viewer.monitor is not None and route == "/training.json":
+                    self._send_payload(json.dumps(viewer.monitor.status()).encode())
                     return
                 if timeline is not None and route == "/timeline.json":
                     self._send_payload(json.dumps(timeline.index()).encode())
@@ -1153,6 +1160,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
                     for marker in self._markers.values()
                 ],
                 "timeline": self.timeline is not None,
+                "training": self.monitor is not None,
                 "numWorlds": self.num_worlds,
                 "targets": [
                     {

@@ -36,14 +36,16 @@ class PlaybackConfig:
 
 def build_playback(
     cfg: PlaybackConfig, *, default_worlds: int, num_envs: int | None = None,
-    task_visualizations: bool = False,
+    task_visualizations: bool = False, snapshot: dict | None = None,
 ):
     task = cfg.task
     algo = cfg.algo
     weights = None
+    checkpoint = snapshot
     if cfg.checkpoint is not None:
         path = resolve_checkpoint(cfg.checkpoint, CHECKPOINT_CACHE_DIR)
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    if checkpoint is not None:
         saved_config = checkpoint["config"]
         version = saved_config.get("version")
         if version is None:
@@ -60,7 +62,7 @@ def build_playback(
             raise ValueError(
                 f"Checkpoint contains {algo.algo_id}, requested {cfg.algo.algo_id}"
             )
-        if cfg.checkpoint.startswith("run:"):
+        if cfg.checkpoint and cfg.checkpoint.startswith("run:"):
             print(f"Loaded {path.name} from {cfg.checkpoint}", flush=True)
         weights = checkpoint["policy"]
         del checkpoint

@@ -12,10 +12,13 @@ def build_parser() -> argparse.ArgumentParser:
     for name, description, module, schema in (
         ("train", "Train a policy with the built-in on-policy loop", "train", "TrainConfig"),
         ("play", "Play a policy or inspect a task", "play", "PlayConfig"),
+        ("play-attach", "Watch a training run by directory or run ID", "play_attach", "AttachConfig"),
         ("play-timeline", "Play, rewind, and branch a single world", "play_timeline", "TimelinePlayConfig"),
     ):
         command = commands.add_parser(name, help=description)
         command.add_argument("--project", metavar="NAME_OR_PATH", help="Use a specific project environment")
+        if name == "play-attach":
+            command.add_argument("target", metavar="TARGET")
         command.add_argument("overrides", nargs=argparse.REMAINDER, metavar="key=value")
         command.set_defaults(config_command=f"newrl.commands.{module}", config_schema=schema)
     assets = commands.add_parser('assets', help='Manage cached robot assets')
@@ -55,6 +58,8 @@ def main(argv: list[str] | None = None) -> None:
         from newrl.projects import project_environment, run_in_project
         from newrl.utils.config import ConfigError
 
+        if args.command == "play-attach":
+            args.overrides.insert(0, args.target)
         try:
             environment = project_environment(args.overrides, args.project)
             if environment is not None:

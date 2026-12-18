@@ -1,3 +1,4 @@
+import { setupTraining } from "./training.js";
 import * as THREE from "three";
 import { Line2NodeMaterial, WebGPURenderer } from "three/webgpu";
 import { uniform } from "three/tsl";
@@ -466,9 +467,10 @@ async function main() {
   while (!(manifest = await latest("/scene.json", {cache: "no-cache"}, headers => {
     sceneTag = headers.get("ETag");
   }))) await delay(150);
-  if (manifest.protocol !== 13) {
+  if (manifest.protocol !== 14) {
     throw new Error("Viewer protocol mismatch. Rebuild the viewer on the simulation host and reload.");
   }
+  if (manifest.training) setupTraining();
   recordingActive = setupRecording(renderer.domElement, resize);
   const geometries = new Map();
   const textures = new Map();

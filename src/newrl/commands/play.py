@@ -45,12 +45,16 @@ def _end_reason(transition, finished) -> str:
 
 @config_main(PlayConfig, defaults={"task.num_envs": 4})
 def play(cfg: PlayConfig) -> None:
+    run_playback(cfg)
+
+
+def run_playback(cfg: PlayConfig, monitor=None) -> None:
     viewer = None
     log = None
     board = StatusBoard() if cfg.status else None
     try:
         env, policy = build_playback(
-            cfg, default_worlds=4, num_envs=cfg.num_envs,
+            cfg, snapshot=monitor.initial() if monitor else None, default_worlds=4, num_envs=cfg.num_envs,
             task_visualizations=isinstance(cfg.viewer, BrowserViewerConfig) and cfg.viewer.task_visualizations,
         )
         print(env.describe(), flush=True)
@@ -59,6 +63,7 @@ def play(cfg: PlayConfig) -> None:
             viewer = cfg.viewer.build(env)
         if isinstance(cfg.viewer, BrowserViewerConfig):
             viewer.speed = cfg.speed
+            viewer.monitor = monitor
         # Browser playback has its own adjustable clock. File exports use viewer.fps.
         slow_live = cfg.speed < 1 and (cfg.viewer is None or isinstance(cfg.viewer, (GLViewerConfig, ViserViewerConfig)))
         viser_playback = None
@@ -80,7 +85,7 @@ def play(cfg: PlayConfig) -> None:
         carry = learner_reset(policy, env.reset())
         episode_stats = EpisodeStats()
         metrics: dict[str, float | int] = {"train/episodes": 0}
-        steps = resets = 0
+        steps = resets = policy_start = 0
         # Falls are counted per world-step, so the rate does not depend on the episode length.
         falls = torch.zeros((), device=env.device)
         marker_step = None
@@ -92,7 +97,7 @@ def play(cfg: PlayConfig) -> None:
         compiling = board is not None
 
         def fall_rate() -> float:
-            return 1000.0 * float(falls) / max(steps * env.num_envs, 1)
+            return 1000.0 * float(falls) / max((steps - policy_start) * env.num_envs, 1)
 
         def show(force: bool = False) -> None:
             nonlocal shown
@@ -138,6 +143,18 @@ def play(cfg: PlayConfig) -> None:
         while (cfg.steps is None or steps < cfg.steps) and (
             viewer is None or viewer.is_running()
         ):
+            if monitor is not None and monitor.refresh(policy):
+                carry = learner_reset(policy, env.reset())
+                episode_stats = EpisodeStats()
+                metrics = {"train/episodes": 0}
+                falls.zero_()
+                policy_start = steps
+                resets += env.num_envs
+                last = f"iteration {monitor.loaded}"
+                if task_playback is not None:
+                    task_playback.inputs = None
+                publish(jump=True)
+                show(force=True)
             if slow_live:
                 deadline = perf_counter() + env.control_dt / cfg.speed
             requested = take_reset(env.device) if take_reset is not None else None

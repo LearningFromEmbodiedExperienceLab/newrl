@@ -213,6 +213,74 @@ directory. The viewer uses H.264 MP4 when the browser supports it and WebM
 otherwise. The saved path appears in the viewer. Keep the tab and playback
 open until the save completes.
 
+## Watch training with play-attach
+
+Start training and copy the monitor command printed by the trainer into another
+terminal. For example, to retain a full checkpoint every 500 iterations and
+refresh a single preview every 25 iterations, use
+
+```sh
+newrl train task=AnymalLocoFlat algo=ppo checkpoint_interval=500 preview_interval=25
+```
+
+Use the run ID from the same working directory or pass the run directory
+directly. Replace the example ID with your own.
+
+```sh
+newrl play-attach c674cbfe
+CUDA_VISIBLE_DEVICES=1 newrl play-attach outputs_train/AnymalLocoFlat/checkpoints/c674cbfe num_envs=8 auto_refresh=false
+```
+
+The playback process needs access to the run directory and the task and
+algorithm packages. Use `--project NAME` before the target for project runs.
+Playback uses four worlds and deterministic actions by default. Use
+`deterministic=false` to sample actions. The monitor checks for newer
+iterations every two seconds, including while paused. Each refresh loads
+weights and normalization buffers, resets all playback worlds and policy
+carry, and clears trajectory history. The camera and scene stay open.
+
+The browser's **Training** panel shows the loaded and latest saved iterations.
+Disable **Auto-refresh** to keep watching a fixed policy. **Load latest**
+applies a newer saved policy. **Request checkpoint** asks rank zero to publish
+a preview at the next update boundary. With auto-refresh off, use **Load
+latest** when the preview arrives. Before the first save, attaching requests
+a preview automatically.
+
+The trainer atomically replaces `preview.pt` with the policy and config,
+excluding optimizer state and W&B uploads. Scheduled previews default to off.
+Requests are available when either interval is positive and require write
+access to the run directory. If both intervals are zero, monitoring is disabled.
+Older trainers and finished runs support playback from existing checkpoints
+without on-demand requests.
+
+### Run playback locally over SSH
+
+Run these commands on the playback machine. Use a configured OpenSSH alias
+or `user@host`. The short form searches the remote workspace's
+`outputs_train/*/checkpoints/` directories. The default workspace is
+`~/workspace/newrl` on the server.
+
+```sh
+newrl play-attach lightyear:c674cbfe
+newrl play-attach lightyear:c674cbfe remote_workspace=/srv/newrl num_envs=2
+newrl play-attach user@server:/srv/newrl/outputs_train/AnymalLocoFlat/checkpoints/c674cbfe
+```
+
+Build the browser bundle locally. Open the local URL printed by playback.
+The laptop runs the simulator, inference and viewer, so install compatible
+NewRL and project packages and make any referenced assets available locally.
+The host must support noninteractive SSH and `python3` (3.8 or later).
+Check `ssh -o BatchMode=yes lightyear python3 --version` if connecting fails.
+
+One SSH session polls for updates. A worker downloads changed previews and
+newer full checkpoints into a temporary directory, checks each snapshot and
+atomically replaces the cached file. Disabling auto-refresh still downloads
+updates for **Load latest**. After the initial load, playback keeps running
+with its current policy through SSH interruptions and reconnects automatically.
+**Request checkpoint** writes the request on the remote host. The cache is
+removed when playback exits. For lower bandwidth, use scheduled previews
+with an interval that divides the full checkpoint interval.
+
 ## Rewind and branch a rollout
 
 ```sh

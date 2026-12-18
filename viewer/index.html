@@ -21,6 +21,21 @@
 <button id="reset-selected" type="button" disabled>Reset selected</button>
 <button id="reset-all" type="button" disabled>Reset all</button>
 </div>
+<details id="training" open hidden>
+<summary>Training</summary>
+<dl>
+<dt>Run</dt><dd id="training-run"></dd>
+<dt>Loaded iteration</dt><dd id="training-loaded"></dd>
+<dt>Latest checkpoint</dt><dd id="training-latest"></dd>
+<dt>Last refresh</dt><dd id="training-age"></dd>
+</dl>
+<label><input type="checkbox" id="training-auto"> Auto-refresh policy</label>
+<div>
+<button type="button" id="training-load">Load latest</button>
+<button type="button" id="training-request">Request checkpoint</button>
+</div>
+<div role="status" id="training-status"></div>
+</details>
 <div id="free-camera-keys" hidden>WASD move · Q / E down / up · Shift fast · Ctrl / X slow</div>
 <details open><summary><i data-lucide="layers-3" aria-hidden="true"></i> Scene</summary><div id="entities"></div></details>
 <details id="office" open hidden>
