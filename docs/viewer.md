@@ -63,6 +63,12 @@ on the simulation host and reload the forwarded URL.
 
 Open the loopback URL printed by playback. The browser interpolates poses and
 smooths the selected follow target while preserving manual orbit controls.
+Use **Deterministic actions** to switch between the policy's deterministic and
+stochastic actions while playback is running or paused. The initial setting
+comes from `deterministic`, and a change takes effect on the next policy step.
+It is shared by viewers connected to the same playback session. It is disabled
+when no policy is loaded. This control is also available in `play-timeline`
+and `play-attach`.
 Turn off **Follow** and click the viewport to move with **WASD**. Use **Q**
 to descend and **E** to ascend. Hold **Shift** to move faster or **Ctrl** to
 move more slowly. **X** also slows movement when the viewport has focus,

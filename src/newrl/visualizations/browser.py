@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
 
-PROTOCOL = 14
+PROTOCOL = 15
 FRAME_MAGIC = b"NRF2"
 # Unacknowledged live-frame bytes and frames per client. Over a slow link or a
 # busy browser these bound the stale data queued in TCP and SSH buffers; the
@@ -285,6 +285,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
         self.frame_epoch = 0
         self._frame_condition = Condition()
         self._speed = 1.0
+        self._deterministic = None
         self._deadline = 0.0
         self._last_frame_time = None
         self._paused = Event()
@@ -403,6 +404,12 @@ class BrowserViewer(newton.viewer.ViewerNull):
                         validate_playback_speed(speed)
                         viewer.speed = float(speed)
                         result = {"speed": viewer.speed}
+                    elif parts == ["playback", "deterministic"]:
+                        value = self._json_body().get("deterministic")
+                        if type(value) is not bool or viewer.deterministic is None:
+                            raise ValueError("A policy and a boolean action mode are required")
+                        viewer.deterministic = value
+                        result = {"deterministic": viewer.deterministic}
                     elif parts == ["playback", "reset"]:
                         result = viewer._apply_reset_request(self._json_body())
                     elif parts == ["playback", "view"]:
@@ -1193,7 +1200,20 @@ class BrowserViewer(newton.viewer.ViewerNull):
             self._frame_condition.notify_all()
 
     def _playback_state(self):
-        return {"paused": self.is_paused(), "speed": self._speed}
+        return {"paused": self.is_paused(), "speed": self._speed,
+                "deterministic": self._deterministic}
+
+    @property
+    def deterministic(self):
+        return self._deterministic
+
+    @deterministic.setter
+    def deterministic(self, value):
+        if value is not None and type(value) is not bool:
+            raise ValueError("Deterministic mode must be a boolean")
+        with self._frame_condition:
+            self._deterministic = value
+            self._frame_condition.notify_all()
 
     def is_running(self):
         return self.running

@@ -41,6 +41,7 @@ def play_timeline(cfg: TimelinePlayConfig) -> None:
     actions = torch.zeros((1, env.action_dim), device=env.device)
     viewer = cfg.viewer.build(env, timeline=timeline)
     viewer.speed = cfg.speed
+    viewer.deterministic = cfg.deterministic if policy is not None else None
 
     def publish(tick, carry, *, jump=False, episode_split=False):
         checkpoint = None
@@ -115,7 +116,7 @@ def play_timeline(cfg: TimelinePlayConfig) -> None:
             if policy is None:
                 decision["action"] = actions
             else:
-                decision = policy.act(decision, deterministic=cfg.deterministic)
+                decision = policy.act(decision, deterministic=viewer.deterministic)
             if task_playback is not None:
                 task_playback.set_inputs(decision)
             transition = env.step_(decision)["next"]

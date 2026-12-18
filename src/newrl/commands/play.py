@@ -63,6 +63,7 @@ def run_playback(cfg: PlayConfig, monitor=None) -> None:
             viewer = cfg.viewer.build(env)
         if isinstance(cfg.viewer, BrowserViewerConfig):
             viewer.speed = cfg.speed
+            viewer.deterministic = cfg.deterministic if policy is not None else None
             viewer.monitor = monitor
         # Browser playback has its own adjustable clock. File exports use viewer.fps.
         slow_live = cfg.speed < 1 and (cfg.viewer is None or isinstance(cfg.viewer, (GLViewerConfig, ViserViewerConfig)))
@@ -161,7 +162,8 @@ def run_playback(cfg: PlayConfig, monitor=None) -> None:
             if viewer is None or viewer.should_step():
                 decision = carry.clone()
                 if policy is not None:
-                    decision = policy.act(decision, deterministic=cfg.deterministic)
+                    mode = viewer.deterministic if isinstance(cfg.viewer, BrowserViewerConfig) else cfg.deterministic
+                    decision = policy.act(decision, deterministic=mode)
                 else:
                     decision["action"] = actions
                 if task_playback is not None:

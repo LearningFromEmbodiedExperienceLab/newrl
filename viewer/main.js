@@ -467,7 +467,7 @@ async function main() {
   while (!(manifest = await latest("/scene.json", {cache: "no-cache"}, headers => {
     sceneTag = headers.get("ETag");
   }))) await delay(150);
-  if (manifest.protocol !== 14) {
+  if (manifest.protocol !== 15) {
     throw new Error("Viewer protocol mismatch. Rebuild the viewer on the simulation host and reload.");
   }
   if (manifest.training) setupTraining();
@@ -662,6 +662,25 @@ async function main() {
   const followTarget = new THREE.Vector3();
   const delta = new THREE.Vector3();
   const pauseButton = document.querySelector("#pause");
+  const deterministic = document.querySelector("#deterministic");
+  deterministic.addEventListener("change", async () => {
+    deterministic.disabled = true;
+    deterministic.dataset.pending = "true";
+    try {
+      const response = await fetch("/playback/deterministic", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({deterministic: deterministic.checked}),
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      deterministic.checked = (await response.json()).deterministic;
+    } catch (error) {
+      deterministic.checked = !deterministic.checked;
+      status.textContent = `Could not change action mode. ${error.message}`;
+    } finally {
+      delete deterministic.dataset.pending;
+      deterministic.disabled = false;
+    }
+  });
   let paused = false;
   let pauseRequest = 0;
   function updatePauseButton(value) {
@@ -805,12 +824,16 @@ async function main() {
       if (response.headers.get("ETag") !== sceneTag) location.reload();
     },
     onBytes: bytes => { receivedBytes += bytes; },
-    onState: ({paused: serverPaused, speed: serverSpeed}) => {
+    onState: ({paused: serverPaused, speed: serverSpeed, deterministic: serverDeterministic}) => {
       // Ignore pushed state while this client's own change is in flight.
       if (serverPaused !== undefined && !pauseButton.disabled) updatePauseButton(serverPaused);
       if (serverSpeed !== undefined && !speed.disabled) {
         const value = String(Number(serverSpeed));
         if (speed.value !== value) speed.value = value;
+      }
+      if (serverDeterministic !== undefined && !deterministic.dataset.pending) {
+        deterministic.disabled = serverDeterministic === null;
+        if (serverDeterministic !== null) deterministic.checked = serverDeterministic;
       }
     },
     onFrame: frame => {
