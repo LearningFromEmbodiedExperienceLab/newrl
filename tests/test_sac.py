@@ -356,7 +356,7 @@ class SACCriticTests(unittest.TestCase):
             if replay.storage is None:
                 replay.build(row)
             replay.add(row)
-        sample = replay.sample_windows(1, 3)
+        sample = replay.sample_windows(1, 3).batch
         self.assertEqual(sample["valid"].flatten().tolist(), [True, True, False])
 
     def test_target_aggregation(self):
@@ -513,7 +513,7 @@ class SACCriticTests(unittest.TestCase):
             total.update(factor * reward.sum(-1, keepdim=True), done)
             expected = learner._reward_divisor() / total.scale()
             torch.testing.assert_close(learner._value_scale(), torch.cat((expected, torch.ones(1))))
-            metrics = learner._update_actor(sampled=(batch.clone(), 4))
+            metrics = learner._update_actor(batch.clone(), 4)
             torch.testing.assert_close(metrics["actor/value_scale"], total.scale()[0])
             losses.append(metrics["actor/loss"])
         # Scaling every reward by 1000 leaves the actor objective, and alpha's meaning, unchanged.
@@ -720,8 +720,8 @@ class SACEnvironmentTests(unittest.TestCase):
                 eager = replace(cfg, capture_update=False).build(env)
                 captured.warmup(env, env.reset())
                 eager.load_state_dict(captured.state_dict())
-                critic_batch = captured.replay.sample_windows(cfg.batch_size, cfg.n_steps)
-                actor_batch = captured.replay.sample_windows(cfg.batch_size, 1)[:, 0]
+                critic_batch = captured.replay.sample_windows(cfg.batch_size, cfg.n_steps).batch
+                actor_batch = captured.replay.sample_windows(cfg.batch_size, 1).batch[:, 0]
 
                 def critic_inputs():
                     critic_batch["target_action_noise"] = torch.randn_like(critic_batch["action"])

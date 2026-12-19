@@ -260,8 +260,8 @@ class QflexEnvironmentTests(unittest.TestCase):
                 eager = replace(cfg, capture_update=False).build(env)
                 captured.warmup(env, env.reset())
                 eager.load_state_dict(captured.state_dict())
-                critic = captured.replay.sample_windows(cfg.batch_size, cfg.n_steps)
-                actor = captured.replay.sample_windows(cfg.batch_size, 1)[:, 0]
+                critic = captured.replay.sample_windows(cfg.batch_size, cfg.n_steps).batch
+                actor = captured.replay.sample_windows(cfg.batch_size, 1).batch[:, 0]
 
                 def critic_inputs():
                     critic["target_action_noise"] = torch.randn_like(critic["action"])

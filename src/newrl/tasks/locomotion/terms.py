@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, ClassVar, Self
 import torch
 from tensordict import TensorDict
 
+from newrl.core.mdp import RewardGroup
 from newrl.mdp.observations import BodyAngularVelocity, BodyLinearVelocity
 from newrl.mdp.rewards.common import weighted_range
 from newrl.utils.symmetry import SymmetryTransform
@@ -58,10 +59,12 @@ class TrackVelocity:
 
     def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
         error = command_error(self.velocity, self.components, physical_state, mdp_state)
+        return self.score(error, mdp_state["velocity_command"][:, self.components])
+
+    def score(self, error, target):
         squared_error = error.square().sum(dim=-1, keepdim=True)
         sigma2 = self.sigma**2
         if self.auto_scale:
-            target = mdp_state["velocity_command"][:, self.components]
             sigma2 = (2.0 * target.square().sum(dim=-1, keepdim=True)).clamp_min(sigma2)
         return self.weight * (-squared_error / sigma2).exp()
 
@@ -93,6 +96,9 @@ class VelocityCommandError:
 
     def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
         error = command_error(self.velocity, self.components, physical_state, mdp_state)
+        return self.score(error, mdp_state["velocity_command"][:, self.components])
+
+    def score(self, error, target):
         # Floor the squared norm so the gradient stays finite at zero error,
         # which imagined rollouts differentiate through.
         norm = error.square().sum(dim=-1, keepdim=True).clamp_min(1e-12).sqrt()
@@ -115,3 +121,11 @@ class VelocityCommandObservation:
 
 
 velocity_command = VelocityCommandObservation()
+
+
+def twist_tracking(entity: str, base: str) -> RewardGroup:
+    return RewardGroup({
+        "track_xy_velocity": TrackVelocity(BodyLinearVelocity(entity, base, frame="yaw"), slice(0, 2), weight=2.0, sigma=0.5),
+        "xy_velocity_error": VelocityCommandError(BodyLinearVelocity(entity, base, frame="yaw"), slice(0, 2), weight=0.5),
+        "track_yaw_rate": TrackVelocity(BodyAngularVelocity(entity, base, frame="yaw"), slice(2, 3), weight=1.2, sigma=0.5),
+    })

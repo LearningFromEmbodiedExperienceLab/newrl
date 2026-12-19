@@ -10,6 +10,7 @@ from typing import Self, TYPE_CHECKING, override
 import torch
 from tensordict import TensorDict
 
+from newrl.core.hindsight import Hindsight
 from newrl.core.mdp import TermOutput
 from newrl.tasks.locomotion.mdp import LocomotionMDP
 from newrl.utils.math import quat_conjugate, quat_mul
@@ -318,7 +319,7 @@ class ManeuverMDP(LocomotionMDP):
 
 
 @dataclass(frozen=True)
-class RotationHindsight:
+class RotationHindsight(Hindsight):
     """Replay-only rotation substitution. XY, flight and recovery memory are goal independent."""
 
     goal: ManeuverGoal
@@ -326,8 +327,11 @@ class RotationHindsight:
     components: dict[str, ManeuverComponent]
     fields = ('maneuver_touchdown_rotation',)
 
-    @property
-    def horizon(self):
+    observation_key = 'command'
+    episode_end = True
+
+    @override
+    def context_steps(self, window: int) -> int:
         return self.goal.horizon
 
     @staticmethod
@@ -341,7 +345,14 @@ class RotationHindsight:
                 'maneuver_takeoff': command[..., 27:28].bool(),
                 'maneuver_landed': command[..., 28:29].bool()}
 
-    def relabel(self, batch, memory, observation, complete, attempt):
+    @override
+    def relabel(self, batch: TensorDict, memory: TensorDict, observation: TensorDict,
+                complete: torch.Tensor, attempt: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Project the first touchdown angle onto the command range for complete episodes.
+
+        Update both endpoints and rescore rotation and terminal success on valid
+        steps only. Recovery and post-touchdown drift still affect success.
+        """
         achieved = memory['maneuver_touchdown_rotation']
         target = achieved.clamp(*self.bounds)
         terminal = observation['command']
@@ -359,7 +370,7 @@ class RotationHindsight:
 
         before = self._memory(current, current[..., 5:6])
         after = self._memory(successor, successor[..., 5:6])
-        final = batch['mdp_state', 'episode_step'] + 1 >= self.horizon
+        final = batch['mdp_state', 'episode_step'] + 1 >= self.goal.horizon
         rewards = batch['next', 'reward']
         task = (final & _success(after, self.goal)).float() * self.goal.success_reward
         rewards['task'] = torch.where(mask, task, rewards['task'])

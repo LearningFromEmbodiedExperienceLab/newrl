@@ -168,6 +168,8 @@ class VelocityMDP(LocomotionMDP):
     uniform_root_linear_velocity: dict[str, tuple[float, float]] = field(
         default_factory=lambda: {"x": (-0.5, 0.5), "y": (-0.5, 0.5), "z": (-0.1, 0.1)}
     )
+    hindsight: str | None = None
+    hindsight_steps: int = 10
     vx: tuple[float, float] = (-1.0, 1.0)
     vy: tuple[float, float] = (-0.8, 0.8)
     yaw_rate: tuple[float, float] = (-1.0, 1.0)
@@ -192,9 +194,30 @@ class VelocityMDP(LocomotionMDP):
         if not 0 <= self.heading_gain[0] <= self.heading_gain[1] < float("inf"):
             raise ValueError("heading_gain must be a finite, ordered nonnegative range")
 
+    def make_hindsight(self):
+        from .hindsight import TrajectoryHindsight, TwistHindsight
+        from .terms import TrackVelocity, VelocityCommandError
+
+        command = self.observations["command"]
+        native = [name for name, _ in command.terms if name != "goal"]
+        if len(native) != 1 or "tracking" not in self.rewards:
+            raise ValueError("Expected one locomotion command and a tracking reward group")
+        twist = native == ["velocity_command"] and all(
+            isinstance(term, (TrackVelocity, VelocityCommandError)) for _, term in self.rewards["tracking"].terms
+        )
+        if self.hindsight == "twist":
+            return TwistHindsight(self.hindsight_steps, separate=not twist)
+        if self.hindsight == "trajectory" and twist:
+            return TrajectoryHindsight(self.hindsight_steps)
+        raise ValueError("Set task.mdp.hindsight=twist or use trajectory on a twist tracking task")
+
     @override
     def _initialize(self, scene: "Scene") -> Self:
         bound = super()._initialize(scene)
+        if self.hindsight is not None:
+            from .hindsight import bind_hindsight
+
+            bind_hindsight(bound, scene)
         if self.heading_probability:
             (bound._root_body_index,), _ = scene.entities[self.entity].find_bodies(self.root_body)
         return bound

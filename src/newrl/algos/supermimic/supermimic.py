@@ -406,7 +406,7 @@ class SuperMimic(nn.Module):
         cfg = self.config
         rows = []
         for _ in range(cfg.wm_updates):
-            batch = self.replay.sample_windows(cfg.wm_batch, cfg.wm_window)
+            batch = self.replay.sample_windows(cfg.wm_batch, cfg.wm_window).batch
             rows.append(self._wm_update(batch))
             self.wm_steps += 1
         return {key: value.item() for key, value in torch.stack(rows).mean(0).items()}

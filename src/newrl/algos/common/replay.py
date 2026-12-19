@@ -9,11 +9,12 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import Annotated, NamedTuple, TYPE_CHECKING
 
 import torch
 from tensordict import TensorDict
 
+from newrl.core.hindsight import Hindsight
 from newrl.core.mdp.groups import is_spatial
 from newrl.utils.nan_guard import check_finite
 
@@ -139,6 +140,14 @@ def compact_observations(
         if interval > 1:
             fields.append(CompactField(name, interval, margin))
     return tuple(fields)
+
+
+class ReplayWindows(NamedTuple):
+    """Sampled transitions with live ring coordinates for context lookup."""
+
+    batch: Annotated[TensorDict, "[B, T]"]
+    rows: Annotated[torch.Tensor, "int64[B]"]
+    worlds: Annotated[torch.Tensor, "int64[B]"]
 
 
 class ReplayBuffer:
@@ -506,7 +515,7 @@ class ReplayBuffer:
             live &= (self.frame_slot_ids[field.group][index, slots] == ids).all(-1)
         return live
 
-    def episode_end(self, rows: torch.Tensor, worlds: torch.Tensor, horizon: int):
+    def episode_end(self, rows: torch.Tensor, worlds: torch.Tensor, horizon: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Locate a fixed-horizon terminal transition without crossing resets or the write head."""
         steps = self.storage['mdp_state', 'episode_step'].squeeze(-1)
         done = self.storage['next', 'done'].squeeze(-1)
@@ -521,8 +530,27 @@ class ReplayBuffer:
         complete &= (continuous | (offsets > distance[:, None])).all(1)
         return (rows + distance) % self.capacity, complete[:, None]
 
-    def sample_windows(self, batch_size: int, window: int, *, allow_partial: bool = False,
-                       transform: Callable | None = None) -> TensorDict:
+    def future(self, rows: torch.Tensor, worlds: torch.Tensor, length: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return indices [B, length] and completeness [B, 1]. Only the last step may end an episode."""
+        if not 1 <= length <= self.capacity:
+            raise ValueError("Invalid replay context length")
+        offset = torch.arange(length, device=self.device)
+        available = (self.ptr - 1 - rows) % self.capacity
+        indices = (rows[:, None] + offset.minimum(available[:, None])) % self.capacity
+        steps = self.storage["mdp_state", "episode_step"][indices, worlds[:, None], 0]
+        done = self.storage["next", "done"][indices[:, :-1], worlds[:, None], 0]
+        complete = (available >= length - 1) & ~done.any(1)
+        complete &= (steps == steps[:, :1] + offset).all(1)
+        return indices, complete[:, None]
+
+    def sample_windows(
+        self, batch_size: int, window: int, *, allow_partial: bool = False,
+    ) -> ReplayWindows:
+        """Gather B windows of T transitions and their starting rows and worlds.
+
+        The boolean valid mask [B, T, 1] includes the ending transition.
+        allow_partial also permits starts within T - 1 rows of the write head.
+        """
         if batch_size < 1 or window < 1 or not self.filled or (not allow_partial and window > self.filled):
             raise ValueError('Need positive batch/window sizes and enough replay rows')
         starts = self.filled if allow_partial else self.filled - window + 1
@@ -545,9 +573,7 @@ class ReplayBuffer:
             self._evicted += (~live & valid.squeeze(-1)).sum()
             valid = valid & live.unsqueeze(-1)
         batch['valid'] = valid
-        if transform is not None:
-            transform(batch, rows[:, 0], world)
-        return batch
+        return ReplayWindows(batch, rows[:, 0], world)
 
     def sample_starts(
         self,
@@ -578,23 +604,60 @@ class ReplayBuffer:
         return batch
 
 
+def make_hindsight(env: "StatefulEnvironment", capacity: int, window: int) -> Hindsight:
+    """Bind a task relabeler after checking replay capacity and successor fields."""
+    if not hasattr(env.mdp, "make_hindsight"):
+        raise ValueError("This task does not support hindsight replay")
+    her = env.mdp.make_hindsight()
+    if capacity < her.context_steps(window):
+        raise ValueError("Hindsight replay requires enough buffer space for the requested context")
+    if not set(her.fields) <= set(env.output_mdp_fields):
+        raise ValueError("Missing hindsight fields in task.output_mdp_fields")
+    return her
+
+
+def _relabel(
+    replay: ReplayBuffer, sample: ReplayWindows, her: Hindsight, ratio: float,
+) -> dict[str, torch.Tensor]:
+    """Relabel gathered online windows before mixing in unmodified demonstrations."""
+    batch, rows, worlds = sample
+    steps = her.context_steps(batch.size(1))
+    if her.episode_end:
+        indices, complete = replay.episode_end(rows, worlds, steps)
+    else:
+        indices, complete = replay.future(rows, worlds, steps)
+        worlds = worlds[:, None]
+    obs = replay.storage["next", "observation"].select(her.observation_key)[indices, worlds]
+    memory = TensorDict({}, batch_size=obs.batch_size)
+    if her.fields:
+        memory = replay.storage["hindsight"][indices, worlds]
+        del batch["hindsight"]
+    attempt = torch.rand(complete.shape, device=complete.device) < ratio
+    return her.relabel(batch, memory, obs, complete, attempt)
+
+
 def sample_replay_batches(
     online: ReplayBuffer, prior: ReplayBuffer | None, batch_size: int,
-    prior_ratio: float, window: int, count: int, *, online_transform: Callable | None = None,
+    prior_ratio: float, window: int, count: int, *,
+    hindsight: Hindsight | None = None, her_ratio: float = 0.,
+    metrics: dict[str, torch.Tensor] | None = None,
 ) -> tuple[tuple[TensorDict, ...], int]:
-    """Sample ``count`` mixed batches in one vectorized gather."""
+    """Return count batches [batch_size, window] and the online prefix length."""
     if count < 1:
         raise ValueError("Replay batch count must be positive")
     prior_count = int(batch_size * prior_ratio) if prior is not None else 0
     online_count = batch_size - prior_count
-    online_chunks = (
-        online.sample_windows(online_count * count, window, transform=online_transform).chunk(count, dim=0)
-        if online_count else None
-    )
-    prior_chunks = (
-        prior.sample_windows(prior_count * count, window, allow_partial=True).chunk(count, dim=0)
-        if prior_count else None
-    )
+    online_chunks = prior_chunks = None
+    if online_count:
+        sample = online.sample_windows(online_count * count, window)
+        if hindsight is not None:
+            stats = _relabel(online, sample, hindsight, her_ratio)
+            if metrics is not None:
+                metrics.update(stats)
+        online_chunks = sample.batch.chunk(count, dim=0)
+    if prior_count:
+        sample = prior.sample_windows(prior_count * count, window, allow_partial=True)
+        prior_chunks = sample.batch.chunk(count, dim=0)
     if online_chunks is None:
         return prior_chunks, 0
     if prior_chunks is None:

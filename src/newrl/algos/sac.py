@@ -21,10 +21,11 @@ from newrl.algos.common.optimizer import build_optimizer
 from newrl.algos.common.policy_evaluation import (
     CRITIC_AGGREGATIONS, CriticAggregation, aggregate_critics, n_step_return,
 )
+from newrl.core.hindsight import Hindsight
 from newrl.core.learners import CollectionStats
 from newrl.algos.rollout import EpisodeStats, collect_rollout
 from newrl.algos.common.replay import (
-    ReplayBuffer, compact_observations, sample_replay_batches,
+    ReplayBuffer, compact_observations, make_hindsight, sample_replay_batches,
 )
 from newrl.algos.common.support import ValueSupport
 from newrl.utils.config import cs
@@ -288,7 +289,7 @@ class SAC(nn.Module):
                  device: torch.device | str = "cpu") -> None:
         super().__init__()
         self.cfg, self.reward_groups, self.num_envs = cfg, reward_groups, num_envs
-        self.hindsight = None
+        self.hindsight: Hindsight | None = None
         self.her_metrics = {}
         self.action_dim = action_dim
         self.noise = None if cfg.noise is None else ColoredNoise(cfg.noise, action_dim, num_envs, device)
@@ -424,13 +425,7 @@ class SAC(nn.Module):
     def _collect(self, env: "StatefulEnvironment", steps: int, carry: TensorDict) -> tuple[TensorDict, CollectionStats]:
         if self.replay is None:
             if self.cfg.her_ratio:
-                if not hasattr(env.mdp, "make_hindsight"):
-                    raise ValueError("This task does not support hindsight replay")
-                self.hindsight = env.mdp.make_hindsight()
-                if self.cfg.buffer_steps < self.hindsight.horizon:
-                    raise ValueError("Hindsight replay requires at least one horizon of buffer space")
-                if not set(self.hindsight.fields) <= set(env.output_mdp_fields):
-                    raise ValueError("Missing hindsight fields in task.output_mdp_fields")
+                self.hindsight = make_hindsight(env, self.cfg.buffer_steps, self.cfg.n_steps)
             self.replay = ReplayBuffer(
                 self.cfg.buffer_steps, self.num_envs, self.device,
                 compact=compact_observations(env),
@@ -502,7 +497,7 @@ class SAC(nn.Module):
             "observation", "action", ("mdp_state", "episode_step"),
             ("next", "observation"), ("next", "reward"), ("next", "terminated"), ("next", "done"),
         )
-        if self.hindsight is not None:
+        if self.hindsight is not None and self.hindsight.fields:
             row["hindsight"] = transition["next", "mdp_state"].select(*self.hindsight.fields)
         if self.replay.storage is None:
             self.replay.build(row)
@@ -520,20 +515,10 @@ class SAC(nn.Module):
             if self.value_norm is not None:
                 self.value_norm.update(reward.sum(-1, keepdim=True), done)
 
-    def _update(
-        self,
-        *,
-        diagnostics: bool = False,
-        sampled: tuple[TensorDict, int] | None = None,
+    def _update_critic(
+        self, batch: TensorDict, online_count: int, *, diagnostics: bool = False,
     ) -> dict[str, torch.Tensor]:
         cfg = self.cfg
-        if sampled is None:
-            (batch,), online_count = self._sample(cfg.n_steps, 1)
-            noise_shape = (cfg.batch_size, self.action_dim)
-            batch["target_action_noise"] = torch.randn(noise_shape, device=self.device).unsqueeze(1).expand(-1, cfg.n_steps, -1)
-            batch["target_smoothing_noise"] = torch.randn(noise_shape, device=self.device).unsqueeze(1).expand(-1, cfg.n_steps, -1)
-        else:
-            batch, online_count = sampled
         metrics = dict(self._critic_update(batch).items())
         if diagnostics and cfg.n_steps > 1 and online_count:
             # Prior rows follow the online rows and are excluded.
@@ -680,18 +665,9 @@ class SAC(nn.Module):
         return TensorDict(metrics, batch_size=[])
 
     def _update_actor(
-        self,
-        *,
-        diagnostics: bool = False,
-        sampled: tuple[TensorDict, int] | None = None,
+        self, batch: TensorDict, online_count: int, *, diagnostics: bool = False,
     ) -> dict[str, torch.Tensor]:
         cfg = self.cfg
-        if sampled is None:
-            (batch,), online_count = self._sample(1, 1)
-            batch = batch[:, 0]
-            batch["policy_noise"] = torch.randn(cfg.batch_size, self.action_dim, device=self.device)
-        else:
-            batch, online_count = sampled
         result = self._actor_update(batch)
         metrics = {key: result[key] for key in ("actor/loss", "actor/alpha", "actor/entropy",
                                                 "actor/entropy_gap", "actor/grad_norm")}
@@ -778,20 +754,13 @@ class SAC(nn.Module):
                            "actor/grad_norm": actor_grad,
                            "action": action}, batch_size=[])
 
-    def _sample(self, window: int, count: int):
+    def _sample(self, window: int, count: int) -> tuple[tuple[TensorDict, ...], int]:
+        """Sample count mixed batches [batch_size, window] for one update phase."""
+        cfg = self.cfg
         return sample_replay_batches(
-            self.replay, self.prior, self.cfg.batch_size, self.cfg.prior_data_ratio, window, count,
-            online_transform=self._relabel if self.hindsight is not None else None,
+            self.replay, self.prior, cfg.batch_size, cfg.prior_data_ratio, window, count,
+            hindsight=self.hindsight, her_ratio=cfg.her_ratio, metrics=self.her_metrics,
         )
-
-    def _relabel(self, batch: TensorDict, rows: torch.Tensor, worlds: torch.Tensor) -> None:
-        end, complete = self.replay.episode_end(rows, worlds, self.hindsight.horizon)
-        storage = self.replay.storage
-        memory = storage["hindsight"][end, worlds]
-        observation = storage["next", "observation"][end, worlds]
-        del batch["hindsight"]  # never part of the optimizer batch or prior schema
-        attempt = torch.rand(complete.shape, device=self.device) < self.cfg.her_ratio
-        self.her_metrics = self.hindsight.relabel(batch, memory, observation, complete, attempt)
 
     def train_op(self) -> dict[str, float]:
         cfg = self.cfg
@@ -802,8 +771,8 @@ class SAC(nn.Module):
         for index, critic_batch in enumerate(critic_batches):
             critic_batch["target_action_noise"] = action_noises[index].expand(-1, cfg.n_steps, -1)
             critic_batch["target_smoothing_noise"] = smoothing_noises[index].expand(-1, cfg.n_steps, -1)
-            metrics = self._update(
-                diagnostics=index == updates - 1, sampled=(critic_batch, critic_online),
+            metrics = self._update_critic(
+                critic_batch, critic_online, diagnostics=index == updates - 1,
             )
         metrics.update(self.her_metrics)
         actor_batches, actor_online = self._sample(1, cfg.update_every)
@@ -812,7 +781,7 @@ class SAC(nn.Module):
             actor_batch = actor_batch[:, 0]
             actor_batch["policy_noise"] = policy_noises[iteration]
             metrics.update(self._update_actor(
-                diagnostics=iteration == cfg.update_every - 1, sampled=(actor_batch, actor_online),
+                actor_batch, actor_online, diagnostics=iteration == cfg.update_every - 1,
             ))
         values = torch.stack(tuple(metrics.values())).cpu().tolist()
         return {**dict(zip(metrics, values, strict=True)), "replay/steps": float(self.replay.filled)}

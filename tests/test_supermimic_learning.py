@@ -74,7 +74,7 @@ class LearningTests(unittest.TestCase):
     def test_wrapped_replay_masks_after_boundaries_and_owns_samples(self):
         replay = self.learner.replay
         self.assertEqual(replay.filled,16)
-        sample = replay.sample_windows(128,4)
+        sample = replay.sample_windows(128,4).batch
         self.assertTrue(sample['valid'][:,0].all())
         self.assertTrue((~sample['valid']).any())
         done = sample['next','done']
@@ -88,7 +88,7 @@ class LearningTests(unittest.TestCase):
 
     def test_world_model_fits_real_successors_without_changing_actor(self):
         learner=self.learner
-        batch=learner.replay.sample_windows(32,2)
+        batch=learner.replay.sample_windows(32,2).batch
         def error():
             with torch.no_grad():
                 predicted=learner.wm.rollout(learner.mdp,batch['state'][:,0],batch['mdp_state'][:,0],batch['action'],mdp_step=learner._mdp_step)

@@ -97,6 +97,17 @@ class CompactReplayTest(unittest.TestCase):
             step = torch.where(done, torch.zeros_like(step), step + 1)
         return replay
 
+    def test_window_coordinates_after_wraparound(self) -> None:
+        replay = self.fill(13)
+        batch, rows, worlds = replay.sample_windows(64, 4, allow_partial=True)
+        self.assertEqual(batch.batch_size, (64, 4))
+        self.assertEqual(batch["valid"].shape, (64, 4, 1))
+        first = batch["observation", "proprio"][:, 0].long()
+        torch.testing.assert_close(rows, first[:, 0] % replay.capacity)
+        torch.testing.assert_close(worlds, first[:, 1])
+        expected = first[:, :1] + torch.arange(4) < self.steps
+        torch.testing.assert_close(batch["valid"].squeeze(-1), expected)
+
     def test_every_window_resolves_to_the_frame_it_saw(self) -> None:
         """A sampled row carries the grid that was in force when it was added.
 
@@ -104,7 +115,7 @@ class CompactReplayTest(unittest.TestCase):
         dense columns of the same row record.
         """
         replay = self.fill(self.steps)
-        batch = replay.sample_windows(64, 4)
+        batch = replay.sample_windows(64, 4).batch
         self.assertEqual(batch["observation", "extero"].shape, (64, 4, *GRID))
         self.assertEqual(batch["observation", "extero"].dtype, torch.float32)
         self.assertTrue(batch["valid"].all(), "a matched table evicts nothing")
@@ -128,9 +139,9 @@ class CompactReplayTest(unittest.TestCase):
         """Sampling twice resolves to the same frames."""
         replay = self.fill(self.steps)
         torch.manual_seed(7)
-        first = replay.sample_windows(16, 3)["observation", "extero"].clone()
+        first = replay.sample_windows(16, 3).batch["observation", "extero"].clone()
         torch.manual_seed(7)
-        second = replay.sample_windows(16, 3)["observation", "extero"]
+        second = replay.sample_windows(16, 3).batch["observation", "extero"]
         torch.testing.assert_close(first, second)
 
     def test_frames_resolve_exactly_as_added(self) -> None:
@@ -185,7 +196,7 @@ class CompactReplayTest(unittest.TestCase):
                 replay.build(row)
             replay.add(row)
             step = torch.where(done, torch.zeros_like(step), step + 1)
-        batch = replay.sample_windows(128, 2)
+        batch = replay.sample_windows(128, 2).batch
         self.assertFalse(batch["valid"].all(), "stale rows must be reported")
         self.assertGreater(replay.evicted, 0)
 
@@ -231,7 +242,7 @@ class CompactReplayTest(unittest.TestCase):
             if torch.equal(before[world], replay.frames["extero"][0])
         ]
         self.assertEqual(len(matches), 1, "exactly one world's table rows survive")
-        batch = replay.sample_windows(32, 2)
+        batch = replay.sample_windows(32, 2).batch
         self.assertTrue(batch["valid"].all(), "the kept world resolves cleanly")
         dense = batch["observation", "proprio"]
         step, world = dense[..., 0].to(torch.int64), dense[..., 1].to(torch.int64)
@@ -261,7 +272,7 @@ class SoleCompactGroupTest(unittest.TestCase):
         for step in range(20):
             replay.add(self.row(step, grid))
         self.assertEqual(list(replay.storage["observation"].keys()), [])
-        batch = replay.sample_windows(16, 2)
+        batch = replay.sample_windows(16, 2).batch
         self.assertTrue(batch["valid"].all())
         self.assertEqual(batch["observation", "extero"].shape, (16, 2, *GRID))
         step = batch["mdp_state", "episode_step"][..., 0]
@@ -364,12 +375,12 @@ class ArchiveTest(unittest.TestCase):
         self.fill(compact=True, ends=(9,)).save(self.path)
         loaded = ReplayBuffer.from_rollout(self.path)
         loaded.compute_return(0.9, lambda rewards: rewards["task"].sum(-1, keepdim=True))
-        batch = loaded.sample_windows(32, 3)
+        batch = loaded.sample_windows(32, 3).batch
         self.assertEqual(batch["observation", "extero"].shape, (32, 3, *GRID))
         self.assertEqual(loaded.evicted, 0)
         loaded.subsample_envs(0.5, seed=0)
         self.assertEqual(loaded.frames["extero"].shape[0], 1)
-        self.assertTrue(loaded.sample_windows(8, 2)["valid"].any())
+        self.assertTrue(loaded.sample_windows(8, 2).batch["valid"].any())
 
     def test_a_wrapped_ring_saves_oldest_first(self) -> None:
         """Saving after the ring wraps keeps chronological order."""

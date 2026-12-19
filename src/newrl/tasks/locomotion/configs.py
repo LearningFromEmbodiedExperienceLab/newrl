@@ -117,8 +117,8 @@ from newrl.tasks.locomotion.parkour import (
 )
 from newrl.tasks.locomotion.terms import (
     TrackVelocity,
-    VelocityCommandError,
     velocity_command,
+    twist_tracking,
 )
 from newrl.terrains import OfficeTerrainConfig, PlaneTerrainConfig
 from newrl.terrains.parkour import ParkourTerrainConfig
@@ -172,11 +172,7 @@ def _locomotion_task(
         # error penalty carries the pull home from far away, where the
         # exponentials flatten out and standing still is otherwise a local
         # optimum.
-        rewards["tracking"] = RewardGroup({
-            "track_xy_velocity": TrackVelocity(BodyLinearVelocity("robot", base, frame="yaw"), slice(0, 2), weight=2.0, sigma=0.5),
-            "xy_velocity_error": VelocityCommandError(BodyLinearVelocity("robot", base, frame="yaw"), slice(0, 2), weight=0.5),
-            "track_yaw_rate": TrackVelocity(BodyAngularVelocity("robot", base, frame="yaw"), slice(2, 3), weight=1.2, sigma=0.5),
-        })
+        rewards["tracking"] = twist_tracking("robot", base)
     rewards["regularization"] = RewardGroup(regularization)
     if gait:
         rewards["gait"] = RewardGroup(gait)
