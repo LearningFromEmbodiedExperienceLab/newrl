@@ -413,7 +413,20 @@ def SpotArmLoco(*, history: int = 1, contact_observation: bool = False, foot_sli
     return task
 
 
-def _parkour_terms(mdp: ParkourMDP, timeout: int, foot_positions: bool) -> None:
+def _parkour_terms(task: EnvironmentConfig, timeout: int, foot_positions: bool) -> None:
+    mdp = task.mdp
+    if task.robots["robot"] is assetx_as2w:
+        # The simpler courses contain only ground. Routes also have walls and roofs.
+        groups = ("ground",) if isinstance(task.terrain, ParkourRoutesConfig) else ()
+        task.sensors["upper_legs_ground"] = ContactSensorConfig(
+            "robot", r"(FL|FR|RL|RR)_(hip|thigh)", terrain_groups=groups,
+        )
+        if not isinstance(mdp, PerceptiveParkourMDP):
+            task.sensors["base_ground"] = ContactSensorConfig("robot", mdp.root_body, terrain_groups=groups)
+        mdp.rewards["ground_collision"] = RewardGroup({
+            "upper_legs": UndesiredContact("upper_legs_ground", weight=1.0),
+            "base": UndesiredContact("base_ground", weight=1.0),
+        })
     if foot_positions:
         mdp.observations["privileged"] = ObservationGroup({
             **dict(mdp.observations["privileged"].terms),
@@ -430,80 +443,196 @@ def _parkour_terms(mdp: ParkourMDP, timeout: int, foot_positions: bool) -> None:
     ))
 
 
-def AS2LocoParkour(
-    *, history: int = 1, stall_weight: float = 0.8, foot_positions: bool = False,
-) -> EnvironmentConfig:
-    task = _locomotion_task(
-        "AS2LocoParkour", assetx_as2, actions={"position": JointPosition(scale=0.4)},
-        base="base_link", feet=".*_foot", calves=r"(FL|FR|RL|RR)_calf",
-        rough=True, history=history, contact_observation=True, foot_slip_weight=0.05,
-        mdp_type=ParkourMDP,
+def _as2w_actions() -> dict[str, ActionConfig]:
+    actions: dict[str, ActionConfig] = {}
+    for leg in ("FL", "FR", "RL", "RR"):
+        actions[f"{leg}_position"] = JointPosition(joint_names=f"{leg}_(hip|thigh|calf)", scale=0.4)
+        actions[f"{leg}_velocity"] = JointVelocity(joint_names=f"{leg}_foot", scale=10.0)
+    return actions
+
+
+def _parkour_robot(robot: Callable[[], RobotConfig]) -> dict:
+    if robot is assetx_spot:
+        actions = {"position": JointPosition(scale=0.5, alpha=0.9)}
+        calves = r"(fl|fr|hl|hr)_lleg"
+    else:
+        actions = _as2w_actions() if robot is assetx_as2w else {"position": JointPosition(scale=0.4)}
+        calves = r"(FL|FR|RL|RR)_calf"
+    return dict(
+        robot=robot, actions=actions, base="base_link", feet=".*_foot", calves=calves,
+        rough=True, contact_observation=True, foot_slip_weight=None if robot is assetx_as2w else 0.05,
     )
+
+
+def _configure_parkour(
+    task: EnvironmentConfig, *,
+    stall_weight: float = 0.8, foot_positions: bool = False,
+) -> None:
     task.terrain = ParkourTerrainConfig()
-    _parkour_terms(task.mdp, timeout=450, foot_positions=foot_positions)
+    _parkour_terms(task, timeout=450, foot_positions=foot_positions)
     task.mdp.rewards["tracking"] = RewardGroup({
         "course": CourseTracking(BodyLinearVelocity("robot", "base_link"), stall_weight=stall_weight),
         "track_yaw_rate": TrackVelocity(
             BodyAngularVelocity("robot", "base_link", frame="yaw"), slice(2, 3), weight=0.6, sigma=0.5,
         ),
     })
+
+
+def AS2LocoParkour(
+    *, history: int = 1, stall_weight: float = 0.8, foot_positions: bool = False,
+) -> EnvironmentConfig:
+    task = _locomotion_task(
+        "AS2LocoParkour", **_parkour_robot(assetx_as2), history=history,
+        mdp_type=ParkourMDP,
+    )
+    _configure_parkour(task, stall_weight=stall_weight, foot_positions=foot_positions)
     return task
+
+
+def SpotLocoParkour(
+    *, history: int = 1, stall_weight: float = 0.8, foot_positions: bool = False,
+) -> EnvironmentConfig:
+    task = _locomotion_task(
+        "SpotLocoParkour", **_parkour_robot(assetx_spot), history=history,
+        mdp_type=ParkourMDP,
+    )
+    _configure_parkour(task, stall_weight=stall_weight, foot_positions=foot_positions)
+    return task
+
+
+def AS2WLocoParkour(
+    *, history: int = 1, stall_weight: float = 0.8, foot_positions: bool = False,
+) -> EnvironmentConfig:
+    task = _locomotion_task(
+        "AS2WLocoParkour", **_parkour_robot(assetx_as2w), history=history,
+        mdp_type=ParkourMDP,
+    )
+    _configure_parkour(task, stall_weight=stall_weight, foot_positions=foot_positions)
+    return task
+
+
+def _configure_parkour_diverse(
+    task: EnvironmentConfig, *,
+    stall_weight: float = 0.8, overspeed_cap: float = 0.1, foot_positions: bool = False,
+) -> None:
+    task.terrain = ParkourTerrainConfig(length=8.0, width=3.0)
+    _parkour_terms(task, timeout=750, foot_positions=foot_positions)
+    task.mdp.observations["command"] = ObservationGroup({"direction": CourseCommand()})
+    task.mdp.rewards["tracking"] = RewardGroup({"direction": DirectionTracking(stall_weight, overspeed_cap)})
 
 
 def AS2LocoParkourDiverse(
     *, history: int = 1, stall_weight: float = 0.8, overspeed_cap: float = 0.1, foot_positions: bool = False,
 ) -> EnvironmentConfig:
     task = _locomotion_task(
-        "AS2LocoParkourDiverse", assetx_as2, actions={"position": JointPosition(scale=0.4)},
-        base="base_link", feet=".*_foot", calves=r"(FL|FR|RL|RR)_calf",
-        rough=True, history=history, contact_observation=True, foot_slip_weight=0.05,
+        "AS2LocoParkourDiverse", **_parkour_robot(assetx_as2), history=history,
         mdp_type=DirectionParkourMDP,
     )
-    task.terrain = ParkourTerrainConfig(length=8.0, width=3.0)
-    _parkour_terms(task.mdp, timeout=750, foot_positions=foot_positions)
+    _configure_parkour_diverse(
+        task,
+        stall_weight=stall_weight, overspeed_cap=overspeed_cap, foot_positions=foot_positions,
+    )
+    return task
+
+
+def SpotLocoParkourDiverse(
+    *, history: int = 1, stall_weight: float = 0.8, overspeed_cap: float = 0.1, foot_positions: bool = False,
+) -> EnvironmentConfig:
+    task = _locomotion_task(
+        "SpotLocoParkourDiverse", **_parkour_robot(assetx_spot), history=history,
+        mdp_type=DirectionParkourMDP,
+    )
+    _configure_parkour_diverse(
+        task,
+        stall_weight=stall_weight, overspeed_cap=overspeed_cap, foot_positions=foot_positions,
+    )
+    return task
+
+
+def AS2WLocoParkourDiverse(
+    *, history: int = 1, stall_weight: float = 0.8, overspeed_cap: float = 0.1, foot_positions: bool = False,
+) -> EnvironmentConfig:
+    task = _locomotion_task(
+        "AS2WLocoParkourDiverse", **_parkour_robot(assetx_as2w), history=history,
+        mdp_type=DirectionParkourMDP,
+    )
+    _configure_parkour_diverse(
+        task,
+        stall_weight=stall_weight, overspeed_cap=overspeed_cap, foot_positions=foot_positions,
+    )
+    return task
+
+
+def _configure_parkour_routes(
+    task: EnvironmentConfig, *,
+    stall_weight: float = 0.8, overspeed_cap: float = 0.1, foot_positions: bool = False,
+) -> None:
+    task.terrain = ParkourRoutesConfig()
+    task.sensors["terrain_scan"] = replace(
+        task.sensors["terrain_scan"], rows=31, cols=31, forward_offset=0.8,
+    )
+    task.mdp.hold_steps = 1200
+    _parkour_terms(task, timeout=1200, foot_positions=foot_positions)
     task.mdp.observations["command"] = ObservationGroup({"direction": CourseCommand()})
     task.mdp.rewards["tracking"] = RewardGroup({"direction": DirectionTracking(stall_weight, overspeed_cap)})
-    return task
 
 
 def AS2LocoParkourRoutes(
     *, history: int = 1, stall_weight: float = 0.8, overspeed_cap: float = 0.1, foot_positions: bool = False,
 ) -> EnvironmentConfig:
     task = _locomotion_task(
-        "AS2LocoParkourRoutes", assetx_as2, actions={"position": JointPosition(scale=0.4)},
-        base="base_link", feet=".*_foot", calves=r"(FL|FR|RL|RR)_calf",
-        rough=True, history=history, contact_observation=True, foot_slip_weight=0.05,
+        "AS2LocoParkourRoutes", **_parkour_robot(assetx_as2), history=history,
         mdp_type=DirectionParkourMDP,
     )
-    task.terrain = ParkourRoutesConfig()
-    task.sensors["terrain_scan"] = replace(
-        task.sensors["terrain_scan"], rows=31, cols=31, forward_offset=0.8,
+    _configure_parkour_routes(
+        task,
+        stall_weight=stall_weight, overspeed_cap=overspeed_cap, foot_positions=foot_positions,
     )
-    task.mdp.hold_steps = 1200
-    _parkour_terms(task.mdp, timeout=1200, foot_positions=foot_positions)
-    task.mdp.observations["command"] = ObservationGroup({"direction": CourseCommand()})
-    task.mdp.rewards["tracking"] = RewardGroup({"direction": DirectionTracking(stall_weight, overspeed_cap)})
     return task
 
 
-def AS2LocoParkourPerceptive(
-    *, history: int = 1, scan: str = "perspective", depth: bool = True, stall_weight: float = 0.8,
+def SpotLocoParkourRoutes(
+    *, history: int = 1, stall_weight: float = 0.8, overspeed_cap: float = 0.1, foot_positions: bool = False,
+) -> EnvironmentConfig:
+    task = _locomotion_task(
+        "SpotLocoParkourRoutes", **_parkour_robot(assetx_spot), history=history,
+        mdp_type=DirectionParkourMDP,
+    )
+    _configure_parkour_routes(
+        task,
+        stall_weight=stall_weight, overspeed_cap=overspeed_cap, foot_positions=foot_positions,
+    )
+    return task
+
+
+def AS2WLocoParkourRoutes(
+    *, history: int = 1, stall_weight: float = 0.8, overspeed_cap: float = 0.1, foot_positions: bool = False,
+) -> EnvironmentConfig:
+    task = _locomotion_task(
+        "AS2WLocoParkourRoutes", **_parkour_robot(assetx_as2w), history=history,
+        mdp_type=DirectionParkourMDP,
+    )
+    _configure_parkour_routes(
+        task,
+        stall_weight=stall_weight, overspeed_cap=overspeed_cap, foot_positions=foot_positions,
+    )
+    return task
+
+
+def _configure_parkour_perceptive(
+    task: EnvironmentConfig, *,
+    scan: str = "perspective", depth: bool = True, stall_weight: float = 0.8,
     overspeed_cap: float = 0.1, collision_weight: float = 0.5,
     foothold_weight: float = 0., speed_floor: float = 1., stance_weight: float = 0.,
-) -> EnvironmentConfig:
+) -> None:
     """Perceptive routes with optional precision landing and speed tolerance."""
     if not 0 < speed_floor <= 1 or not 0 <= foothold_weight < float("inf"):
         raise ValueError("Expected speed_floor in (0, 1] and finite nonnegative foothold_weight")
-    task = _locomotion_task(
-        "AS2LocoParkourPerceptive", assetx_as2, actions={"position": JointPosition(scale=0.4)},
-        base="base_link", feet=".*_foot", calves=r"(FL|FR|RL|RR)_calf",
-        rough=True, history=history, contact_observation=True, foot_slip_weight=0.05,
-        mdp_type=PerceptiveParkourMDP,
-    )
+    robot = task.robots["robot"]
     task.terrain = ParkourRoutesConfig(roof_thickness=(0.40, 0.75))
     mdp = task.mdp
     mdp.hold_steps = 1200
-    _parkour_terms(mdp, timeout=1200, foot_positions=True)
+    _parkour_terms(task, timeout=1200, foot_positions=True)
     mdp.observations["command"] = ObservationGroup({"direction": CourseCommand()})
     mdp.rewards["tracking"] = RewardGroup({
         "direction": DirectionTracking(stall_weight, overspeed_cap, speed_floor=speed_floor),
@@ -511,12 +640,16 @@ def AS2LocoParkourPerceptive(
     if not 0 <= stance_weight < float("inf"):
         raise ValueError("Expected finite nonnegative stance_weight")
     if stance_weight:
-        mdp.rewards["stance"] = RewardGroup({"width": StanceWidth(stance_weight)})
+        feet = ("fl_foot", "fr_foot", "hl_foot", "hr_foot") if robot is assetx_spot else (
+            "FL_foot", "FR_foot", "RL_foot", "RR_foot",
+        )
+        mdp.rewards["stance"] = RewardGroup({"width": StanceWidth(stance_weight, feet=feet)})
     if foothold_weight:
         mdp.rewards["foothold"] = RewardGroup({"touchdown": PrecisionTouchdown(foothold_weight)})
     grid = dict(body="base_link", rows=25, cols=21, spacing=0.08, forward_offset=0.4)
+    height = {assetx_as2: 0.32, assetx_as2w: 0.40, assetx_spot: 0.52}[robot]
     if scan == "perspective":
-        task.sensors["terrain_scan"] = PerspectiveHeightMapConfig(**grid, nominal_height=0.32, ray_length=2.5)
+        task.sensors["terrain_scan"] = PerspectiveHeightMapConfig(**grid, nominal_height=height, ray_length=2.5)
         mdp.observations["extero"] = ObservationGroup({
             "scan": PerspectiveHeightMapObservation("terrain_scan", include_valid=True),
         })
@@ -526,7 +659,7 @@ def AS2LocoParkourPerceptive(
         raise ValueError("scan must be perspective or vertical")
     if depth:
         task.sensors["forward"] = CameraConfig(
-            body="base_link", pos=(0.33, 0., 0.04), rpy=(0., pi / 36, 0.),
+            body="base_link", pos=(0.45 if robot is assetx_spot else 0.33, 0., 0.04), rpy=(0., pi / 36, 0.),
             width=32, height=24, fov_y=pi / 2, max_depth=3.0, outputs=("depth",),
         )
         mdp.observations["depth"] = ObservationGroup({"forward": DepthCameraObservation("forward")})
@@ -540,6 +673,59 @@ def AS2LocoParkourPerceptive(
     mdp.rewards["collision"] = RewardGroup({
         name: UndesiredContact(f"base_{name}", weight=collision_weight) for name in ("wall", "ceiling")
     })
+
+
+def AS2LocoParkourPerceptive(
+    *, history: int = 1, scan: str = "perspective", depth: bool = True, stall_weight: float = 0.8,
+    overspeed_cap: float = 0.1, collision_weight: float = 0.5,
+    foothold_weight: float = 0., speed_floor: float = 1., stance_weight: float = 0.,
+) -> EnvironmentConfig:
+    task = _locomotion_task(
+        "AS2LocoParkourPerceptive", **_parkour_robot(assetx_as2), history=history,
+        mdp_type=PerceptiveParkourMDP,
+    )
+    _configure_parkour_perceptive(
+        task,
+        scan=scan, depth=depth, stall_weight=stall_weight,
+        overspeed_cap=overspeed_cap, collision_weight=collision_weight, foothold_weight=foothold_weight,
+        speed_floor=speed_floor, stance_weight=stance_weight,
+    )
+    return task
+
+
+def SpotLocoParkourPerceptive(
+    *, history: int = 1, scan: str = "perspective", depth: bool = True, stall_weight: float = 0.8,
+    overspeed_cap: float = 0.1, collision_weight: float = 0.5,
+    foothold_weight: float = 0., speed_floor: float = 1., stance_weight: float = 0.,
+) -> EnvironmentConfig:
+    task = _locomotion_task(
+        "SpotLocoParkourPerceptive", **_parkour_robot(assetx_spot), history=history,
+        mdp_type=PerceptiveParkourMDP,
+    )
+    _configure_parkour_perceptive(
+        task,
+        scan=scan, depth=depth, stall_weight=stall_weight,
+        overspeed_cap=overspeed_cap, collision_weight=collision_weight, foothold_weight=foothold_weight,
+        speed_floor=speed_floor, stance_weight=stance_weight,
+    )
+    return task
+
+
+def AS2WLocoParkourPerceptive(
+    *, history: int = 1, scan: str = "perspective", depth: bool = True, stall_weight: float = 0.8,
+    overspeed_cap: float = 0.1, collision_weight: float = 0.5,
+    foothold_weight: float = 0., speed_floor: float = 1., stance_weight: float = 0.,
+) -> EnvironmentConfig:
+    task = _locomotion_task(
+        "AS2WLocoParkourPerceptive", **_parkour_robot(assetx_as2w), history=history,
+        mdp_type=PerceptiveParkourMDP,
+    )
+    _configure_parkour_perceptive(
+        task,
+        scan=scan, depth=depth, stall_weight=stall_weight,
+        overspeed_cap=overspeed_cap, collision_weight=collision_weight, foothold_weight=foothold_weight,
+        speed_floor=speed_floor, stance_weight=stance_weight,
+    )
     return task
 
 
@@ -602,10 +788,7 @@ def G1LocoRough(*, history: int = 1, contact_observation: bool = False, foot_sli
 
 
 def AS2WLocoFlat(*, history: int = 1, contact_observation: bool = False, sphere_wheels: bool = False) -> EnvironmentConfig:
-    actions: dict[str, ActionConfig] = {}
-    for leg in ("FL", "FR", "RL", "RR"):
-        actions[f"{leg}_position"] = JointPosition(joint_names=f"{leg}_(hip|thigh|calf)", scale=0.4)
-        actions[f"{leg}_velocity"] = JointVelocity(joint_names=f"{leg}_foot", scale=10.0)
+    actions = _as2w_actions()
     task = _locomotion_task(
         "AS2WSphereLocoFlat" if sphere_wheels else "AS2WLocoFlat",
         assetx_as2w_sphere if sphere_wheels else assetx_as2w, actions=actions,
@@ -618,10 +801,7 @@ def AS2WLocoFlat(*, history: int = 1, contact_observation: bool = False, sphere_
 
 
 def AS2WLocoRough(*, history: int = 1, contact_observation: bool = False) -> EnvironmentConfig:
-    actions: dict[str, ActionConfig] = {}
-    for leg in ("FL", "FR", "RL", "RR"):
-        actions[f"{leg}_position"] = JointPosition(joint_names=f"{leg}_(hip|thigh|calf)", scale=0.4)
-        actions[f"{leg}_velocity"] = JointVelocity(joint_names=f"{leg}_foot", scale=10.0)
+    actions = _as2w_actions()
     task = _locomotion_task(
         "AS2WLocoRough",
         assetx_as2w, actions=actions,
@@ -632,10 +812,7 @@ def AS2WLocoRough(*, history: int = 1, contact_observation: bool = False) -> Env
 
 
 def AS2WSphereLocoFlat(*, history: int = 1, contact_observation: bool = False) -> EnvironmentConfig:
-    actions: dict[str, ActionConfig] = {}
-    for leg in ("FL", "FR", "RL", "RR"):
-        actions[f"{leg}_position"] = JointPosition(joint_names=f"{leg}_(hip|thigh|calf)", scale=0.4)
-        actions[f"{leg}_velocity"] = JointVelocity(joint_names=f"{leg}_foot", scale=10.0)
+    actions = _as2w_actions()
     task = _locomotion_task(
         "AS2WSphereLocoFlat",
         assetx_as2w_sphere, actions=actions,
@@ -674,7 +851,11 @@ def M20SLocoRough(*, history: int = 1, contact_observation: bool = False) -> Env
 
 for factory in (
     AnymalLocoFlat, AnymalLocoRough, SpotLocoFlat, SpotLocoRough, SpotLocoOffice, SpotArmLoco,
-    AS2LocoFlat, AS2LocoRough, AS2LocoParkour, AS2LocoParkourDiverse, AS2LocoParkourRoutes, AS2LocoParkourPerceptive, G1LocoFlat, G1LocoRough,
+    AS2LocoFlat, AS2LocoRough, G1LocoFlat, G1LocoRough,
+    AS2LocoParkour, SpotLocoParkour, AS2WLocoParkour,
+    AS2LocoParkourDiverse, SpotLocoParkourDiverse, AS2WLocoParkourDiverse,
+    AS2LocoParkourRoutes, SpotLocoParkourRoutes, AS2WLocoParkourRoutes,
+    AS2LocoParkourPerceptive, SpotLocoParkourPerceptive, AS2WLocoParkourPerceptive,
     AS2WLocoFlat, AS2WLocoRough, AS2WSphereLocoFlat, M20SLocoFlat, M20SLocoRough,
 ):
     cs.store(factory.__name__, factory, group="task", factory=True)

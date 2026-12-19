@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
 
-PROTOCOL = 16
+PROTOCOL = 17
 FRAME_MAGIC = b"NRF2"
 # Unacknowledged live-frame bytes and frames per client. Over a slow link or a
 # busy browser these bound the stale data queued in TCP and SSH buffers; the
@@ -310,6 +310,8 @@ class BrowserViewer(newton.viewer.ViewerNull):
         self._marker_poses = {}
         self._marker_vectors = {}
         self._marker_points = {}
+        self._scans = {}
+        self._scan_chunks = {}
         self._marker_trajectories = {}
         self._marker_curves = {}
         self._marker_bodies = {}
@@ -856,6 +858,23 @@ class BrowserViewer(newton.viewer.ViewerNull):
             np.where(np.isfinite(values).all(axis=1, keepdims=True), values, 0), "<f4"
         )
 
+    def add_scan(self, name, config):
+        self._scans[name] = {
+            "rows": config.rows, "cols": config.cols, "spacing": config.spacing,
+            "forward": config.forward_offset, "height": config.nominal_height,
+        }
+
+    def set_scan(self, name, sample):
+        """Pack one XYZ/yaw mount and a dense half-precision range grid per world."""
+        distances = sample["hit_pos_yaw"].norm(dim=-1).masked_fill(~sample["valid"], -1)
+        mount = torch.cat((sample["mount_pos_w"], sample["mount_yaw"]), dim=-1)
+        # Align the next chunk to four bytes even for odd grid sizes.
+        values = distances.flatten(1).half().view(torch.uint8)
+        packed = torch.cat((mount.contiguous().view(torch.uint8), values), dim=1).cpu().numpy()
+        padding = bytes(-packed.shape[1] % 4)
+        for world, row in enumerate(packed):
+            self._scan_chunks[f"scan/{world}/{name}"] = row.tobytes() + padding
+
     def set_marker_points(self, name: str, positions: "Tensor", valid: "Tensor") -> None:
         """Supply world-space point positions and a validity mask for each world."""
         marker = self._markers[name]
@@ -1088,6 +1107,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
         targets = self.body_positions + offsets[[world for world, _, _ in self.targets]]
         chunks = {f"pose/{name}": raw for name, raw in self.poses.items()}
         chunks.update((f"ghost/{name}", raw) for name, raw in self._ghost_poses.items())
+        chunks.update(self._scan_chunks)
         chunks["cameraBodies"] = _raw(self.camera_body_poses, "<f4")
         chunks["targets"] = _raw(targets, "<f4")
         chunks.update((f"vectors/{name}", raw) for name, raw in self._marker_vectors.items())
@@ -1160,6 +1180,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
         manifest = _Asset(json.dumps(
             {
                 "protocol": PROTOCOL,
+                "scans": self._scans,
                 "office": asdict(self._office) if self._office else None,
                 "meshes": meshes,
                 "instances": self.instances,

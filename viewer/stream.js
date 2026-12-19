@@ -7,6 +7,7 @@ const MAGIC = 0x3246524e; // "NRF2"
 const decoder = new TextDecoder();
 
 function decodeChunk(key, bytes, numWorlds) {
+  if (key.startsWith("scan/")) return bytes;
   const floats = (byteOffset, byteLength) =>
     new Float32Array(bytes.buffer, bytes.byteOffset + byteOffset, byteLength / 4);
   const ragged = (start, width) => {
@@ -47,11 +48,11 @@ export function buildFrame(header, chunks) {
   const frame = {
     id: header.id, epoch: header.epoch, time: header.time,
     markerPoses: header.markerPoses, markerBodies: header.markerBodies,
-    poses: {}, ghostPoses: {}, markerVectors: {}, markerPoints: {}, markerTrajectories: {}, markerCurves: {},
+    scans: {}, poses: {}, ghostPoses: {}, markerVectors: {}, markerPoints: {}, markerTrajectories: {}, markerCurves: {},
     cameraBodies: chunks.get("cameraBodies"), targets: chunks.get("targets"),
   };
   const groups = {
-    pose: frame.poses, ghost: frame.ghostPoses, vectors: frame.markerVectors,
+    scan: frame.scans, pose: frame.poses, ghost: frame.ghostPoses, vectors: frame.markerVectors,
     points: frame.markerPoints, trajectory: frame.markerTrajectories, curves: frame.markerCurves,
   };
   for (const [key, value] of chunks) {

@@ -358,6 +358,7 @@ class StanceWidth:
 
     weight: float
     limit: float = 0.36
+    feet: tuple[str, ...] = ("FL_foot", "FR_foot", "RL_foot", "RR_foot")
     _base: int = 0
     _feet: tuple[int, ...] = ()
     physical_fields: ClassVar = frozenset({("robot", "body_pose_w")})
@@ -369,7 +370,7 @@ class StanceWidth:
     def _initialize(self, scene: "Scene") -> Self:
         robot = scene.entities["robot"]
         (base,), _ = robot.find_bodies("base_link")
-        feet, _ = robot.find_bodies(("FL_foot", "FR_foot", "RL_foot", "RR_foot"), preserve_order=True)
+        feet, _ = robot.find_bodies(self.feet, preserve_order=True)
         return replace(self, _base=base, _feet=tuple(feet))
 
     def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:

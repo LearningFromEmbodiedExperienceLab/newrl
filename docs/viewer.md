@@ -121,8 +121,13 @@ newrl play task=SpotLocoOffice task.mdp.guidance_probability=1.0 num_envs=1
 
 Under **Markers → Sensors**, **Height scan (terrain_scan)** shows small
 green dots at first hits. **Scan rays (terrain_scan)** draws amber lines
-from the mount to those dots. Toggle them independently to inspect
-occlusion at walls and stairs. Missed rays have no marker.
+from the mount to those dots and starts hidden. Toggle them independently
+to inspect occlusion at walls and stairs. Missed rays have no marker.
+For perspective scans the browser reconstructs both overlays from one
+FP16 range per ray and the mount position and yaw at capture time. Live
+playback streams only the selected world's scan and omits it when both
+overlays are hidden. Timeline frames retain all scan data for replay.
+These display settings leave policy observations unchanged.
 
 The **Building** panel controls a visual copy of the
 static terrain. **Auto** follows the selected target's elevation even in free

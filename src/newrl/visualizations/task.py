@@ -9,6 +9,7 @@ import torch
 from newrl.core.visualization import VISUALIZATION_INPUTS
 from newrl.core.markers import Marker, RobotGhost
 from newrl.sensors.contact import ContactSensor
+from .height_map import HeightScan
 
 if TYPE_CHECKING:
     from tensordict import TensorDict
@@ -102,9 +103,18 @@ class TaskVisualizationPlayback:
             key for term, _ in self.components for key in term.input_fields
         ))
         self.inputs: TensorDict | None = None
-        self.field_plan = env.scene.resolve_physical_fields(
-            set().union(*(term.physical_fields for term, _ in self.components))
-        )
+        # Perspective scans share a compact browser payload for hits and rays.
+        self.scans = {
+            term.sensor for term, _ in self.components if isinstance(term, HeightScan) and term.perspective
+        }
+        fields = set()
+        for term, _ in self.components:
+            if isinstance(term, HeightScan) and term.perspective:
+                self.viewer.add_scan(term.sensor, env.scene.sensors[term.sensor].config)
+                fields.update((term.sensor, key) for key in ("hit_pos_yaw", "valid", "mount_pos_w", "mount_yaw"))
+            else:
+                fields.update(term.physical_fields)
+        self.field_plan = env.scene.resolve_physical_fields(fields)
         for name, fields in self.field_plan.items():
             if name in env.scene.sensors and name not in active_sensors:
                 raise ValueError(f"Task visualization requires an active sensor: {name}")
@@ -169,7 +179,11 @@ class TaskVisualizationPlayback:
         with env._stream():
             if self.components:
                 physical = env.scene.read(env.state, env.observables, field_plan=self.field_plan)
+                for name in self.scans:
+                    self.viewer.set_scan(name, physical[name])
                 for term, _ in self.components:
+                    if isinstance(term, HeightScan) and term.perspective:
+                        continue
                     if term.input_fields and self.inputs is None:
                         continue
                     for name, sample in term.sample(

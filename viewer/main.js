@@ -14,6 +14,7 @@ import { setupOffice } from "./office.js";
 import { setupCameraPreview } from "./camera-preview.js";
 import { setupRecording } from "./recording.js";
 import { setupTimeline } from "./timeline.js";
+import { scanDirections, reconstructScan } from "./scan.js";
 import { connectStream } from "./stream.js";
 
 const status = document.querySelector("#status");
@@ -467,7 +468,7 @@ async function main() {
   while (!(manifest = await latest("/scene.json", {cache: "no-cache"}, headers => {
     sceneTag = headers.get("ETag");
   }))) await delay(150);
-  if (manifest.protocol !== 16) {
+  if (manifest.protocol !== 17) {
     throw new Error("Viewer protocol mismatch. Rebuild the viewer on the simulation host and reload.");
   }
   if (manifest.training) setupTraining();
@@ -561,6 +562,13 @@ async function main() {
     return {input, body, image};
   });
   const markers = addMarkers(scene, manifest.markers, sections);
+  const scans = Object.entries(manifest.scans).map(([name, grid]) => {
+    const hits = markers.find(marker => marker.spec.name === name + "/hits");
+    const rays = markers.find(marker => marker.spec.name === name + "/rays");
+    const scan = {name, directions: scanDirections(grid), hits, rays};
+    hits.scan = rays.scan = scan;
+    return scan;
+  });
   sections.finish();
   const cloudOffset = new THREE.Vector3();
   function placeCloud(cloud, spec) {
@@ -898,9 +906,15 @@ async function main() {
       if (names.includes("Ground") || names.includes("Scan mesh")) continue;
       if (!names.some(layer => layers.get(layer)?.checked)) keys.push(`pose/${name}`);
     }
+    const selected = manifest.targets[Number(targetSelect.value)]?.world;
+    for (const {name, hits, rays} of scans) {
+      for (let world = 0; world < manifest.numWorlds; world++) {
+        if (world !== selected || !(hits.input.checked || rays.input.checked)) keys.push(`scan/${world}/${name}`);
+      }
+    }
     for (const {spec, input} of ghosts) if (!input.checked) keys.push(`ghost/${spec.name}`);
-    for (const {spec, input} of markers) {
-      if (!input.checked) keys.push(...["vectors", "points", "trajectory", "curves"].map(kind => `${kind}/${spec.name}`));
+    for (const {spec, input, scan} of markers) {
+      if (!scan && !input.checked) keys.push(...["vectors", "points", "trajectory", "curves"].map(kind => `${kind}/${spec.name}`));
     }
     return keys;
   };
@@ -962,22 +976,24 @@ async function main() {
           root.visible = marker.line.geometry.instanceCount > 0;
           continue;
         }
+        const bytes = marker.scan && selected && to.scans[`${selected.world}/${marker.scan.name}`];
+        const scan = bytes && reconstructScan(bytes, marker.scan.directions);
         if (spec.kind === "bezier") {
-          const entry = to.markerCurves[spec.name];
-          const controls = selected && entry?.world(selected.world);
+          const entry = scan ?? to.markerCurves[spec.name];
+          const controls = scan ? scan.lines : selected && entry?.world(selected.world);
           root.visible = Boolean(controls?.length);
           if (!root.visible) continue;
           root.position.fromArray(selected.offset);
           if (marker.drawn !== entry || marker.drawnWorld !== selected.world) {
             marker.drawn = entry;
             marker.drawnWorld = selected.world;
-            drawCurves(marker, entry.degree, controls);
+            drawCurves(marker, scan ? 1 : entry.degree, controls);
           }
           root.visible = marker.curves.geometry.instanceCount > 0;
           continue;
         }
         if (spec.kind === "points") {
-          const positions = selected && to.markerPoints[spec.name]?.world(selected.world);
+          const positions = scan ? scan.points : selected && to.markerPoints[spec.name]?.world(selected.world);
           const count = (positions?.length ?? 0) / 3;
           root.visible = count > 0;
           if (!root.visible) continue;

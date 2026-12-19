@@ -1,4 +1,4 @@
-"""Compare deterministic AS2 crossings on an equal number of trials per course and level."""
+"""Compare deterministic parkour crossings on an equal number of trials per course and level."""
 
 import argparse
 import json

@@ -1,6 +1,10 @@
 """Geometry and observation checks for the mount-origin terrain scan."""
 
 import unittest
+import json
+import shutil
+import subprocess
+from pathlib import Path
 from math import sqrt
 from types import SimpleNamespace
 
@@ -94,6 +98,46 @@ class PerspectiveScanTests(unittest.TestCase):
             HeightMapConfig(rows=31, cols=21, spacing=0.1, forward_offset=0.8)
         )
         self.assertAlmostEqual(vertical["height"][0, 0, 0].item(), -0.5)
+
+    @unittest.skipUnless(shutil.which("node") and (Path(__file__).parents[1] / "viewer/node_modules/three").exists(),
+                         "Browser viewer dependencies required")
+    def test_browser_scan_round_trip(self):
+        from newrl.visualizations.browser import BrowserViewer, _Frame
+
+        viewer = SimpleNamespace(_scans={}, _scan_chunks={})
+        config = PerspectiveHeightMapConfig(rows=25, cols=21, ray_length=2.5, update_every=2)
+        sensor, data = self.scan(config)
+        self.poses[0, 5:7] = torch.tensor([0., 1.])
+        sensor.sample(self.state)
+        current = sensor.read(self.state, sensor.fields)
+        torch.testing.assert_close(current, data)
+        BrowserViewer.add_scan(viewer, "scan", config)
+        BrowserViewer.set_scan(viewer, "scan", current)
+        chunks = {**viewer._scan_chunks, "targets": bytes(24)}
+        frame = _Frame(1, {"id": 1}, chunks, {}).keyframe()
+        script = """
+            import {readFileSync} from "node:fs";
+            import {decodeMessage, buildFrame} from "./stream.js";
+            import {scanDirections, reconstructScan} from "./scan.js";
+            const directions = scanDirections(JSON.parse(process.argv[1]));
+            const {header, chunks} = decodeMessage(Uint8Array.from(readFileSync(0)).buffer, new Map(), 2);
+            const frame = buildFrame(header, chunks);
+            console.log(JSON.stringify([0, 1].map(world => {
+              const scan = reconstructScan(frame.scans[world + "/scan"], directions);
+              return [[...scan.points], [...scan.lines]];
+            })));
+        """
+        result = subprocess.check_output(
+            ["node", "--input-type=module", "-e", script, json.dumps(viewer._scans["scan"])],
+            input=frame, cwd=Path(__file__).parents[1] / "viewer",
+        )
+        for i, (points, lines) in enumerate(json.loads(result)):
+            expected = data["hit_pos_w"][i][data["valid"][i]]
+            points = torch.tensor(points).reshape(-1, 3)
+            lines = torch.tensor(lines).reshape(-1, 2, 3)
+            torch.testing.assert_close(points, expected, atol=0.001, rtol=0)
+            torch.testing.assert_close(lines[:, 1], points)
+            torch.testing.assert_close(lines[:, 0], data["mount_pos_w"][i].expand_as(points))
 
     def test_misses_channels_and_mirroring(self):
         _, data = self.scan(PerspectiveHeightMapConfig(ray_length=0.6))

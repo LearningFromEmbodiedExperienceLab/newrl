@@ -92,6 +92,7 @@ def _sample_height_map(
     hit_pos: wp.array3d[wp.vec3],
     hit_yaw: wp.array3d[wp.vec3],
     mount: wp.array[wp.vec3],
+    mount_yaw: wp.array[wp.float32],
 ) -> None:
     world, row, col = wp.tid()
     if not active[world]:
@@ -114,6 +115,7 @@ def _sample_height_map(
         local = wp.normalize(wp.vec3(x, y, -nominal_height))
         if row == 0 and col == 0:
             mount[world] = body
+            mount_yaw[world] = yaw
     direction = wp.vec3(c * local[0] - s * local[1], s * local[0] + c * local[1], local[2])
     hit = wp.mesh_query_ray(mesh, origin, direction, ray_length)
     valid[world, row, col] = hit.result
@@ -139,7 +141,7 @@ class HeightMap(Sensor):
     @override
     def fields(self) -> tuple[str, ...]:
         if isinstance(self.config, PerspectiveHeightMapConfig):
-            return ("hit_pos_yaw", "mount_pos_w", "valid", "hit_pos_w")
+            return ("hit_pos_yaw", "mount_pos_w", "mount_yaw", "valid", "hit_pos_w")
         return ("height", "valid", "hit_pos_w")
 
     def visualizations(self, name: str) -> tuple["TaskVisualization", ...]:
@@ -159,12 +161,15 @@ class HeightMap(Sensor):
         self._valid = wp.zeros(grid, dtype=wp.bool, device=device)
         self._hit_pos = wp.zeros(grid, dtype=wp.vec3, device=device)
         self._views = {"valid": wp.to_torch(self._valid), "hit_pos_w": wp.to_torch(self._hit_pos)}
-        self._height = self._hit_yaw = self._mount = None
+        self._height = self._hit_yaw = self._mount = self._mount_yaw = None
         if isinstance(self.config, PerspectiveHeightMapConfig):
             self._hit_yaw = wp.zeros(grid, dtype=wp.vec3, device=device)
             self._mount = wp.zeros(worlds, dtype=wp.vec3, device=device)
             self._views["hit_pos_yaw"] = wp.to_torch(self._hit_yaw)
             self._views["mount_pos_w"] = wp.to_torch(self._mount)
+            # Keep the orientation at capture time for scans held across control steps.
+            self._mount_yaw = wp.zeros(worlds, dtype=wp.float32, device=device)
+            self._views["mount_yaw"] = wp.to_torch(self._mount_yaw).unsqueeze(-1)
         else:
             self._height = wp.zeros(grid, dtype=wp.float32, device=device)
             self._views["height"] = wp.to_torch(self._height)
@@ -198,7 +203,7 @@ class HeightMap(Sensor):
                 config.ray_start_height if isinstance(config, HeightMapConfig) else 0.0,
                 config.nominal_height if isinstance(config, PerspectiveHeightMapConfig) else 0.0,
                 config.ray_length, wp.uint64(self._mesh.id),
-                self._height, self._valid, self._hit_pos, self._hit_yaw, self._mount,
+                self._height, self._valid, self._hit_pos, self._hit_yaw, self._mount, self._mount_yaw,
             ],
             device=self.model.device,
         )

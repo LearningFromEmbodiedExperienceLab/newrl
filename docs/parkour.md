@@ -1,4 +1,33 @@
-# AS2 parkour
+# Parkour with AS2, Spot and AS2W
+
+Choose a robot prefix (`AS2`, `Spot` or `AS2W`) and append `LocoParkour`,
+`LocoParkourDiverse`, `LocoParkourRoutes` or `LocoParkourPerceptive`.
+Each combination builds a separate task and policy. Course geometry and
+difficulty are shared, so the same overhang demands more crouching from Spot.
+Spot uses filtered leg position targets. AS2W adds four wheel velocity targets
+and omits the foot slip cost because a loaded wheel can roll. All AS2W
+parkour presets deduct 1.0 per hip, thigh or base in loaded ground contact
+each control step. Wall and ceiling contacts are excluded from this penalty.
+The perceptive
+presets use the same scan and depth resolutions with nominal scan heights of
+0.32 m for AS2, 0.52 m for Spot and 0.40 m for AS2W. Spot's camera sits 0.45 m
+forward of its base origin.
+
+For a short run on all eight courses, substitute either robot name below.
+
+```sh
+uv run newrl train task=SpotLocoParkourPerceptive task.num_envs=2048 \
+  task.terrain.seed=42 seed=42 algo=ppo_shared algo.entropy_coef=0.005 \
+  algo.symmetry_coef=1.0 algo.num_epochs=2 algo.num_minibatches=16 \
+  algo.clamp_reward=true iterations=300 checkpoint_interval=100 \
+  logger.enabled=false memory_profile_iters=0 status=false
+uv run python scripts/evaluate_parkour.py "$CKPT" --seed 511 --trials 16
+```
+
+Set `CKPT` to a saved checkpoint before evaluation. Use `newrl play
+checkpoint="$CKPT"` and select **Task settings** to inspect a course and level.
+
+## AS2 baseline
 
 Train a simulation policy from scratch with a 21 × 15 height map, a validity
 channel, proprioception, contacts and privileged simulator readings. The actor

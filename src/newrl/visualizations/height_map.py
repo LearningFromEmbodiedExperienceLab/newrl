@@ -44,7 +44,7 @@ class HeightScan:
             return (hits,)
         rays = Marker(
             name=f"{self.sensor}/rays", kind="bezier", segments=1, size=0.003,
-            color=0xFFAE42, group=f"Scan rays ({self.sensor})",
+            color=0xFFAE42, visible=False, group=f"Scan rays ({self.sensor})",
         )
         return hits, rays
 

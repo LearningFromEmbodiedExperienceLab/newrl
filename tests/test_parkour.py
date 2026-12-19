@@ -12,7 +12,7 @@ from newrl.core.env import StatefulEnvironment, StatelessEnvironment
 from newrl.tasks.locomotion.configs import AS2LocoParkour, AS2LocoParkourDiverse
 from newrl.tasks.locomotion.parkour import CourseFinish, CourseTracking, DirectionTracking, PrecisionTouchdown, StanceWidth
 from newrl.terrains.parkour import COURSES, FINISH, ParkourTerrainConfig
-from newrl.utils.config import dump, load
+from newrl.utils.config import cs, dump, load
 
 
 class ParkourTests(unittest.TestCase):
@@ -38,6 +38,64 @@ class ParkourTests(unittest.TestCase):
         env.reset()
         self.assertEqual(env.mdp_state["course"].flatten().tolist(), [0, 1, 2])
         self.assertEqual(env.mdp_state["level"].flatten().tolist(), [0] * 3)
+
+    def test_alternative_robots(self):
+        for robot in ("Spot", "AS2W"):
+            rough = cs.get("task", robot + "LocoRough")
+            for variant in ("", "Diverse", "Routes", "Perceptive"):
+                name = robot + "LocoParkour" + variant
+                with self.subTest(task=name):
+                    task = cs.get("task", name)
+                    self.assertEqual(task.name, name)
+                    self.assertEqual(task, load(dump(task)))
+                    self.assertEqual(task.robots, rough.robots)
+                    self.assertEqual(task.mdp.actions, rough.mdp.actions)
+                    self.assertEqual("gait" in task.mdp.rewards, robot == "Spot")
+                    self.assertEqual("ground_collision" in task.mdp.rewards, robot == "AS2W")
+                    if robot == "AS2W":
+                        groups = ("ground",) if variant in ("Routes", "Perceptive") else ()
+                        for sensor in ("base_ground", "upper_legs_ground"):
+                            self.assertEqual(task.sensors[sensor].terrain_groups, groups)
+                    self.assertEqual(task.terrain, cs.get("task", "AS2LocoParkour" + variant).terrain)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_alternative_robot_rollouts(self):
+        for robot, dim in (("Spot", 12), ("AS2W", 16)):
+            for variant in ("", "Diverse", "Routes", "Perceptive"):
+                name = robot + "LocoParkour" + variant
+                with self.subTest(task=name):
+                    if variant == "Perceptive":
+                        name += "(stance_weight=20.0,foothold_weight=1.0)"
+                    task = replace(cs.get("task", name), num_envs=8, compile_mdp=False, graph_capture=False)
+                    env = StatefulEnvironment(task)
+                    self.assertEqual(env.action_dim, dim)
+                    if robot == "AS2W":
+                        upper = env.scene.sensors["upper_legs_ground"].body_names
+                        self.assertEqual({body.rsplit("/", 1)[-1] for body in upper}, {
+                            f"{leg}_{part}" for leg in ("FL", "FR", "RL", "RR") for part in ("hip", "thigh")
+                        })
+                        base = env.scene.sensors["base_ground"].body_names
+                        self.assertEqual([body.rsplit("/", 1)[-1] for body in base], ["base_link"])
+                    env.reset()
+                    decision = TensorDict({"action": torch.zeros(8, dim, device=env.device)}, [8])
+                    result = env.step_(decision)["next"]
+                    self.assertTrue(torch.isfinite(result["observation", "extero"]).all())
+                    if variant == "Perceptive":
+                        self.assertTrue(torch.isfinite(result["reward", "stance"]).all())
+                        self.assertTrue(torch.isfinite(result["observation", "depth"]).all())
+                    del env
+
+    def test_as2w_ground_collision_counts_loaded_bodies(self):
+        task = cs.get("task", "AS2WLocoParkourPerceptive")
+        terms = dict(task.mdp.rewards["ground_collision"].terms)
+        physical = TensorDict({
+            "upper_legs_ground": {"loaded": torch.zeros(3, 8, dtype=torch.bool)},
+            "base_ground": {"loaded": torch.tensor([[False], [False], [True]])},
+        }, [3])
+        physical["upper_legs_ground", "loaded"][1:, :2] = True
+        state = TensorDict({}, [3])
+        total = sum(term(physical, state) for term in terms.values())
+        torch.testing.assert_close(total, torch.tensor([[0.], [-2.], [-3.]]))
 
     def test_config_and_courses(self):
         task = AS2LocoParkour(history=2)
