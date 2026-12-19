@@ -24,7 +24,7 @@ from newrl.algos.common.policy_evaluation import (
 from newrl.core.learners import CollectionStats
 from newrl.algos.rollout import EpisodeStats, collect_rollout
 from newrl.algos.common.replay import (
-    ReplayBuffer, compact_observations, sample_replay_batches, sample_replay_mix,
+    ReplayBuffer, compact_observations, sample_replay_batches,
 )
 from newrl.algos.common.support import ValueSupport
 from newrl.utils.config import cs
@@ -106,6 +106,8 @@ class SACConfig:
     critic_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
     prior_data: str | None = None
     prior_data_ratio: float = 0.4
+    # Probability of attempting hindsight relabeling within the online portion.
+    her_ratio: float = 0.0
     prior_reset_probability: float = 0.0
     prior_fraction: float = 1.0
     prior_fraction_seed: int = 0
@@ -157,6 +159,10 @@ class SACConfig:
             raise ValueError("SAC amp must be 'none' or 'bf16'")
         if not 0 <= self.prior_data_ratio <= 1 or not 0 < self.prior_fraction <= 1:
             raise ValueError("Invalid prior sampling ratio or fraction")
+        if not 0 <= self.her_ratio <= 1:
+            raise ValueError("her_ratio must be between zero and one")
+        if self.her_ratio and self.prior_data and self.prior_data_ratio == 1:
+            raise ValueError("Hindsight replay requires online samples")
         if not 0 <= self.prior_reset_probability <= 1:
             raise ValueError("prior_reset_probability must be between zero and one")
 
@@ -282,6 +288,8 @@ class SAC(nn.Module):
                  device: torch.device | str = "cpu") -> None:
         super().__init__()
         self.cfg, self.reward_groups, self.num_envs = cfg, reward_groups, num_envs
+        self.hindsight = None
+        self.her_metrics = {}
         self.action_dim = action_dim
         self.noise = None if cfg.noise is None else ColoredNoise(cfg.noise, action_dim, num_envs, device)
         self.actor = Actor(policy_dim, action_dim, cfg.actor_hidden, cfg.actor_architecture, cfg.residual_norm,
@@ -415,6 +423,14 @@ class SAC(nn.Module):
 
     def _collect(self, env: "StatefulEnvironment", steps: int, carry: TensorDict) -> tuple[TensorDict, CollectionStats]:
         if self.replay is None:
+            if self.cfg.her_ratio:
+                if not hasattr(env.mdp, "make_hindsight"):
+                    raise ValueError("This task does not support hindsight replay")
+                self.hindsight = env.mdp.make_hindsight()
+                if self.cfg.buffer_steps < self.hindsight.horizon:
+                    raise ValueError("Hindsight replay requires at least one horizon of buffer space")
+                if not set(self.hindsight.fields) <= set(env.output_mdp_fields):
+                    raise ValueError("Missing hindsight fields in task.output_mdp_fields")
             self.replay = ReplayBuffer(
                 self.cfg.buffer_steps, self.num_envs, self.device,
                 compact=compact_observations(env),
@@ -433,6 +449,12 @@ class SAC(nn.Module):
                         raise ValueError("Prior critic observation dimensions do not match the environment")
                 if set(data["next", "reward"].keys()) != set(self.reward_groups):
                     raise ValueError("Prior reward groups do not match the environment")
+                if self.cfg.prior_reset_probability:
+                    if not self.prior.checkpoint_rows:
+                        raise ValueError("Prior resets require a checkpointed archive")
+                    missing = set(env.mdp.replay_fields) - set(self.prior.checkpoint_rows[0][1].keys())
+                    if missing:
+                        raise ValueError(f"Rebuild prior checkpoints with missing MDP fields: {sorted(missing)}")
                 self.prior.subsample_envs(self.cfg.prior_fraction, self.cfg.prior_fraction_seed)
                 self.prior.compute_return(
                     self.cfg.gamma,
@@ -480,6 +502,8 @@ class SAC(nn.Module):
             "observation", "action", ("mdp_state", "episode_step"),
             ("next", "observation"), ("next", "reward"), ("next", "terminated"), ("next", "done"),
         )
+        if self.hindsight is not None:
+            row["hindsight"] = transition["next", "mdp_state"].select(*self.hindsight.fields)
         if self.replay.storage is None:
             self.replay.build(row)
         self.replay.add(row)
@@ -504,9 +528,7 @@ class SAC(nn.Module):
     ) -> dict[str, torch.Tensor]:
         cfg = self.cfg
         if sampled is None:
-            batch, online_count = sample_replay_mix(
-                self.replay, self.prior, cfg.batch_size, cfg.prior_data_ratio, cfg.n_steps,
-            )
+            (batch,), online_count = self._sample(cfg.n_steps, 1)
             noise_shape = (cfg.batch_size, self.action_dim)
             batch["target_action_noise"] = torch.randn(noise_shape, device=self.device).unsqueeze(1).expand(-1, cfg.n_steps, -1)
             batch["target_smoothing_noise"] = torch.randn(noise_shape, device=self.device).unsqueeze(1).expand(-1, cfg.n_steps, -1)
@@ -665,7 +687,7 @@ class SAC(nn.Module):
     ) -> dict[str, torch.Tensor]:
         cfg = self.cfg
         if sampled is None:
-            batch, online_count = sample_replay_mix(self.replay, self.prior, cfg.batch_size, cfg.prior_data_ratio, 1)
+            (batch,), online_count = self._sample(1, 1)
             batch = batch[:, 0]
             batch["policy_noise"] = torch.randn(cfg.batch_size, self.action_dim, device=self.device)
         else:
@@ -756,12 +778,25 @@ class SAC(nn.Module):
                            "actor/grad_norm": actor_grad,
                            "action": action}, batch_size=[])
 
+    def _sample(self, window: int, count: int):
+        return sample_replay_batches(
+            self.replay, self.prior, self.cfg.batch_size, self.cfg.prior_data_ratio, window, count,
+            online_transform=self._relabel if self.hindsight is not None else None,
+        )
+
+    def _relabel(self, batch: TensorDict, rows: torch.Tensor, worlds: torch.Tensor) -> None:
+        end, complete = self.replay.episode_end(rows, worlds, self.hindsight.horizon)
+        storage = self.replay.storage
+        memory = storage["hindsight"][end, worlds]
+        observation = storage["next", "observation"][end, worlds]
+        del batch["hindsight"]  # never part of the optimizer batch or prior schema
+        attempt = torch.rand(complete.shape, device=self.device) < self.cfg.her_ratio
+        self.her_metrics = self.hindsight.relabel(batch, memory, observation, complete, attempt)
+
     def train_op(self) -> dict[str, float]:
         cfg = self.cfg
         updates = cfg.update_every * cfg.utd_ratio
-        critic_batches, critic_online = sample_replay_batches(
-            self.replay, self.prior, cfg.batch_size, cfg.prior_data_ratio, cfg.n_steps, updates,
-        )
+        critic_batches, critic_online = self._sample(cfg.n_steps, updates)
         action_noises = torch.randn(updates, cfg.batch_size, 1, self.action_dim, device=self.device)
         smoothing_noises = torch.randn(updates, cfg.batch_size, 1, self.action_dim, device=self.device)
         for index, critic_batch in enumerate(critic_batches):
@@ -770,9 +805,8 @@ class SAC(nn.Module):
             metrics = self._update(
                 diagnostics=index == updates - 1, sampled=(critic_batch, critic_online),
             )
-        actor_batches, actor_online = sample_replay_batches(
-            self.replay, self.prior, cfg.batch_size, cfg.prior_data_ratio, 1, cfg.update_every,
-        )
+        metrics.update(self.her_metrics)
+        actor_batches, actor_online = self._sample(1, cfg.update_every)
         policy_noises = torch.randn(cfg.update_every, cfg.batch_size, self.action_dim, device=self.device)
         for iteration, actor_batch in enumerate(actor_batches):
             actor_batch = actor_batch[:, 0]

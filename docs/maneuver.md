@@ -1,7 +1,7 @@
 # Maneuver tasks for trajectory-optimization priors
 
 `ManeuverMDP` scores executed behavior from simulator state and task memory. It
-has no trajectory reference or imitation reward. Its fixed `ManeuverGoal`
+has no trajectory reference or imitation reward. Its nominal `ManeuverGoal`
 specifies a world-frame XY landing displacement, a signed rotation about a
 body-local axis, a horizon, and success tolerances. Positive rotation follows
 the right-hand rule. The template accumulates successive quaternion changes,
@@ -37,10 +37,9 @@ velocity. Initial airborne motion is ignored until ground contact has occurred.
 
 Record a native transition and its decision-time simulator and MDP checkpoint
 at every step. The task must be the same during prior generation and online
-training. Matching priors for the four built-in presets live in
-`../jump-priors/native`. Run `jump-priors/collect_native.py` to optimize
-controls against the task outcome and recollect a checkpointed archive. Each
-archive currently contains 32 successful rollouts of one action sequence.
+training. Use the stationary prior generator in newrl-mpc. For JumpTurn,
+shoot at the nominal half-turn and retain the commanded angle and the first
+qualified touchdown angle in every checkpoint.
 
 ## Decomposed reward presets
 
@@ -68,17 +67,40 @@ Keep SAC gamma at 0.99 for the supplied archives. The shaped command adds last
 support height and peak rise to the original 31 features. Success still uses
 the original reset-relative height so success rates remain comparable.
 
-From the workspace root, regenerate all eight variants from the four native
-archives with `newrl-projects/newrl-algos/.venv/bin/python jump-priors/relabel_native.py`.
-This reuses recorded actions, poses, contacts and simulator checkpoints.
-SAC computes returns when loading the matching archive. For example, run
+## JumpTurn hindsight replay
+
+Each fresh G1JumpTurn reset samples a positive yaw command uniformly between
+90 and 180 degrees. All three presets use this distribution. Override
+`task.mdp.rotation_range` in radians, for example
+`'task.mdp.rotation_range=[3.141592653589793,3.141592653589793]'` for a
+fixed half-turn with HER disabled. Prior resets restore the archived command.
+Use the migration command in newrl-mpc for older half-turn archives.
+
+Run from the NewRL checkout with a matching archive.
 
 ```bash
-cd newrl
 task=G1JumpTurnSparse
-../newrl-projects/newrl-algos/.venv/bin/newrl train \
-    task="$task" algo=sac algo.gamma=0.99 \
-    algo.prior_data="$PWD/../jump-priors/native/$task.pt" \
+.venv/bin/newrl train task="$task" algo=sac \
+    algo.prior_data="$PWD/../jump-priors/turn-her/$task.pt" \
     algo.prior_data_ratio=0.4 algo.prior_reset_probability=0.5 \
-    task.num_envs=512 iterations=2000 logger.mode=disabled
+    algo.her_ratio=0.5 task.num_envs=2048 iterations=2000
 ```
+
+SAC attempts relabeling independently on each sampled online actor or critic
+window. The default probability is zero. A window needs a continuous suffix
+through the horizon, qualified flight, sufficient peak height and touchdown.
+Project the first touchdown angle into the command interval and reject a
+projection larger than the rotation tolerance. Apply the same goal to both
+command observations on every valid step. Only the task and rotation rewards
+depend on this goal. Terminal scoring still uses the final accumulated angle,
+landing position and recovery. Shaping uses both endpoint potentials and a
+zero terminal potential. Replay storage, prior rows and rollout metrics stay
+unchanged.
+
+The critic diagnostics `her/attempted`, `her/eligible` and `her/relabeled`
+use all sampled online windows as the denominator. Eligible samples can
+project back to their existing command. `her/success` measures full terminal
+success among changed windows, returning zero when none changed.
+The empirical observation normalizer now floors variance at 0.01 by default,
+limiting gain to 10 even for constant features. This changes how old policy
+checkpoints process low-variance features. Reward scaling is unchanged.

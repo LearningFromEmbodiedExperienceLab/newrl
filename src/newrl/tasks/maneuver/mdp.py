@@ -74,18 +74,22 @@ def _advance(physical: TensorDict, state: TensorDict, entity: str, body_index: i
     component = sum(delta[..., i:i+1] * (value / axis_norm) for i, value in enumerate(goal.rotation_axis))
     increment = 2 * torch.atan2(component, delta[..., 3:4])
     rotation = state['maneuver_rotation'] + increment
+    extra = {}
+    if 'maneuver_target_rotation' in state.keys():
+        extra['maneuver_target_rotation'] = state['maneuver_target_rotation']
+        extra['maneuver_touchdown_rotation'] = torch.where(
+            landed_now, rotation, state['maneuver_touchdown_rotation'])
     upright = 1 - 2 * (q[..., 0:1].square() + q[..., 1:2].square())
     target = torch.cat([torch.full_like(displacement[..., :1], value) for value in goal.displacement], -1)
     stable = landed & contact & (upright >= goal.upright_cosine) & ((displacement-target).norm(dim=-1, keepdim=True) <= goal.landing_radius)
     stable_steps = torch.where(stable, state['maneuver_stable_steps'] + 1, 0)
-    extra = {}
     if 'maneuver_support_z' in state.keys():
         # Track the last supported pose through flight, including a prior reset mid-flight.
         z = pose[..., 2:3]
         support = torch.where(contact, z, state['maneuver_support_z'])
         rise = torch.where(air & ~state['maneuver_landed'], z - support, 0.)
-        extra = {'maneuver_support_z': support,
-                 'maneuver_rise': torch.maximum(state['maneuver_rise'], rise)}
+        extra.update({'maneuver_support_z': support,
+                 'maneuver_rise': torch.maximum(state['maneuver_rise'], rise)})
     return {**extra, 'maneuver_air_steps': air_steps, 'maneuver_max_air': max_air,
             'maneuver_grounded': grounded, 'maneuver_takeoff': takeoff, 'maneuver_landed': landed,
             'maneuver_touchdown': touchdown, 'maneuver_height': height,
@@ -97,7 +101,7 @@ def _success(values: dict[str, torch.Tensor], goal: ManeuverGoal) -> torch.Tenso
     target = torch.cat([torch.full_like(values['maneuver_touchdown'][..., :1], value) for value in goal.displacement], -1)
     return (values['maneuver_landed'] & (values['maneuver_height'] >= goal.min_height)
             & ((values['maneuver_touchdown']-target).norm(dim=-1, keepdim=True) <= goal.landing_radius)
-            & ((values['maneuver_rotation']-goal.rotation).abs() <= goal.rotation_tolerance)
+            & ((values['maneuver_rotation'] - values.get('maneuver_target_rotation', goal.rotation)).abs() <= goal.rotation_tolerance)
             & (values['maneuver_stable_steps'] >= goal.stable_steps))
 
 
@@ -127,9 +131,11 @@ class ManeuverObservation:
 
     def __call__(self, physical_state: TensorDict, state: TensorDict) -> torch.Tensor:
         base = state['maneuver_rotation']
-        constant = torch.cat([torch.full_like(base, value) for value in (*self.goal.displacement, *self.goal.rotation_axis, self.goal.rotation)], -1)
+        constant = torch.cat([torch.full_like(base, value) for value in (*self.goal.displacement, *self.goal.rotation_axis)], -1)
+        target = (state['maneuver_target_rotation'] if 'maneuver_target_rotation' in state.keys()
+                  else torch.full_like(base, self.goal.rotation))
         extra = (state['maneuver_support_z'], state['maneuver_rise']) if self.track_rise else ()
-        return torch.cat((constant, physical_state[self.entity, 'body_pose_w'][..., self._index, :], state['maneuver_origin'], state['maneuver_previous_quat'],
+        return torch.cat((constant, target, physical_state[self.entity, 'body_pose_w'][..., self._index, :], state['maneuver_origin'], state['maneuver_previous_quat'],
                           state['maneuver_touchdown'], state['maneuver_rotation'], state['maneuver_height'],
                           state['maneuver_air_steps'].float(), state['maneuver_max_air'].float(),
                           state['maneuver_stable_steps'].float(), state['maneuver_takeoff'].float(),
@@ -195,10 +201,12 @@ class ManeuverComponent(ManeuverReward):
                 return flight & (state['maneuver_height'] >= goal.min_height)
             return (state['maneuver_rise'] / max(goal.min_height, 1e-6)).clamp(max=1)
         if self.component == 'rotation':
-            error = (state['maneuver_rotation'] - goal.rotation).abs()
+            target = (state['maneuver_target_rotation'] if 'maneuver_target_rotation' in state.keys()
+                      else torch.full_like(state['maneuver_rotation'], goal.rotation))
+            error = (state['maneuver_rotation'] - target).abs()
             if sparse:
                 return flight & (error <= goal.rotation_tolerance)
-            scale = max(abs(goal.rotation), goal.rotation_tolerance)
+            scale = target.abs().clamp_min(goal.rotation_tolerance)
             return flight * (1 - error / scale).clamp(min=0)
         if self.component == 'touchdown':
             xy = state['maneuver_touchdown']
@@ -215,10 +223,13 @@ class ManeuverComponent(ManeuverReward):
     def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> TermOutput:
         successor = _advance(physical_state, mdp_state, self.entity, self._index, self.sensor, self.goal)
         final = mdp_state['episode_step'] + 1 >= self.goal.horizon
+        return self.evaluate(mdp_state, successor, final)
+
+    def evaluate(self, current, successor, final):
         score = self._score(successor)
         if self.discount is None:
             return self.weight * (final & score).float(), final
-        return self.weight * (self.discount * torch.where(final, 0., score) - self._score(mdp_state))
+        return self.weight * (self.discount * torch.where(final, 0., score) - self._score(current))
 
 
 @dataclass
@@ -226,10 +237,15 @@ class ManeuverMDP(LocomotionMDP):
     goal: ManeuverGoal = ManeuverGoal()
     sensor: str = 'feet_ground'
     track_rise: bool = False
+    rotation_range: tuple[float, float] | None = None
     _body_index: int = -1
 
     @override
     def _initialize(self, scene: 'Scene') -> Self:
+        if self.rotation_range is not None:
+            low, high = self.rotation_range
+            if not (isfinite(low) and isfinite(high) and low <= high):
+                raise ValueError('Invalid rotation range in radians')
         bound = super()._initialize(scene)
         indices, _ = scene.entities[self.entity].find_bodies(self.root_body)
         if len(indices) != 1:
@@ -241,6 +257,9 @@ class ManeuverMDP(LocomotionMDP):
     def initial_state(self, num_envs: int, action_dim: int, device: torch.device) -> TensorDict:
         state = super().initial_state(num_envs, action_dim, device)
         zero = torch.zeros(num_envs, 1, device=device)
+        if self.rotation_range is not None:
+            state['maneuver_target_rotation'] = torch.full_like(zero, self.goal.rotation)
+            state['maneuver_touchdown_rotation'] = zero.clone()
         if self.track_rise:
             state.update({'maneuver_support_z': zero.clone(), 'maneuver_rise': zero.clone()})
         state.update({'maneuver_origin': zero.expand(-1, 3).clone(),
@@ -256,17 +275,29 @@ class ManeuverMDP(LocomotionMDP):
     @override
     def replay_fields(self) -> tuple[str, ...]:
         extra = ('maneuver_support_z', 'maneuver_rise') if self.track_rise else ()
+        if self.rotation_range is not None:
+            extra += ('maneuver_target_rotation', 'maneuver_touchdown_rotation')
         return (*super().replay_fields, *extra, 'maneuver_origin', 'maneuver_previous_quat',
                 'maneuver_touchdown', 'maneuver_rotation', 'maneuver_height', 'maneuver_air_steps',
                 'maneuver_max_air', 'maneuver_stable_steps', 'maneuver_takeoff', 'maneuver_landed',
                 'maneuver_grounded')
 
     @override
+    def prepare_reset(self, mdp_state: TensorDict, ids: torch.Tensor | slice):
+        state, poses = super().prepare_reset(mdp_state, ids)
+        if self.rotation_range is not None:
+            low, high = self.rotation_range
+            draw, rng = self._uniform(state['command_rng'][ids], 1, torch.float32)
+            state['command_rng'][ids] = rng
+            state['maneuver_target_rotation'][ids] = low + (high - low) * draw
+        return state, poses
+
+    @override
     def finalize_reset(self, physical_state: TensorDict, mdp_state: TensorDict, ids: torch.Tensor | slice) -> TensorDict:
         state = super().finalize_reset(physical_state, mdp_state, ids)
         pose = physical_state[self.entity, 'body_pose_w'][..., self._body_index, :]
         for key in self.replay_fields:
-            if key.startswith('maneuver_'):
+            if key.startswith('maneuver_') and key != 'maneuver_target_rotation':
                 state[key][ids] = 0
         state['maneuver_origin'][ids] = pose[ids, :3]
         state['maneuver_previous_quat'][ids] = pose[ids, 3:7]
@@ -276,3 +307,68 @@ class ManeuverMDP(LocomotionMDP):
     def _advance_task_state(self, physical_state: TensorDict, state: TensorDict) -> dict[str, torch.Tensor]:
         state.update(_advance(physical_state, state, self.entity, self._body_index, self.sensor, self.goal))
         return {}
+
+    def make_hindsight(self) -> 'RotationHindsight':
+        if self.rotation_range is None or self.rotation_range[0] >= self.rotation_range[1]:
+            raise ValueError('Rotation hindsight requires a sampled rotation range')
+        components = {key: group.terms[0][1] for key, group in self.rewards.items()
+                      if isinstance(group.terms[0][1], ManeuverComponent)
+                      and group.terms[0][1].component == 'rotation'}
+        return RotationHindsight(self.goal, self.rotation_range, components)
+
+
+@dataclass(frozen=True)
+class RotationHindsight:
+    """Replay-only rotation substitution. XY, flight and recovery memory are goal independent."""
+
+    goal: ManeuverGoal
+    bounds: tuple[float, float]
+    components: dict[str, ManeuverComponent]
+    fields = ('maneuver_touchdown_rotation',)
+
+    @property
+    def horizon(self):
+        return self.goal.horizon
+
+    @staticmethod
+    def _memory(command, target):
+        # Inverse of ManeuverObservation for the terms affected by rotation.
+        return {'maneuver_target_rotation': target,
+                'maneuver_touchdown': command[..., 20:22],
+                'maneuver_rotation': command[..., 22:23],
+                'maneuver_height': command[..., 23:24],
+                'maneuver_stable_steps': command[..., 26:27],
+                'maneuver_takeoff': command[..., 27:28].bool(),
+                'maneuver_landed': command[..., 28:29].bool()}
+
+    def relabel(self, batch, memory, observation, complete, attempt):
+        achieved = memory['maneuver_touchdown_rotation']
+        target = achieved.clamp(*self.bounds)
+        terminal = observation['command']
+        outcome = self._memory(terminal, target)
+        eligible = (complete & terminal.isfinite().all(-1, keepdim=True)
+                    & outcome['maneuver_landed'] & outcome['maneuver_takeoff']
+                    & (outcome['maneuver_height'] >= self.goal.min_height)
+                    & ((achieved - target).abs() <= self.goal.rotation_tolerance))
+        selected = attempt & eligible & (target != terminal[..., 5:6])
+        mask = selected[:, None] & batch['valid']
+        current = batch['observation', 'command']
+        successor = batch['next', 'observation', 'command']
+        for command in (current, successor):
+            command[..., 5:6] = torch.where(mask, target[:, None], command[..., 5:6])
+
+        before = self._memory(current, current[..., 5:6])
+        after = self._memory(successor, successor[..., 5:6])
+        final = batch['mdp_state', 'episode_step'] + 1 >= self.horizon
+        rewards = batch['next', 'reward']
+        task = (final & _success(after, self.goal)).float() * self.goal.success_reward
+        rewards['task'] = torch.where(mask, task, rewards['task'])
+        for key, term in self.components.items():
+            value = term.evaluate(before, after, final)
+            if term.discount is None:
+                value, _ = value
+            rewards[key] = torch.where(mask, value, rewards[key])
+        return {'her/attempted': attempt.float().mean(),
+                'her/eligible': eligible.float().mean(),
+                'her/relabeled': selected.float().mean(),
+                'her/success': (selected & _success(outcome, self.goal)).sum() / selected.sum().clamp_min(1)}

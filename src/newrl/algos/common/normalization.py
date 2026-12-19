@@ -38,7 +38,7 @@ class EmpiricalNormalization(nn.Module):
         *,
         stats_shape: int | Sequence[int] | None = None,
         decay: float = 0.999,
-        eps: float = 1e-5,
+        eps: float = 1e-2,
     ) -> None:
         super().__init__()
         input_shape = torch.Size((size,) if isinstance(size, int) else tuple(size))
@@ -60,6 +60,10 @@ class EmpiricalNormalization(nn.Module):
         )
         self.pool_factor = math.prod(dim for stat, dim in zip(stats, input_shape) if stat != dim)
         self.decay = decay
+        # Bound amplification of rarely observed features (e.g. replay goals)
+        # while preserving an invertible transform for inference and export.
+        if not math.isfinite(eps) or eps <= 0:
+            raise ValueError("eps must be finite and positive")
         self.eps = eps
         self.frozen = False
         self.register_buffer("sum", torch.zeros(stats))

@@ -506,7 +506,23 @@ class ReplayBuffer:
             live &= (self.frame_slot_ids[field.group][index, slots] == ids).all(-1)
         return live
 
-    def sample_windows(self, batch_size: int, window: int, *, allow_partial: bool = False) -> TensorDict:
+    def episode_end(self, rows: torch.Tensor, worlds: torch.Tensor, horizon: int):
+        """Locate a fixed-horizon terminal transition without crossing resets or the write head."""
+        steps = self.storage['mdp_state', 'episode_step'].squeeze(-1)
+        done = self.storage['next', 'done'].squeeze(-1)
+        first = steps[rows, worlds]
+        distance = horizon - 1 - first
+        available = (self.ptr - 1 - rows) % self.capacity
+        complete = (first >= 0) & (distance >= 0) & (distance <= available)
+        offsets = torch.arange(horizon, device=self.device)
+        future = (rows[:, None] + offsets) % self.capacity
+        continuous = (steps[future, worlds[:, None]] == first[:, None] + offsets)
+        continuous &= done[future, worlds[:, None]] == (offsets == distance[:, None])
+        complete &= (continuous | (offsets > distance[:, None])).all(1)
+        return (rows + distance) % self.capacity, complete[:, None]
+
+    def sample_windows(self, batch_size: int, window: int, *, allow_partial: bool = False,
+                       transform: Callable | None = None) -> TensorDict:
         if batch_size < 1 or window < 1 or not self.filled or (not allow_partial and window > self.filled):
             raise ValueError('Need positive batch/window sizes and enough replay rows')
         starts = self.filled if allow_partial else self.filled - window + 1
@@ -529,6 +545,8 @@ class ReplayBuffer:
             self._evicted += (~live & valid.squeeze(-1)).sum()
             valid = valid & live.unsqueeze(-1)
         batch['valid'] = valid
+        if transform is not None:
+            transform(batch, rows[:, 0], world)
         return batch
 
     def sample_starts(
@@ -562,7 +580,7 @@ class ReplayBuffer:
 
 def sample_replay_batches(
     online: ReplayBuffer, prior: ReplayBuffer | None, batch_size: int,
-    prior_ratio: float, window: int, count: int,
+    prior_ratio: float, window: int, count: int, *, online_transform: Callable | None = None,
 ) -> tuple[tuple[TensorDict, ...], int]:
     """Sample ``count`` mixed batches in one vectorized gather."""
     if count < 1:
@@ -570,7 +588,7 @@ def sample_replay_batches(
     prior_count = int(batch_size * prior_ratio) if prior is not None else 0
     online_count = batch_size - prior_count
     online_chunks = (
-        online.sample_windows(online_count * count, window).chunk(count, dim=0)
+        online.sample_windows(online_count * count, window, transform=online_transform).chunk(count, dim=0)
         if online_count else None
     )
     prior_chunks = (

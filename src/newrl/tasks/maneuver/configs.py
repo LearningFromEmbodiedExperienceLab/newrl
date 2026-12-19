@@ -83,7 +83,10 @@ def G1Maneuver(*, history: int = 1, goal: ManeuverGoal | None = None) -> Environ
 
 
 def G1JumpTurn(*, history: int = 1) -> EnvironmentConfig:
-    return _g1_task('G1JumpTurn', ManeuverGoal(horizon=93, rotation_axis=(0., 0., 1.), rotation=pi), history)
+    cfg = _g1_task('G1JumpTurn', ManeuverGoal(horizon=93, rotation_axis=(0., 0., 1.), rotation=pi), history)
+    cfg.mdp.rotation_range = (pi / 2, pi)
+    cfg.output_mdp_fields = ('maneuver_touchdown_rotation',)
+    return cfg
 
 
 def _decomposed(factory, suffix, *, history=1, discount=0.99):
