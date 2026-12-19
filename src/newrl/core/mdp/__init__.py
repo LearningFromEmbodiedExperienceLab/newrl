@@ -1,5 +1,5 @@
 from .actions import Action, ActionChannel, ActionConfig, ActionLayout
-from .base import MDP
+from .base import MDP, PlaybackChoice
 from .groups import ObservationGroup, RewardGroup
 from .history import History
 from .perturbations import Perturbation, PerturbationConfig
@@ -16,6 +16,7 @@ __all__ = [
     "MetricTerm",
     "ObservationGroup",
     "ObservationTerm",
+    "PlaybackChoice",
     "Perturbation",
     "PerturbationConfig",
     "RewardGroup",

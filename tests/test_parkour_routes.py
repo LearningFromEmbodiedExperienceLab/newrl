@@ -111,6 +111,14 @@ class ParkourRouteTests(unittest.TestCase):
             self.assertGreater(np.ptp(roof[:, 0]), 5.49)
             np.testing.assert_allclose(np.ptp(roof, axis=0)[1:], [3, 0.55], atol=3e-6)
 
+    def test_single_route_keeps_one_exact_pair(self):
+        for seed in (42, 43):
+            terrain = replace(AS2LocoParkourRoutes().terrain, seed=seed, levels=2)
+            both = terrain.build(newton.ModelBuilder()).meta["footholds"]
+            single = replace(terrain, single_route=True).build(newton.ModelBuilder()).meta["footholds"]
+            expected = np.asarray(both).reshape(2, 26, 2, 2, 4)[:, :, seed % 2]
+            np.testing.assert_array_equal(np.asarray(single).reshape(2, 26, 2, 4), expected)
+
     def test_precision_stones(self):
         config = AS2LocoParkourRoutes().terrain
         for seed in (0, 42):

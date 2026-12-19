@@ -145,6 +145,24 @@ samples centered 0.8 m ahead.
   to 8.2 cm, jitter grows to ±3 cm and height variation reaches ±5 cm.
   Select it with `task.mdp.fixed_course=precision_stones`.
 
+For single-route training, set `task.terrain.single_route=true`. This keeps
+the same pair through both bends. Even terrain seeds select the negative
+branch and odd seeds select the positive branch before the usual level and
+mirror reflections. The retained pads match their two-route counterparts.
+
+```sh
+newrl train 'task=AS2LocoParkourPerceptive(foothold_weight=1.0,speed_floor=0.55,stance_weight=20.0)' \
+  task.terrain.single_route=true task.mdp.fixed_course=precision_stones \
+  task.terrain.seed=42 seed=42 task.num_envs=4096 algo=ppo_shared \
+  algo.entropy_coef=0.005 algo.symmetry_coef=1 algo.num_epochs=2 \
+  algo.num_minibatches=16 algo.clamp_reward=true iterations=1000 checkpoint_interval=250
+```
+
+The optional stance reward penalizes squared lateral separation beyond 36 cm
+for each left-right foot pair in the yaw frame. It applies throughout the
+episode, including swing. At weight 20, a pair 46 cm apart costs 0.2 per
+step. The default weight is zero.
+
 For a preview without a policy run `uv run newrl play task=AS2LocoParkourRoutes
 task.mdp.fixed_level=7 num_envs=8`. Add `task.mdp.fixed_course=bridge` or
 `task.mdp.fixed_course=overhang` and use one world to isolate a track.

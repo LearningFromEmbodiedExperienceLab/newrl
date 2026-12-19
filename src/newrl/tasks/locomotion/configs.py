@@ -113,6 +113,7 @@ from newrl.tasks.locomotion.parkour import (
     ParkourMDP,
     PerceptiveParkourMDP,
     PrecisionTouchdown,
+    StanceWidth,
 )
 from newrl.tasks.locomotion.terms import (
     TrackVelocity,
@@ -492,7 +493,7 @@ def AS2LocoParkourRoutes(
 def AS2LocoParkourPerceptive(
     *, history: int = 1, scan: str = "perspective", depth: bool = True, stall_weight: float = 0.8,
     overspeed_cap: float = 0.1, collision_weight: float = 0.5,
-    foothold_weight: float = 0., speed_floor: float = 1.,
+    foothold_weight: float = 0., speed_floor: float = 1., stance_weight: float = 0.,
 ) -> EnvironmentConfig:
     """Perceptive routes with optional precision landing and speed tolerance."""
     if not 0 < speed_floor <= 1 or not 0 <= foothold_weight < float("inf"):
@@ -511,6 +512,10 @@ def AS2LocoParkourPerceptive(
     mdp.rewards["tracking"] = RewardGroup({
         "direction": DirectionTracking(stall_weight, overspeed_cap, speed_floor=speed_floor),
     })
+    if not 0 <= stance_weight < float("inf"):
+        raise ValueError("Expected finite nonnegative stance_weight")
+    if stance_weight:
+        mdp.rewards["stance"] = RewardGroup({"width": StanceWidth(stance_weight)})
     if foothold_weight:
         mdp.rewards["foothold"] = RewardGroup({"touchdown": PrecisionTouchdown(foothold_weight)})
     grid = dict(body="base_link", rows=25, cols=21, spacing=0.08, forward_offset=0.4)

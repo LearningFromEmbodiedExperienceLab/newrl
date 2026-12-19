@@ -1,5 +1,6 @@
 """Per-world parkour curriculum and straight-course traversal terms."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from math import exp, pi
 from typing import TYPE_CHECKING, ClassVar, Self, override
@@ -7,6 +8,7 @@ from typing import TYPE_CHECKING, ClassVar, Self, override
 import torch
 from tensordict import TensorDict
 
+from newrl.core.mdp import PlaybackChoice
 from newrl.mdp.observations import BodyLinearVelocity
 from newrl.terrains.parkour import FINISH
 from newrl.utils.symmetry import SymmetryTransform
@@ -61,6 +63,21 @@ class ParkourMDP(VelocityMDP):
         # Choose the anchor after sampling the ordinary reset pose.
         bound._spawn_locations = None
         return bound
+
+    @override
+    def playback_settings(self) -> dict[str, PlaybackChoice]:
+        return {
+            "course": PlaybackChoice("Course", ("Auto", *self._courses), self.fixed_course or "Auto"),
+            "level": PlaybackChoice(
+                "Level", ("Auto", *map(str, range(self._levels))),
+                "Auto" if self.fixed_level is None else str(self.fixed_level),
+            ),
+        }
+
+    @override
+    def apply_playback_settings(self, values: Mapping[str, str]) -> None:
+        self.fixed_course = None if values["course"] == "Auto" else values["course"]
+        self.fixed_level = None if values["level"] == "Auto" else int(values["level"])
 
     @override
     def initial_state(self, num_envs: int, action_dim: int, device: torch.device) -> TensorDict:
@@ -333,3 +350,32 @@ class PrecisionTouchdown:
         moving = (mdp_state["course"] == self._course) & (mdp_state["filtered_vx"] > 0.20)
         score = (clearance / 0.028).clamp(0, 1)
         return self.weight * (score * (landed & moving)).sum(-1, keepdim=True)
+
+
+@dataclass(frozen=True)
+class StanceWidth:
+    """Penalize excessive front and rear foot separation in the yaw frame."""
+
+    weight: float
+    limit: float = 0.36
+    _base: int = 0
+    _feet: tuple[int, ...] = ()
+    physical_fields: ClassVar = frozenset({("robot", "body_pose_w")})
+
+    @property
+    def range(self) -> tuple[float, float]:
+        return -float("inf"), 0.
+
+    def _initialize(self, scene: "Scene") -> Self:
+        robot = scene.entities["robot"]
+        (base,), _ = robot.find_bodies("base_link")
+        feet, _ = robot.find_bodies(("FL_foot", "FR_foot", "RL_foot", "RR_foot"), preserve_order=True)
+        return replace(self, _base=base, _feet=tuple(feet))
+
+    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
+        pose = physical_state["robot", "body_pose_w"]
+        lateral = _course_direction(pose[..., self._base, :]).flip(-1)
+        feet = pose[..., self._feet, :2]
+        delta = feet[..., ::2, :] - feet[..., 1::2, :]
+        width = (delta * lateral.unsqueeze(-2)).sum(-1).abs()
+        return -self.weight * (width - self.limit).clamp_min(0).square().sum(-1, keepdim=True)

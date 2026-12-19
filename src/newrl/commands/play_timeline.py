@@ -43,6 +43,10 @@ def play_timeline(cfg: TimelinePlayConfig) -> None:
     viewer.speed = cfg.speed
     viewer.deterministic = cfg.deterministic if policy is not None else None
 
+    choices = env.mdp.playback_settings()
+    viewer.publish_settings(choices)
+    settings = {key: choice.value for key, choice in choices.items()}
+
     def publish(tick, carry, *, jump=False, episode_split=False):
         checkpoint = None
         if carry is not None:
@@ -54,7 +58,7 @@ def play_timeline(cfg: TimelinePlayConfig) -> None:
         viewer.log_state(env.state)
         viewer.end_frame(pace=False)
         timeline.append(
-            viewer.frame_id, tick, viewer.keyframe(), checkpoint, episode_split=episode_split
+            viewer.frame_id, tick, viewer.keyframe(), checkpoint, episode_split=episode_split, settings=settings
         )
 
     try:
@@ -95,10 +99,26 @@ def play_timeline(cfg: TimelinePlayConfig) -> None:
             if (branch := timeline.take_branch()) is not None:
                 assert branch.checkpoint is not None
                 sim_state, mdp_state, carry = (state.to(env.device) for state in branch.checkpoint)
+                if branch.settings and branch.settings != settings:
+                    settings = branch.settings
+                    env.configure_playback(settings)
+                    viewer.publish_settings(env.mdp.playback_settings())
                 env.restore(sim_state, mdp_state)
                 tick = branch.tick
                 publish(tick, carry, jump=True)
                 viewer.set_paused(False)
+            if (requested_settings := viewer.take_settings()) is not None:
+                settings = requested_settings
+                env.configure_playback(settings)
+                carry = learner_reset(policy, env.reset())
+                viewer.publish_settings(env.mdp.playback_settings())
+                if task_playback is not None:
+                    task_playback.inputs = None
+                last = "task settings"
+                resets += 1
+                publish(tick, carry, jump=True, episode_split=True)
+                show(force=True)
+                continue
             requested = viewer.take_reset_ids(env.device)
             if not viewer.should_step():
                 if requested is not None:

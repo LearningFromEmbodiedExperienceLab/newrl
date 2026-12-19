@@ -10,12 +10,35 @@ from tensordict import TensorDict
 
 from newrl.core.env import StatefulEnvironment, StatelessEnvironment
 from newrl.tasks.locomotion.configs import AS2LocoParkour, AS2LocoParkourDiverse
-from newrl.tasks.locomotion.parkour import CourseFinish, CourseTracking, DirectionTracking, PrecisionTouchdown
+from newrl.tasks.locomotion.parkour import CourseFinish, CourseTracking, DirectionTracking, PrecisionTouchdown, StanceWidth
 from newrl.terrains.parkour import COURSES, FINISH, ParkourTerrainConfig
 from newrl.utils.config import dump, load
 
 
 class ParkourTests(unittest.TestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_playback_settings_restart_and_restore_auto(self):
+        task = replace(AS2LocoParkour(), num_envs=3, compile_mdp=False)
+        env = StatefulEnvironment(task)
+        env.reset()
+        settings = env.mdp.playback_settings()
+        self.assertEqual(settings["course"].options, ("Auto", *COURSES))
+        with self.assertRaises(ValueError):
+            env.configure_playback({"course": COURSES[1], "level": "99"})
+        self.assertEqual(env.mdp.playback_settings(), settings)
+        env.configure_playback({"course": COURSES[1], "level": "3"})
+        env.reset()
+        env.reset(torch.tensor([0], device=env.device))
+        self.assertEqual(env.mdp_state["course"].flatten().tolist(), [1] * 3)
+        self.assertEqual(env.mdp_state["level"].flatten().tolist(), [3] * 3)
+        torch.testing.assert_close(env.mdp_state["origin"], env.scene.spawn_locations[[10] * 3, :2])
+        self.assertIsNone(task.mdp.fixed_level)
+        self.assertIsNone(task.mdp.fixed_course)
+        env.configure_playback({"course": "Auto", "level": "Auto"})
+        env.reset()
+        self.assertEqual(env.mdp_state["course"].flatten().tolist(), [0, 1, 2])
+        self.assertEqual(env.mdp_state["level"].flatten().tolist(), [0] * 3)
+
     def test_config_and_courses(self):
         task = AS2LocoParkour(history=2)
         self.assertEqual(task, load(dump(task)))
@@ -91,6 +114,17 @@ class DirectionParkourTests(unittest.TestCase):
         np.testing.assert_array_equal(np.diff(anchors[:, :, 1], axis=1), 4)
         np.testing.assert_array_equal(np.diff(anchors[:, :, 0], axis=0), 12)
         self.assertEqual(AS2LocoParkour().terrain.length, 5)
+
+    def test_stance_width_is_yaw_aligned(self):
+        poses = torch.zeros(2, 5, 7)
+        poses[0, 0, 6] = 1
+        poses[1, 0, 5:7] = 2 ** -0.5
+        poses[0, 1:, 1] = torch.tensor([0.13, -0.13, 0.23, -0.23])
+        poses[0, 1, 0] = 0.6
+        poses[1, 1:, :2] = poses[0, 1:, :2].flip(-1) * torch.tensor([-1., 1.])
+        physical = TensorDict({"robot": {"body_pose_w": poses}}, [2])
+        penalty = StanceWidth(20., _feet=(1, 2, 3, 4))
+        torch.testing.assert_close(penalty(physical, TensorDict({}, [2])), torch.full((2, 1), -0.2))
 
     def test_precision_touchdown(self):
         term = PrecisionTouchdown(1., _course=7, _pads=torch.tensor([[[0., 0., 0., 0.05]]]))

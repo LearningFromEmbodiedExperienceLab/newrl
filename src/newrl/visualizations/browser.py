@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
 
-PROTOCOL = 15
+PROTOCOL = 16
 FRAME_MAGIC = b"NRF2"
 # Unacknowledged live-frame bytes and frames per client. Over a slow link or a
 # busy browser these bound the stale data queued in TCP and SSH buffers; the
@@ -286,6 +286,8 @@ class BrowserViewer(newton.viewer.ViewerNull):
         self._frame_condition = Condition()
         self._speed = 1.0
         self._deterministic = None
+        self._task_settings = {}
+        self._pending_settings = None
         self._deadline = 0.0
         self._last_frame_time = None
         self._paused = Event()
@@ -410,6 +412,9 @@ class BrowserViewer(newton.viewer.ViewerNull):
                             raise ValueError("A policy and a boolean action mode are required")
                         viewer.deterministic = value
                         result = {"deterministic": viewer.deterministic}
+                    elif parts == ["playback", "settings"]:
+                        viewer.request_settings(self._json_body())
+                        result = {"queued": True}
                     elif parts == ["playback", "reset"]:
                         result = viewer._apply_reset_request(self._json_body())
                     elif parts == ["playback", "view"]:
@@ -656,7 +661,11 @@ class BrowserViewer(newton.viewer.ViewerNull):
                                     key for key, version in frame.versions.items()
                                     if key not in client.hidden and client.sent.get(key, -1) < version
                                 ]
-                                message = frame.encode(state, keys)
+                                # Send the choice list only on connection or a settings change.
+                                header = state if client.state_sent is None or (
+                                    state["settings"] != client.state_sent["settings"]
+                                ) else {k: v for k, v in state.items() if k != "settings"}
+                                message = frame.encode(header, keys)
                                 client.sent.update((key, frame.versions[key]) for key in keys)
                                 client.inflight.append((frame.id, len(message)))
                                 client.inflight_bytes += len(message)
@@ -1201,7 +1210,31 @@ class BrowserViewer(newton.viewer.ViewerNull):
 
     def _playback_state(self):
         return {"paused": self.is_paused(), "speed": self._speed,
-                "deterministic": self._deterministic}
+                "deterministic": self._deterministic, "settings": self._task_settings}
+
+    def publish_settings(self, choices):
+        with self._frame_condition:
+            self._task_settings = {key: asdict(choice) for key, choice in choices.items()}
+            self._frame_condition.notify_all()
+
+    def request_settings(self, values):
+        with self._reset_lock:
+            if self._history_viewing:
+                raise ValueError("Task settings require live playback")
+            settings = self._task_settings
+            if not settings or values.keys() != settings.keys() or any(
+                values[key] not in choice["options"] for key, choice in settings.items()
+            ):
+                raise ValueError("Invalid task playback settings")
+            self._pending_settings = values
+
+    def take_settings(self):
+        with self._reset_lock:
+            values, self._pending_settings = self._pending_settings, None
+            if values is not None:
+                self._reset_all = False
+                self._reset_worlds.clear()
+            return values
 
     @property
     def deterministic(self):
@@ -1241,6 +1274,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
         with self._reset_lock:
             self._history_viewing = bool(viewing)
             if self._history_viewing:
+                self._pending_settings = None
                 self._reset_all = False
                 self._reset_worlds.clear()
 

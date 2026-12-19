@@ -18,6 +18,7 @@ class ParkourRoutesConfig(TerrainConfig):
     levels: int = 8
     seed: int = 0
     mirrored: bool = False
+    single_route: bool = False
     roof_thickness: tuple[float, float] = (0.55, 0.55)
 
     @override
@@ -167,6 +168,9 @@ class ParkourRoutesConfig(TerrainConfig):
                                 cx = start + t * length + dx
                                 cy = center + foot * 0.13 + dy
                                 top = rng.uniform(-relief, relief)
+                                # Draw both tracks before filtering to preserve paired layouts.
+                                if self.single_route and branch != (1 if self.seed % 2 else -1):
+                                    continue
                                 footholds[-1].append((x + cx, y + side * cy, top, size / 2))
                                 box(cx - size / 2, cx + size / 2, top, cy, size, bottom=top - 0.06)
                 box(end, 13.5)

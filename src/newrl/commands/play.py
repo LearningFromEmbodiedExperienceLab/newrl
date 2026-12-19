@@ -65,6 +65,7 @@ def run_playback(cfg: PlayConfig, monitor=None) -> None:
             viewer.speed = cfg.speed
             viewer.deterministic = cfg.deterministic if policy is not None else None
             viewer.monitor = monitor
+            viewer.publish_settings(env.mdp.playback_settings())
         # Browser playback has its own adjustable clock. File exports use viewer.fps.
         slow_live = cfg.speed < 1 and (cfg.viewer is None or isinstance(cfg.viewer, (GLViewerConfig, ViserViewerConfig)))
         viser_playback = None
@@ -144,14 +145,19 @@ def run_playback(cfg: PlayConfig, monitor=None) -> None:
         while (cfg.steps is None or steps < cfg.steps) and (
             viewer is None or viewer.is_running()
         ):
-            if monitor is not None and monitor.refresh(policy):
+            settings = viewer.take_settings() if isinstance(cfg.viewer, BrowserViewerConfig) else None
+            refreshed = monitor is not None and monitor.refresh(policy)
+            if settings is not None or refreshed:
+                if settings is not None:
+                    env.configure_playback(settings)
+                    viewer.publish_settings(env.mdp.playback_settings())
                 carry = learner_reset(policy, env.reset())
                 episode_stats = EpisodeStats()
                 metrics = {"train/episodes": 0}
                 falls.zero_()
                 policy_start = steps
                 resets += env.num_envs
-                last = f"iteration {monitor.loaded}"
+                last = f"iteration {monitor.loaded}" if refreshed else "task settings"
                 if task_playback is not None:
                     task_playback.inputs = None
                 publish(jump=True)

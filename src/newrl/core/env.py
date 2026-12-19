@@ -542,6 +542,18 @@ class StatefulEnvironment(_EnvironmentCore):
         self.mdp_state = state.clone()
         return result.clone()
 
+    def configure_playback(self, values: dict[str, str]) -> None:
+        """Reconfigure the bound task before a full reset or timeline restore."""
+        choices = self.mdp.playback_settings()
+        if not choices or values.keys() != choices.keys() or any(
+            values[key] not in choice.options for key, choice in choices.items()
+        ):
+            raise ValueError("Invalid task playback settings")
+        self.mdp.apply_playback_settings(values)
+        # Reset graphs capture Python choices. A fresh state also reruns spawn assignment.
+        self._reset_graphs.clear()
+        self.mdp_state = None
+
     @torch.no_grad()
     def reset(self, env_ids: torch.Tensor | None = None) -> TensorDict:
         with self._stream(), self._profile_stage("reset"):

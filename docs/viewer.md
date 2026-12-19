@@ -69,6 +69,21 @@ comes from `deterministic`, and a change takes effect on the next policy step.
 It is shared by viewers connected to the same playback session. It is disabled
 when no policy is loaded. This control is also available in `play-timeline`
 and `play-attach`.
+For parkour, open **Task settings**, choose **Course** and **Level**, then
+click **Apply and reset all**. The choices come from the loaded terrain.
+**Auto** distributes courses across worlds or restores the configured level
+schedule. Applying starts all playback worlds from fresh MDP state, including
+the seeded random streams. Ordinary resets keep the selections. Changes work
+while paused and affect all clients of this viewer. They leave an attached
+training run and its checkpoints unchanged. Timeline history disables editing,
+and branching restores the choices saved with that decision.
+
+Tasks opt in by overriding `MDP.playback_settings()` to return a dictionary of
+`PlaybackChoice` entries and `MDP.apply_playback_settings(values)` to consume
+the complete validated selection on the bound instance. Expose only independent
+reset-time choices that preserve scene geometry, observation and action shapes,
+and policy compatibility. No controls appear for tasks with no choices.
+
 Turn off **Follow** and click the viewport to move with **WASD**. Use **Q**
 to descend and **E** to ascend. Hold **Shift** to move faster or **Ctrl** to
 move more slowly. **X** also slows movement when the viewport has focus,

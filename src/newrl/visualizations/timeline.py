@@ -20,6 +20,7 @@ class TimelineFrame:
     checkpoint: DecisionCheckpoint | None
     size: int
     episode_split: bool
+    settings: dict[str, str] | None = None
 
 
 class Timeline:
@@ -36,7 +37,7 @@ class Timeline:
 
     def append(
         self, frame_id: int, tick: int, poses: bytes, checkpoint: DecisionCheckpoint | None,
-        *, episode_split: bool = False,
+        *, episode_split: bool = False, settings: dict[str, str] | None = None,
     ) -> None:
         size = len(poses)
         if checkpoint is not None:
@@ -50,7 +51,7 @@ class Timeline:
         with self._lock:
             branch = self.live_branch
             self._frames[frame_id] = TimelineFrame(
-                branch, tick, poses, checkpoint, size, episode_split
+                branch, tick, poses, checkpoint, size, episode_split, settings
             )
             self._branches.setdefault(branch, deque()).append(frame_id)
             self._bytes += size

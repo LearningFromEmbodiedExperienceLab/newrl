@@ -467,7 +467,7 @@ async function main() {
   while (!(manifest = await latest("/scene.json", {cache: "no-cache"}, headers => {
     sceneTag = headers.get("ETag");
   }))) await delay(150);
-  if (manifest.protocol !== 15) {
+  if (manifest.protocol !== 16) {
     throw new Error("Viewer protocol mismatch. Rebuild the viewer on the simulation host and reload.");
   }
   if (manifest.training) setupTraining();
@@ -720,7 +720,48 @@ async function main() {
   }
   const resetSelectedButton = document.querySelector("#reset-selected");
   const resetAllButton = document.querySelector("#reset-all");
+  const taskSettings = document.querySelector("#task-settings");
+  const taskForm = taskSettings.querySelector("form");
+  const applySettings = taskForm.querySelector("button");
+  let settingsSignature;
+  let liveSettings = true;
+  function updateTaskSettings(settings) {
+    const signature = JSON.stringify(settings);
+    if (signature === settingsSignature) return;
+    settingsSignature = signature;
+    taskSettings.hidden = !Object.keys(settings).length;
+    const fields = taskForm.querySelector("span");
+    fields.replaceChildren();
+    for (const [key, choice] of Object.entries(settings)) {
+      const label = document.createElement("label");
+      const select = document.createElement("select");
+      select.name = key;
+      select.disabled = !liveSettings;
+      for (const value of choice.options) select.add(new Option(value, value));
+      select.value = choice.value;
+      label.append(choice.label + " ", select);
+      fields.append(label);
+    }
+  }
+  taskForm.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (!liveSettings || applySettings.disabled) return;
+    applySettings.disabled = true;
+    try {
+      const response = await fetch("/playback/settings", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(Object.fromEntries(new FormData(taskForm))),
+      });
+      if (!response.ok) throw new Error((await response.json()).error);
+    } catch (error) {
+      status.textContent = "Could not change task settings. " + error.message;
+    } finally {
+      applySettings.disabled = !liveSettings;
+    }
+  });
   function setResetEnabled(live) {
+    liveSettings = live;
+    for (const field of taskForm.elements) field.disabled = !live;
     resetSelectedButton.disabled = !live;
     resetAllButton.disabled = !live;
     const title = live ? "" : "Reset is only available in live playback";
@@ -824,7 +865,8 @@ async function main() {
       if (response.headers.get("ETag") !== sceneTag) location.reload();
     },
     onBytes: bytes => { receivedBytes += bytes; },
-    onState: ({paused: serverPaused, speed: serverSpeed, deterministic: serverDeterministic}) => {
+    onState: ({paused: serverPaused, speed: serverSpeed, deterministic: serverDeterministic, settings}) => {
+      if (settings) updateTaskSettings(settings);
       // Ignore pushed state while this client's own change is in flight.
       if (serverPaused !== undefined && !pauseButton.disabled) updatePauseButton(serverPaused);
       if (serverSpeed !== undefined && !speed.disabled) {

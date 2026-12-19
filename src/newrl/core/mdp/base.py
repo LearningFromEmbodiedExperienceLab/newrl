@@ -27,6 +27,19 @@ if TYPE_CHECKING:
     from newrl.core.visualization import TaskVisualization
 
 
+@dataclass(frozen=True)
+class PlaybackChoice:
+    """Finite set of reset-time choices advertised by a bound MDP."""
+
+    label: str
+    options: tuple[str, ...]
+    value: str
+
+    def __post_init__(self) -> None:
+        if self.value not in self.options or len(set(self.options)) != len(self.options):
+            raise ValueError("Playback choices require unique options including the current value")
+
+
 @dataclass
 class MDP:
     """Task terms. Observations and rewards are groups; the rest are flat.
@@ -139,6 +152,15 @@ class MDP:
                 return None
             fields.update(required)
         return frozenset(fields)
+
+    def playback_settings(self) -> dict[str, PlaybackChoice]:
+        """Expose independent choices for interactive playback only."""
+        return {}
+
+    def apply_playback_settings(self, values: Mapping[str, str]) -> None:
+        """Set validated choices on this bound instance before a fresh reset or restore."""
+        if values:
+            raise ValueError("This task has no playback settings")
 
     def visualizations(self) -> tuple["TaskVisualization", ...]:
         """Declare optional components for interactive playback."""
