@@ -19,6 +19,45 @@ def physical(angles, loaded, height=0.8):
 
 
 class ManeuverTest(unittest.TestCase):
+    def test_g1_winding_is_signed(self):
+        from newrl.tasks.maneuver.configs import G1FrontFlip, G1JumpTurn90, G1JumpTurn270, G1RightFlip
+
+        for factory, angle, axis in ((G1JumpTurn90, math.pi / 2, 2), (G1JumpTurn270, 3 * math.pi / 2, 2),
+                                     (G1FrontFlip, 2 * math.pi, 1), (G1RightFlip, 2 * math.pi, 0)):
+            with self.subTest(task=factory.__name__):
+                goal = factory().mdp.goal
+                mdp = ManeuverMDP(goal=goal)
+                state = mdp.initial_state(2, 1, torch.device('cpu'))
+                state['maneuver_origin'][:, 2] = 0.8
+                state['maneuver_previous_quat'][:, 3] = 1.
+                state['maneuver_grounded'][:] = True
+                for i in range(1, 9 + goal.stable_steps):
+                    rotation = min(i, 8) * angle / 8
+                    data = physical([0., 0.], [i > 8, i > 8], height=0.9 if i <= 8 else 0.8)
+                    data['robot', 'body_pose_w'][:, 0, 3 + axis] = torch.tensor([rotation / 2, -rotation / 2]).sin()
+                    data['robot', 'body_pose_w'][:, 0, 6] = math.cos(rotation / 2)
+                    state.update(_advance(data, state, 'robot', 0, 'feet_ground', goal))
+                state['episode_step'][:] = goal.horizon - 1
+                reward, _ = ManeuverReward(goal, _index=0)(data, state)
+                torch.testing.assert_close(reward[:, 0], torch.tensor([10., 0.]))
+
+    def test_backflip_requires_backward_rotation(self):
+        from newrl.tasks.maneuver.configs import AS2Backflip
+
+        goal = AS2Backflip().mdp.goal
+        mdp = ManeuverMDP(goal=goal)
+        state = mdp.initial_state(2, 1, torch.device('cpu'))
+        state['maneuver_origin'][:, 2] = 0.8
+        state['maneuver_previous_quat'][:, 3] = 1.
+        state['maneuver_grounded'][:] = True
+        for i in range(1, 9 + goal.stable_steps):
+            angle = min(i, 8) * 2 * math.pi / 8
+            data = physical([-angle, angle], [i > 8, i > 8], height=0.9 if i <= 8 else 0.8)
+            state.update(_advance(data, state, 'robot', 0, 'feet_ground', goal))
+        state['episode_step'][:] = goal.horizon - 1
+        reward, _ = ManeuverReward(goal, _index=0)(data, state)
+        torch.testing.assert_close(reward[:, 0], torch.tensor([10., 0.]))
+
     def test_flip_rotation_and_terminal_success(self):
         goal = ManeuverGoal(rotation=2*math.pi, rotation_axis=(0., 1., 0.),
                             horizon=11, min_air_steps=2, stable_steps=2)
@@ -128,7 +167,8 @@ class DecomposedTest(unittest.TestCase):
     def test_task_registration(self):
         from newrl.tasks.maneuver.configs import cs
 
-        for task in ('AS2Maneuver', 'AS2ForwardJump', 'G1Maneuver', 'G1JumpTurn'):
+        for task in ('AS2Maneuver', 'AS2ForwardJump', 'AS2Backflip', 'G1Maneuver', 'G1JumpTurn',
+                     'G1JumpTurn90', 'G1JumpTurn270', 'G1FrontFlip', 'G1RightFlip'):
             for suffix in ('', 'Sparse', 'Shaped'):
                 cfg = cs.get('task', task + suffix)
                 self.assertEqual(cfg.name, task + suffix)

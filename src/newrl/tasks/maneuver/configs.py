@@ -58,6 +58,22 @@ def AS2ForwardJump(*, history: int = 1) -> EnvironmentConfig:
                           scale=0.4, goal=ManeuverGoal(displacement=(0.3, 0.0)), history=history)
 
 
+def AS2Backflip(*, history: int = 1) -> EnvironmentConfig:
+    # Negative pitch rotates the forward-facing body upward and backward.
+    cfg = _maneuver_task('AS2Backflip', robot=_as2_backflip_robot, root='base_link', feet='.*_foot',
+                         scale=0.4, goal=ManeuverGoal(rotation=-2 * pi), history=history)
+    cfg.mdp.uniform_joint_position = {
+        '.*L_hip_joint': (-0.101, -0.099), '.*R_hip_joint': (0.099, 0.101),
+        'F[L,R]_thigh_joint': (0.199, 0.201), 'R[L,R]_thigh_joint': (0.099, 0.101),
+        '.*_calf_joint': (-0.301, -0.299),
+    }
+    return cfg
+
+
+def _as2_backflip_robot():
+    return replace(assetx_as2(), position=(0.0, 0.0, 0.29245774))
+
+
 def _g1_maneuver_robot():
     # The position matches the stationary stance used by the TO examples.
     # Keep the ordinary joint defaults because actions are offsets from them.
@@ -89,6 +105,24 @@ def G1JumpTurn(*, history: int = 1) -> EnvironmentConfig:
     return cfg
 
 
+def G1JumpTurn90(*, history: int = 1) -> EnvironmentConfig:
+    return _g1_task('G1JumpTurn90', ManeuverGoal(horizon=93, rotation_axis=(0., 0., 1.), rotation=pi / 2), history)
+
+
+def G1JumpTurn270(*, history: int = 1) -> EnvironmentConfig:
+    return _g1_task('G1JumpTurn270', ManeuverGoal(horizon=93, rotation_axis=(0., 0., 1.), rotation=3 * pi / 2), history)
+
+
+def G1FrontFlip(*, history: int = 1) -> EnvironmentConfig:
+    goal = ManeuverGoal(horizon=93, rotation_axis=(0., 1., 0.), rotation=2 * pi)
+    return _g1_task('G1FrontFlip', goal, history)
+
+
+def G1RightFlip(*, history: int = 1) -> EnvironmentConfig:
+    goal = ManeuverGoal(horizon=93, rotation_axis=(1., 0., 0.), rotation=2 * pi)
+    return _g1_task('G1RightFlip', goal, history)
+
+
 def _decomposed(factory, suffix, *, history=1, discount=0.99):
     cfg = factory(history=history)
     cfg.name += suffix
@@ -109,7 +143,8 @@ def _decomposed(factory, suffix, *, history=1, discount=0.99):
 
 
 MANEUVER_TASKS = {}
-for task in (AS2Maneuver, AS2ForwardJump, G1Maneuver, G1JumpTurn):
+for task in (AS2Maneuver, AS2ForwardJump, AS2Backflip, G1Maneuver, G1JumpTurn, G1JumpTurn90, G1JumpTurn270,
+             G1FrontFlip, G1RightFlip):
     MANEUVER_TASKS[task.__name__] = task
     for suffix in ('Sparse', 'Shaped'):
         MANEUVER_TASKS[task.__name__ + suffix] = partial(_decomposed, task, suffix)
