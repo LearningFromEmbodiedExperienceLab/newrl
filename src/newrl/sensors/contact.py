@@ -42,9 +42,63 @@ class ContactSensorConfig(SensorConfig):
         return ContactSensor(self, scene.entities[self.entity])
 
 
+@wp.func
+def _surface_point(body_q: wp.array[wp.transform], body: int, point: wp.vec3, offset: wp.vec3):
+    if body < 0:
+        return point + offset
+    return wp.transform_point(body_q[body], point + offset)
+
+
+@wp.kernel(enable_backward=False)
+def _reduce_contacts(
+    count: wp.array[int],
+    shape0: wp.array[int],
+    shape1: wp.array[int],
+    point0: wp.array[wp.vec3],
+    point1: wp.array[wp.vec3],
+    offset0: wp.array[wp.vec3],
+    offset1: wp.array[wp.vec3],
+    contact_f: wp.array[wp.spatial_vector],
+    shape_body: wp.array[int],
+    body_q: wp.array[wp.transform],
+    rows: wp.array[int],
+    targets: wp.array[wp.bool],
+    forces: wp.array[wp.vec3d],
+    moments: wp.array[wp.vec4d],
+):
+    """Newton reports the force on side zero. Both sides may be monitored."""
+    i = wp.tid()
+    if i >= count[0]:
+        return
+    a = shape0[i]
+    b = shape1[i]
+    if a < 0 or b < 0:
+        return
+    left = rows[a] >= 0 and targets[b]
+    right = rows[b] >= 0 and targets[a]
+    if not left and not right:
+        return
+    f = wp.spatial_top(contact_f[i])
+    if left:
+        wp.atomic_add(forces, rows[a], wp.vec3d(f))
+    if right:
+        wp.atomic_add(forces, rows[b], wp.vec3d(-f))
+    if moments:
+        w = wp.length(f)
+        if w > 0.0:
+            p = _surface_point(body_q, shape_body[a], point0[i], offset0[i])
+            q = _surface_point(body_q, shape_body[b], point1[i], offset1[i])
+            mid = (p + q) * 0.5
+            moment = wp.vec4d(wp.vec4(mid[0], mid[1], mid[2], 1.0)) * wp.float64(w)
+            if left:
+                wp.atomic_add(moments, rows[a], moment)
+            if right:
+                wp.atomic_add(moments, rows[b], moment)
+
+
 @wp.kernel
 def _accumulate_forces(
-    matrix: wp.array2d[wp.vec3],
+    sums: wp.array[wp.vec3d],
     threshold: float,
     weight: float,
     substep_force: wp.array[wp.vec3],
@@ -53,9 +107,7 @@ def _accumulate_forces(
 ) -> None:
     """Sum one substep's solved force per body and fold it into the control-step readings."""
     row = wp.tid()
-    total = wp.vec3(0.0)
-    for column in range(matrix.shape[1]):
-        total += matrix[row, column]
+    total = wp.vec3(sums[row])
     substep_force[row] = total
     force[row] += weight * total
     if wp.length(total) > threshold:
@@ -65,8 +117,7 @@ def _accumulate_forces(
 @wp.kernel
 def _update_contact_history(
     force: wp.array[wp.vec3],
-    positions: wp.array2d[wp.vec3],
-    weights: wp.array2d[wp.float32],
+    moments: wp.array[wp.vec4d],
     threshold: float,
     dt: float,
     track_air: bool,
@@ -98,16 +149,10 @@ def _update_contact_history(
         last_contact[i] = current_contact[i]
     if track_pose:
         if loaded:
-            weighted = wp.vec3(0.0)
-            total = float(0.0)  # noqa: UP018 - mutable Warp variable
-            for j in range(positions.shape[1]):
-                w = weights[i, j]
-                weighted += positions[i, j] * w
-                total += w
-            if total > 0.0:
-                current_pose[i] = wp.transform(
-                    weighted / total, wp.transform_get_rotation(body_q[body_ids[i]])
-                )
+            m = moments[i]
+            if m[3] > wp.float64(0.0):
+                point = wp.vec3(wp.vec3d(m[0], m[1], m[2]) / m[3])
+                current_pose[i] = wp.transform(point, wp.transform_get_rotation(body_q[body_ids[i]]))
                 current_valid[i] = True
         if liftoff:
             last_pose[i] = current_pose[i]
@@ -203,6 +248,13 @@ class ContactSensor(Sensor):
     @override
     def initialize(self, scene: "Scene") -> None:
         model = scene.model
+        self._model = model
+        # Indexing the extra last slot maps static shapes (body -1) to no row.
+        bodies = wp.to_torch(model.shape_body).long()
+        rows = torch.full((model.body_count + 1,), -1, dtype=torch.int32, device=bodies.device)
+        count = self.body_ids.numel()
+        rows[self.body_ids.flatten().long()] = torch.arange(count, dtype=torch.int32, device=bodies.device)
+        self._rows = wp.from_torch(rows[bodies])
         counterpart = self.config.counterpart
         if counterpart is None:
             shapes = scene.terrain_shapes
@@ -216,18 +268,19 @@ class ContactSensor(Sensor):
                 if not selected.issubset(shapes):
                     raise ValueError("Terrain group contains a non-terrain shape")
                 shapes = sorted(selected)
-            targets = {"counterpart_shapes": shapes}
+            targets = torch.zeros_like(bodies, dtype=torch.bool)
+            targets[list(shapes)] = True
         else:
             if counterpart not in scene.entities:
                 raise ValueError(f"Unknown contact counterpart {counterpart!r}")
-            targets = {"counterpart_bodies": scene.entities[counterpart].body_indices.flatten().tolist()}
-        self.sensor = newton.sensors.SensorContact(
-            model,
-            sensing_bodies=self.body_ids.flatten().tolist(),
-            **targets,
-            measure_total=False,
-        )
-        count = self.body_ids.numel()
+            selected_bodies = torch.zeros_like(rows, dtype=torch.bool)
+            selected_bodies[scene.entities[counterpart].body_indices.flatten().long()] = True
+            targets = selected_bodies[bodies]
+        self._targets = wp.from_torch(targets)
+        # Extra precision limits rounding sensitivity to contact order. Only the
+        # per-substep reductions use doubles, published readings stay float32.
+        self._sums = wp.zeros(count, dtype=wp.vec3d, device=model.device)
+        self._moments = wp.zeros(count, dtype=wp.vec4d, device=model.device) if self.config.track_contact_pose else None
         self.substep_force = wp.zeros(count, dtype=wp.vec3, device=model.device)
         self.force = wp.zeros(count, dtype=wp.vec3, device=model.device)
         self.loaded = wp.zeros(count, dtype=wp.bool, device=model.device)
@@ -293,15 +346,29 @@ class ContactSensor(Sensor):
         weight: float,
     ) -> None:
         """Read one substep's contacts; ``weight`` is this substep's share of the control step."""
-        self.sensor.update(
-            state if self.config.track_contact_pose else None,
-            contacts,
-            observables=observables,
+        if contacts is None or observables is None or observables.contact_f is None:
+            raise ValueError("Contact sensors require solved contact forces")
+        if observables.model is not self._model or observables.contacts is not contacts:
+            raise ValueError("Contact observables must match the sensor model and contacts")
+        self._sums.zero_()
+        if self._moments is not None:
+            self._moments.zero_()
+        wp.launch(
+            _reduce_contacts,
+            dim=contacts.rigid_contact_max,
+            inputs=[
+                contacts.rigid_contact_count, contacts.rigid_contact_shape0, contacts.rigid_contact_shape1,
+                contacts.rigid_contact_point0, contacts.rigid_contact_point1,
+                contacts.rigid_contact_offset0, contacts.rigid_contact_offset1,
+                observables.contact_f, self._model.shape_body, state.body_q, self._rows, self._targets,
+            ],
+            outputs=[self._sums, self._moments],
+            device=self.force.device,
         )
         wp.launch(
             _accumulate_forces,
             dim=self.force.size,
-            inputs=[self.sensor.force_matrix, self.config.load_threshold, weight],
+            inputs=[self._sums, self.config.load_threshold, weight],
             outputs=[self.substep_force, self.force, self.loaded],
             device=self.force.device,
         )
@@ -311,8 +378,7 @@ class ContactSensor(Sensor):
                 dim=self.force.size,
                 inputs=[
                     self.substep_force,
-                    self.sensor.position_matrix,
-                    self.sensor._position_weight,
+                    self._moments,
                     self.config.load_threshold,
                     dt,
                     self.config.track_air_time,

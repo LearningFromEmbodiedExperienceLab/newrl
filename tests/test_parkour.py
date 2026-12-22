@@ -40,7 +40,7 @@ class ParkourTests(unittest.TestCase):
         self.assertEqual(env.mdp_state["level"].flatten().tolist(), [0] * 3)
 
     def test_alternative_robots(self):
-        for robot in ("Spot", "AS2W"):
+        for robot in ("A2", "Spot", "AS2W"):
             rough = cs.get("task", robot + "LocoRough")
             for variant in ("", "Diverse", "Routes", "Perceptive"):
                 name = robot + "LocoParkour" + variant
@@ -50,7 +50,7 @@ class ParkourTests(unittest.TestCase):
                     self.assertEqual(task, load(dump(task)))
                     self.assertEqual(task.robots, rough.robots)
                     self.assertEqual(task.mdp.actions, rough.mdp.actions)
-                    self.assertEqual("gait" in task.mdp.rewards, robot == "Spot")
+                    self.assertEqual("gait" in task.mdp.rewards, robot in ("A2", "Spot"))
                     self.assertEqual("ground_collision" in task.mdp.rewards, robot == "AS2W")
                     if robot == "AS2W":
                         groups = ("ground",) if variant in ("Routes", "Perceptive") else ()
@@ -60,7 +60,7 @@ class ParkourTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_alternative_robot_rollouts(self):
-        for robot, dim in (("Spot", 12), ("AS2W", 16)):
+        for robot, dim in (("A2", 12), ("Spot", 12), ("AS2W", 16)):
             for variant in ("", "Diverse", "Routes", "Perceptive"):
                 name = robot + "LocoParkour" + variant
                 with self.subTest(task=name):

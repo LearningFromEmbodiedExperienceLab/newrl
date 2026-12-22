@@ -48,7 +48,7 @@ class ParkourRouteTests(unittest.TestCase):
             first, last, side, width = gate
             walls = np.isclose(high[:, 2], 0.9) & np.isclose(low[:, 2], 0) & (centers == y) & (low[:, 0] > x) & (low[:, 0] < x + terrain.meta["finish"])
             np.testing.assert_allclose(low[walls, 0] - x, [first, last], atol=5e-6)
-            np.testing.assert_allclose(high[walls, 1] - low[walls, 1], width, atol=2e-6)
+            np.testing.assert_allclose(high[walls, 1] - low[walls, 1], width, atol=np.spacing(np.float32(abs(y) + 2)))
             self.assertEqual(np.sign(low[walls, 1] + high[walls, 1] - 2*y).tolist(), [-side, side])
         self.assertGreater(terrain.meta["gates"][-1][3], 1.5)
         other = replace(config, seed=5).build(newton.ModelBuilder())
@@ -59,7 +59,8 @@ class ParkourRouteTests(unittest.TestCase):
         terrain = config.build(newton.ModelBuilder())
         boxes = np.asarray(terrain.mesh.vertices).reshape(-1, 8, 3)
         self.assertEqual(config.courses, ("stairs", "gaps", "stones", "bridge", "overhang", "platform_gap", "corridor",
-                                          "precision_stones"))
+                                          "precision_stones", "irregular_stones", "pallet_climb",
+                                          "obstacle_platforms", "debris", "medley"))
         for level in (0, 7):
             def local_boxes(course):
                 index = level * len(config.courses) + config.courses.index(course)
@@ -110,6 +111,37 @@ class ParkourRouteTests(unittest.TestCase):
             self.assertAlmostEqual(roof[:, 2].min(), 0.50 if level == 0 else 0.37, places=6)
             self.assertGreater(np.ptp(roof[:, 0]), 5.49)
             np.testing.assert_allclose(np.ptp(roof, axis=0)[1:], [3, 0.55], atol=3e-6)
+
+    def test_new_obstacles(self):
+        config = replace(AS2LocoParkourRoutes().terrain, levels=2)
+        for seed in (0, 42):
+            terrain = replace(config, seed=seed).build(newton.ModelBuilder())
+            boxes = np.asarray(terrain.mesh.vertices).reshape(-1, 8, 3)
+            for level in (0, 1):
+                def section(course):
+                    index = level * len(config.courses) + config.courses.index(course)
+                    local = boxes - terrain.spawn_locations[index]
+                    centers = local.mean(1)
+                    return local[(abs(centers[:, 1]) < 1.5) & (abs(centers[:, 0] - 6.25) < 3.25)]
+
+                stones = section("irregular_stones")
+                self.assertGreaterEqual(len(stones), 34)
+                self.assertEqual(np.ptp(stones[:, 4, 2]) > 0, bool(level))
+                pallets = section("pallet_climb")
+                self.assertEqual(len(pallets), 38)
+                self.assertAlmostEqual(pallets[:, :, 2].max(), .75 if level else .175)
+                platforms = section("obstacle_platforms")
+                self.assertEqual(len(platforms), 12)
+                self.assertTrue((platforms[1::3, 4, 2] > 1.).all())
+                debris = section("debris")
+                self.assertEqual(len(debris), 31)
+                self.assertEqual(np.ptp(debris[1:, 4:, 2], axis=1).max() > 0, bool(level))
+                medley = section("medley")
+                self.assertEqual(len(medley), 25)
+                ramp = medley[19, 4:]
+                np.testing.assert_allclose(ramp[:, 0], [7.2, 8.6, 8.6, 7.2], atol=2e-6)
+                rise = .52 if level else .10
+                np.testing.assert_allclose(ramp[:, 2], [rise, 0., 0., rise], atol=1e-6)
 
     def test_single_route_keeps_one_exact_pair(self):
         for seed in (42, 43):

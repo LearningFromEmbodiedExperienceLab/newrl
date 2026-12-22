@@ -21,7 +21,7 @@ collection results live in `newrl.core.learners`.
 The environment defaults to Newton's MuJoCo Warp solver. Set
 `replace(AnymalLocoFlat(), solver=SteelSimConfig(), collision=NewtonCollisionConfig())` to use Newton's Steel solver, or
 run `newrl play task=AnymalLocoFlat task.solver=steel task.collision=newton`. Steel uses augmented
-position drives and an updated mass matrix each physics step. Its iteration
+position drives and by default updates its mass matrix each physics step. Its iteration
 count and per-articulation constraint capacity are configurable with
 `iterations` and `articulation_constraint_max` in `SteelSimConfig`. A step that
 exceeds the capacity drops constraints; with the NaN guard on, the environment
@@ -32,10 +32,31 @@ walking (about 190 rows); humanoids bracing on several surfaces can need more.
 `SteelSimConfig.friction` selects the friction model. `"point"` (the default)
 solves two tangent rows per contact and creeps under sustained tangential load,
 such as hands bracing on a box. `"patches"` uses Steel's persistent friction
-patches, which hold static friction. Patch anchors are solver history that
-checkpoints do not record, so the environment clears them at the start of every
-control step: they persist across that step's physics substeps only, and
-replay from any checkpoint stays exact.
+patches, which hold static friction. Anchors survive control steps. Explicit checkpoints
+pack the active anchors and previous poses by world. A selective reset clears
+the selected worlds' anchors. This uses Newton 1.9's private patch storage,
+so run the branch replay tests when upgrading Newton. A checkpoint raises
+if a world exceeds 128 live anchors or the combined contact buffer is exceeded.
+
+For Steel tuning, use `task.solver.articulation_constraint_max=null` to let
+Newton estimate capacity. For A2 parkour use 512 rows and keep the capacity
+guard enabled. The guard checks global and per-world overflow flags and
+queries Steel for the specific cause on failure.
+
+- `reuse_kinematics=true` requests cached kinematics within a control step.
+  Newton can decline this optimization for unsupported models.
+- `update_mass_matrix_interval=2` or `4` amortizes factorization within a
+  control step. The first substep always recomputes it.
+- `contact_warmstart=true` uses Newton's latest contact matching with
+  `newton` or `box_bvh` collision. Impulses carry across physics substeps.
+  Warm starts and mass intervals above one both reset solver history
+  at each decision, so they cannot be combined with persistent patches.
+- `nesterov_momentum=true` requests Newton's accelerated CUDA sweep.
+- To reproduce the short quadruped training comparison, use
+  `task.solver=steel task.solver.iterations=8 task.solver.articulation_constraint_max=512 task.solver.contact_friction_gap_max=0.01`.
+  This retains speculative normal contacts across the asset detection band
+  and gates friction by the separation of the pair. Check policy quality on
+  the target task before adopting these settings.
 
 MuJoCo Warp prints a device warning for every world that reaches the solver or
 linesearch iteration cap. With low caps nearly every world does so each
@@ -259,6 +280,15 @@ the control period), and `loaded` is set if the force exceeded
 `load_threshold` on any substep, so contacts that begin and end between control
 steps still register.
 Immediately after reset, selected worlds report zero force until they step.
+
+Contact sensors map shape IDs to monitored bodies and eligible counterparts
+once at scene initialization. Each substep reduces solved contact forces
+directly into per-body sums. Pose tracking also accumulates the contact
+midpoint weighted by force magnitude and its total weight. These temporary
+sums use double precision to reduce sensitivity to GPU accumulation order.
+The checkpoint contains the published readings and history. Scratch space
+scales with the number of monitored bodies and shapes, without a dense
+body-by-shape matrix.
 
 `ContactSensorConfig` can enable `track_first_contact`, `track_air_time`, and
 `track_contact_pose`. The sensor then samples every physics substep. A
@@ -682,12 +712,22 @@ Flat legged and generated rough-terrain tasks default to MuJoCo collision. Hikin
 Set `task.collision=newton` for Newton's detector, `task.collision=mujoco`
 for MuJoCo Warp's built-in detector, or `task.collision=newrl` to use the
 custom detector on supported mesh pairs and rounded wheels against infinite planes. The custom mode delegates heightfields,
-boxes, and other pairs to Newton. All three refresh contacts on each physics
+boxes, and other pairs to Newton. All modes refresh contacts on each physics
 substep in training. Each preset is a config in `newrl.collision` that owns its
 scene-specific settings: `task.collision.wheel_mesh_segments` (MuJoCo, rounded
 wheels converted to meshes) and `task.collision.max_cached_faces` and
 `task.collision.cache_skin` (newrl, the per-query terrain face cache). In
 Python, pass `collision=NewrlCollisionConfig(...)` and so on.
+
+Parkour Routes and Perceptive default to `task.collision=box_bvh`.
+One BVH indexes the shared static terrain boxes across all worlds. Newton
+filters local pairs and computes contacts for the MuJoCo or Steel solver.
+Separate box IDs preserve ground, wall and ceiling contact classification.
+The terrain must be a contiguous suffix of global static boxes with one
+collision group and no pair exclusions. Body variants are unsupported.
+The candidate buffer holds `task.collision.pairs_per_world` (default 256)
+times the world count. A step raises if any substep exceeds this pooled
+capacity. This limit is separate from the solver's constraint budget.
 
 ### Contact material (solref, solimp, ke/kd)
 

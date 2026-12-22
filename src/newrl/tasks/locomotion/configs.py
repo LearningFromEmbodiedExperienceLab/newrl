@@ -5,6 +5,7 @@ from dataclasses import asdict, replace
 from math import pi
 
 from newrl.assets.robots import (
+    assetx_a2,
     assetx_as2,
     assetx_as2w,
     assetx_as2w_sphere,
@@ -15,7 +16,7 @@ from newrl.assets.robots import (
     newton_anymal_c,
 )
 from newrl.assets.robots.g1 import g1_action_scales
-from newrl.collision import MujocoCollisionConfig, NewrlCollisionConfig
+from newrl.collision import BoxBVHCollisionConfig, MujocoCollisionConfig, NewrlCollisionConfig
 from newrl.core.configs import EnvironmentConfig
 from newrl.core.mdp import (
     ActionConfig,
@@ -478,6 +479,17 @@ def _configure_parkour(
     })
 
 
+def A2LocoParkour(
+    *, history: int = 1, stall_weight: float = 0.8, foot_positions: bool = False,
+) -> EnvironmentConfig:
+    task = _locomotion_task(
+        "A2LocoParkour", **_parkour_robot(assetx_a2), history=history,
+        mdp_type=ParkourMDP,
+    )
+    _configure_parkour(task, stall_weight=stall_weight, foot_positions=foot_positions)
+    return task
+
+
 def AS2LocoParkour(
     *, history: int = 1, stall_weight: float = 0.8, foot_positions: bool = False,
 ) -> EnvironmentConfig:
@@ -519,6 +531,20 @@ def _configure_parkour_diverse(
     _parkour_terms(task, timeout=750, foot_positions=foot_positions)
     task.mdp.observations["command"] = ObservationGroup({"direction": CourseCommand()})
     task.mdp.rewards["tracking"] = RewardGroup({"direction": DirectionTracking(stall_weight, overspeed_cap)})
+
+
+def A2LocoParkourDiverse(
+    *, history: int = 1, stall_weight: float = 0.8, overspeed_cap: float = 0.1, foot_positions: bool = False,
+) -> EnvironmentConfig:
+    task = _locomotion_task(
+        "A2LocoParkourDiverse", **_parkour_robot(assetx_a2), history=history,
+        mdp_type=DirectionParkourMDP,
+    )
+    _configure_parkour_diverse(
+        task,
+        stall_weight=stall_weight, overspeed_cap=overspeed_cap, foot_positions=foot_positions,
+    )
+    return task
 
 
 def AS2LocoParkourDiverse(
@@ -567,6 +593,7 @@ def _configure_parkour_routes(
     task: EnvironmentConfig, *,
     stall_weight: float = 0.8, overspeed_cap: float = 0.1, foot_positions: bool = False,
 ) -> None:
+    task.collision = BoxBVHCollisionConfig()
     task.terrain = ParkourRoutesConfig()
     task.sensors["terrain_scan"] = replace(
         task.sensors["terrain_scan"], rows=31, cols=31, forward_offset=0.8,
@@ -575,6 +602,20 @@ def _configure_parkour_routes(
     _parkour_terms(task, timeout=1200, foot_positions=foot_positions)
     task.mdp.observations["command"] = ObservationGroup({"direction": CourseCommand()})
     task.mdp.rewards["tracking"] = RewardGroup({"direction": DirectionTracking(stall_weight, overspeed_cap)})
+
+
+def A2LocoParkourRoutes(
+    *, history: int = 1, stall_weight: float = 0.8, overspeed_cap: float = 0.1, foot_positions: bool = False,
+) -> EnvironmentConfig:
+    task = _locomotion_task(
+        "A2LocoParkourRoutes", **_parkour_robot(assetx_a2), history=history,
+        mdp_type=DirectionParkourMDP,
+    )
+    _configure_parkour_routes(
+        task,
+        stall_weight=stall_weight, overspeed_cap=overspeed_cap, foot_positions=foot_positions,
+    )
+    return task
 
 
 def AS2LocoParkourRoutes(
@@ -629,6 +670,7 @@ def _configure_parkour_perceptive(
     if not 0 < speed_floor <= 1 or not 0 <= foothold_weight < float("inf"):
         raise ValueError("Expected speed_floor in (0, 1] and finite nonnegative foothold_weight")
     robot = task.robots["robot"]
+    task.collision = BoxBVHCollisionConfig()
     task.terrain = ParkourRoutesConfig(roof_thickness=(0.40, 0.75))
     mdp = task.mdp
     mdp.hold_steps = 1200
@@ -647,7 +689,7 @@ def _configure_parkour_perceptive(
     if foothold_weight:
         mdp.rewards["foothold"] = RewardGroup({"touchdown": PrecisionTouchdown(foothold_weight)})
     grid = dict(body="base_link", rows=25, cols=21, spacing=0.08, forward_offset=0.4)
-    height = {assetx_as2: 0.32, assetx_as2w: 0.40, assetx_spot: 0.52}[robot]
+    height = {assetx_a2: 0.44, assetx_as2: 0.32, assetx_as2w: 0.40, assetx_spot: 0.52}[robot]
     if scan == "perspective":
         task.sensors["terrain_scan"] = PerspectiveHeightMapConfig(**grid, nominal_height=height, ray_length=2.5)
         mdp.observations["extero"] = ObservationGroup({
@@ -659,7 +701,7 @@ def _configure_parkour_perceptive(
         raise ValueError("scan must be perspective or vertical")
     if depth:
         task.sensors["forward"] = CameraConfig(
-            body="base_link", pos=(0.45 if robot is assetx_spot else 0.33, 0., 0.04), rpy=(0., pi / 36, 0.),
+            body="base_link", pos=(0.45 if robot in (assetx_a2, assetx_spot) else 0.33, 0., 0.04), rpy=(0., pi / 36, 0.),
             width=32, height=24, fov_y=pi / 2, max_depth=3.0, outputs=("depth",),
         )
         mdp.observations["depth"] = ObservationGroup({"forward": DepthCameraObservation("forward")})
@@ -673,6 +715,24 @@ def _configure_parkour_perceptive(
     mdp.rewards["collision"] = RewardGroup({
         name: UndesiredContact(f"base_{name}", weight=collision_weight) for name in ("wall", "ceiling")
     })
+
+
+def A2LocoParkourPerceptive(
+    *, history: int = 1, scan: str = "perspective", depth: bool = True, stall_weight: float = 0.8,
+    overspeed_cap: float = 0.1, collision_weight: float = 0.5,
+    foothold_weight: float = 0., speed_floor: float = 1., stance_weight: float = 0.,
+) -> EnvironmentConfig:
+    task = _locomotion_task(
+        "A2LocoParkourPerceptive", **_parkour_robot(assetx_a2), history=history,
+        mdp_type=PerceptiveParkourMDP,
+    )
+    _configure_parkour_perceptive(
+        task,
+        scan=scan, depth=depth, stall_weight=stall_weight,
+        overspeed_cap=overspeed_cap, collision_weight=collision_weight, foothold_weight=foothold_weight,
+        speed_floor=speed_floor, stance_weight=stance_weight,
+    )
+    return task
 
 
 def AS2LocoParkourPerceptive(
@@ -727,6 +787,22 @@ def AS2WLocoParkourPerceptive(
         speed_floor=speed_floor, stance_weight=stance_weight,
     )
     return task
+
+
+def A2LocoFlat(*, history: int = 1, contact_observation: bool = False, foot_slip_weight: float = 0.1) -> EnvironmentConfig:
+    return _locomotion_task(
+        "A2LocoFlat", assetx_a2, actions={"position": JointPosition(scale=0.4)},
+        base="base_link", feet=".*_foot", calves=r"(FL|FR|RL|RR)_calf",
+        history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight,
+    )
+
+
+def A2LocoRough(*, history: int = 1, contact_observation: bool = False, foot_slip_weight: float = 0.1) -> EnvironmentConfig:
+    return _locomotion_task(
+        "A2LocoRough", assetx_a2, actions={"position": JointPosition(scale=0.4)},
+        base="base_link", feet=".*_foot", calves=r"(FL|FR|RL|RR)_calf",
+        rough=True, history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight,
+    )
 
 
 def AS2LocoFlat(*, history: int = 1, contact_observation: bool = False, foot_slip_weight: float = 0.1) -> EnvironmentConfig:
@@ -851,11 +927,11 @@ def M20SLocoRough(*, history: int = 1, contact_observation: bool = False) -> Env
 
 for factory in (
     AnymalLocoFlat, AnymalLocoRough, SpotLocoFlat, SpotLocoRough, SpotLocoOffice, SpotArmLoco,
-    AS2LocoFlat, AS2LocoRough, G1LocoFlat, G1LocoRough,
-    AS2LocoParkour, SpotLocoParkour, AS2WLocoParkour,
-    AS2LocoParkourDiverse, SpotLocoParkourDiverse, AS2WLocoParkourDiverse,
-    AS2LocoParkourRoutes, SpotLocoParkourRoutes, AS2WLocoParkourRoutes,
-    AS2LocoParkourPerceptive, SpotLocoParkourPerceptive, AS2WLocoParkourPerceptive,
+    A2LocoFlat, A2LocoRough, AS2LocoFlat, AS2LocoRough, G1LocoFlat, G1LocoRough,
+    A2LocoParkour, AS2LocoParkour, SpotLocoParkour, AS2WLocoParkour,
+    A2LocoParkourDiverse, AS2LocoParkourDiverse, SpotLocoParkourDiverse, AS2WLocoParkourDiverse,
+    A2LocoParkourRoutes, AS2LocoParkourRoutes, SpotLocoParkourRoutes, AS2WLocoParkourRoutes,
+    A2LocoParkourPerceptive, AS2LocoParkourPerceptive, SpotLocoParkourPerceptive, AS2WLocoParkourPerceptive,
     AS2WLocoFlat, AS2WLocoRough, AS2WSphereLocoFlat, M20SLocoFlat, M20SLocoRough,
 ):
     cs.store(factory.__name__, factory, group="task", factory=True)

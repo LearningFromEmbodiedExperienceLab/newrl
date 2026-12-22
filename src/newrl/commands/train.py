@@ -157,6 +157,10 @@ def _train(cfg: TrainConfig) -> None:
     title = f"{cfg.task.name}-{cfg.algo.name}-ETA:"
     setproctitle(f"{title}--:--:--")
     run_id = token_hex(4)
+    # Persist task-dependent learner defaults in logs and checkpoints.
+    for_task = getattr(cfg.algo, "for_task", None)
+    if for_task is not None:
+        cfg = replace(cfg, algo=for_task(cfg.task))
     prepare_task = getattr(cfg.algo, "prepare_task", None)
     if prepare_task is not None:
         # Retain the prepared task in logger/checkpoint config as well as the env.

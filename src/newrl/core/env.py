@@ -14,8 +14,8 @@ from tensordict import TensorDict
 from newrl.core.configs import EnvironmentConfig
 from newrl.core.mdp import MDP
 from newrl.core.scene import Scene
-from newrl.solver_adapters import MujocoSimConfig
-from newrl.collision import MujocoCollisionConfig
+from newrl.solver_adapters import MujocoSimConfig, SteelSim
+from newrl.collision import BoxCollision, MujocoCollisionConfig
 from newrl.utils.nan_guard import NonFiniteError, check_finite, nonfinite_rows
 from newrl.utils.profiling import RolloutProfiler, StageProfiler
 from newrl.utils.symmetry import SymmetryTransform
@@ -152,6 +152,8 @@ class _EnvironmentCore:
         *,
         profile: bool = False,
     ) -> tuple[newton.State, newton.State]:
+        if isinstance(self.collision, BoxCollision):
+            self.collision.overflow.zero_()
         self._solver.begin_step(state)
         for sensor in self.scene.contact_sensors.values():
             sensor.begin_step()
@@ -384,8 +386,19 @@ class _EnvironmentCore:
     def _check_capacity(self) -> None:
         """Reject a physics step in which the solver dropped constraints for lack of capacity."""
         overflow = self._solver.capacity_overflow()
+        if isinstance(self.collision, BoxCollision):
+            pairs_full = wp.to_torch(self.collision.overflow).any()
+            if overflow is not None and not bool(pairs_full | overflow.any()):
+                return
+            if bool(pairs_full):
+                raise SolverCapacityError("Box BVH candidate buffer full. Raise task.collision.pairs_per_world")
         if overflow is None or not bool(overflow.any()):
             return
+        if isinstance(self._solver, SteelSim):
+            try:
+                self.sim.check_constraint_capacity()
+            except RuntimeError as error:
+                raise SolverCapacityError(str(error)) from error
         worlds = overflow.reshape(-1).nonzero().flatten().tolist()
         raise SolverCapacityError(
             f"The solver dropped constraints in worlds {worlds[:8]}{', ...' if len(worlds) > 8 else ''} "
@@ -455,6 +468,8 @@ class _EnvironmentCore:
         return state
 
     def _snapshot(self) -> TensorDict:
+        if isinstance(self._solver, SteelSim) and self._solver.patches:
+            self._solver.patches.pack()
         return TensorDict(
             {name: view.clone() for name, view in self._checkpoint_views().items()},
             batch_size=[self.num_envs],
@@ -486,6 +501,8 @@ class _EnvironmentCore:
             if name.startswith("randomization:"):
                 continue
             view.copy_(sim_state[name])
+        if isinstance(self._solver, SteelSim) and self._solver.patches:
+            self._solver.patches.restore()
         # Body pose and twist are forward kinematics of the joint coordinates.
         # Collision reads them before the solver recomputes FK.
         newton.eval_fk(self.model, self.state.joint_q, self.state.joint_qd, self.state)
@@ -657,8 +674,7 @@ class StatelessEnvironment(_EnvironmentCore):
     A checkpoint is tied to the environment's scene and batch layout. It carries
     Newton's joint coordinates and persistent solver integration buffers. Body
     pose and twist are reconstructed by forward kinematics on restore.
-    Steel uses point friction and recomputes its mass matrix each step, so its
-    collision and constraint work does not require additional checkpoint history. Custom MDP
+    Steel checkpoints include any persistent friction anchors. Custom MDP
     terms must derive their results from the supplied physical snapshot and MDP state.
 
     Prefer ``rollout_policy`` and ``rollout_action_sequence`` to ``step``. Each

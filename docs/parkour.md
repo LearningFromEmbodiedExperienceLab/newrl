@@ -1,6 +1,6 @@
-# Parkour with AS2, Spot and AS2W
+# Parkour with A2, AS2, Spot and AS2W
 
-Choose a robot prefix (`AS2`, `Spot` or `AS2W`) and append `LocoParkour`,
+Choose a robot prefix (`A2`, `AS2`, `Spot` or `AS2W`) and append `LocoParkour`,
 `LocoParkourDiverse`, `LocoParkourRoutes` or `LocoParkourPerceptive`.
 Each combination builds a separate task and policy. Course geometry and
 difficulty are shared, so the same overhang demands more crouching from Spot.
@@ -10,10 +10,28 @@ parkour presets deduct 1.0 per hip, thigh or base in loaded ground contact
 each control step. Wall and ceiling contacts are excluded from this penalty.
 The perceptive
 presets use the same scan and depth resolutions with nominal scan heights of
-0.32 m for AS2, 0.52 m for Spot and 0.40 m for AS2W. Spot's camera sits 0.45 m
-forward of its base origin.
+0.44 m for A2, 0.32 m for AS2, 0.52 m for Spot and 0.40 m for AS2W. The A2 and Spot cameras sit 0.45 m
+forward of the base origin.
 
-For a short run on all eight courses, substitute either robot name below.
+Routes and Perceptive use the shared static box BVH with the MuJoCo solver.
+Set `task.collision=mujoco` to restore native MuJoCo detection. Parkour and
+ParkourDiverse retain their original detector. Playback uses the saved
+configuration unless you select a task explicitly.
+
+For Steel experiments on A2 Routes or Perceptive, start with
+`task.solver=steel task.solver.articulation_constraint_max=512`.
+The 256-row limit overflowed during A2 Perceptive policy evaluation.
+Keep the capacity guard enabled and validate the contact gap separately.
+Reducing it shortens the distance over which Steel can anticipate contact.
+
+A2 uses the [Unitree MJCF](https://github.com/unitreerobotics/unitree_ros/tree/37e8cf528f1e2bded0cd615b63b7b66b6881b3cc/robots/a2_description).
+The simulation uses 12 position targets scaled by 0.4 rad, stiffness 160,
+and damping 4 for hips and thighs and 5 for calves. These gains and the
+initial stance are simulation choices. The model uses the vendor effort
+and velocity limits. The cooker separates each foot from its calf for
+contact sensing and converts cylinders to capsules.
+
+For a short run on all thirteen courses, substitute the desired robot name below.
 
 ```sh
 uv run newrl train task=SpotLocoParkourPerceptive task.num_envs=2048 \
@@ -144,7 +162,7 @@ test recovery from spawn offsets. They do not require routing around barriers.
 
 ## Steering around barriers
 
-`AS2LocoParkourRoutes` and `AS2LocoParkourPerceptive` share eight 12 m tracks
+`AS2LocoParkourRoutes` and `AS2LocoParkourPerceptive` share thirteen 12 m tracks
 at eight levels. Each has a 6.5 m obstacle section between two staggered
 90 cm barriers. The time limit and command duration are both 1,200 steps
 (24 seconds). Commands, rewards and spawn distribution follow the previous
@@ -173,6 +191,22 @@ samples centered 0.8 m ahead.
   square tops and ±0.3 cm XY jitter. As difficulty rises the tops shrink
   to 8.2 cm, jitter grows to ±3 cm and height variation reaches ±5 cm.
   Select it with `task.mdp.fixed_course=precision_stones`.
+- `irregular_stones` varies pillar position, size, yaw and height across
+  17 rows. Some outside pillars disappear at higher levels.
+- `pallet_climb` ascends paired pillars onto two slatted decks and back
+  down. The highest deck rises from 17.5 cm to 75 cm.
+- `obstacle_platforms` alternates four landings with gaps up to 35.5 cm.
+  Each landing has a faceted post that counts as wall contact.
+- `debris` scatters 30 independently tilted slabs over a recessed floor.
+- `medley` links beams, stairs, paired pillars, a ramp and uneven sleepers.
+
+The new courses use static boxes for both collision and sensing. To inspect
+a course without a checkpoint, run the following and switch courses and
+levels in the viewer.
+
+```sh
+uv run newrl play task=AS2LocoParkourPerceptive task.mdp.fixed_course=medley task.mdp.fixed_level=7 num_envs=1
+```
 
 For single-route training, set `task.terrain.single_route=true`. This keeps
 the same pair through both bends. Even terrain seeds select the negative
@@ -220,7 +254,7 @@ opening during traversal. It does not measure limb clearance or contact.
 
 ## Memoryless AS2 perception
 
-`AS2LocoParkourPerceptive` uses the eight Routes tracks. It samples roof
+`AS2LocoParkourPerceptive` uses the thirteen Routes tracks. It samples roof
 thickness independently of clearance from 40 to 75 cm per overhang tile.
 `AS2LocoParkourRoutes` retains its original sensor and contact rules.
 
@@ -282,7 +316,7 @@ done
 Set `ACTOR=foot` to try foot attention. Match `SEED` across actors.
 Use layout 901 in both directions for intermediate checks at 250, 500
 and 1,000 updates. Reserve layouts 911–913 and their mirrors for the
-1,500-update evaluation. Each final policy gets 10,752 trials across seven
+1,500-update evaluation. Each final policy gets 19,968 trials across thirteen
 courses and eight levels. The 32 starts on each tile share geometry.
 
 Reports store per-episode arrays indexed by trial, level and course.

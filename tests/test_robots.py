@@ -7,13 +7,14 @@ from unittest.mock import patch
 
 import newton
 
-from newrl.tasks.locomotion.configs import AS2LocoFlat
+from newrl.tasks.locomotion.configs import A2LocoFlat, AS2LocoFlat
 from newrl.tasks.locomotion.configs import G1LocoFlat
 from newrl.tasks.locomotion.configs import SpotLocoFlat
 from newrl.tasks.motion_tracking.configs import G1LAFAN1Tracking
 from newrl.core.mdp import ActionLayout
 from newrl.core.robots import ActuatorGroup, RobotConfig, scalar_joints
 from newrl.assets.robots import (
+    assetx_a2,
     assetx_as2,
     assetx_as2w,
     assetx_as2w_sphere,
@@ -33,7 +34,7 @@ class ActuatorSpecTests(unittest.TestCase):
         from itertools import combinations
 
         for factory in (
-            assetx_as2, assetx_as2w, assetx_as2w_sphere,
+            assetx_a2, assetx_as2, assetx_as2w, assetx_as2w_sphere,
             assetx_m20s, assetx_spot, assetx_spot_arm,
         ):
             with self.subTest(robot=factory.__name__):
@@ -220,9 +221,10 @@ class ActuatorSpecTests(unittest.TestCase):
         self.assertEqual(loco.contact_condim, {r".*_ankle_roll_link": 6, ".*": 1})
         self.assertEqual(tracking.contact_condim, {r".*_ankle_roll_link": 6, ".*": 3})
 
-    def test_spot_and_as2_cover_their_joints(self):
+    def test_quadrupeds_cover_their_joints(self):
         for factory, task, hip_stiffness, calf_armature, scale in (
             (assetx_spot, SpotLocoFlat, 75.0, 0.01, 0.5),
+            (assetx_a2, A2LocoFlat, 160.0, 0.03, 0.4),
             (assetx_as2, AS2LocoFlat, 60.0, 0.038, 0.4),
         ):
             with self.subTest(factory=factory.__name__):

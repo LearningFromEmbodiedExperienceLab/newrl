@@ -287,8 +287,8 @@ next/
   the collision sweep in [benchmark_environments.py](scripts/benchmark_environments.py).
   Solver and timing defaults are configured in `EnvironmentConfig`. MuJoCo Warp
   is the default backend; Steel uses augmented drives and, by default, point
-  friction. Its optional friction patches clear their anchors each control step
-  so per-world checkpoints remain replayable. Its actuator torque is
+  friction. Its optional friction patches persist across control steps and
+  store their anchors in per-world checkpoints. Its actuator torque is
   reconstructed from the final substep's implicit drive dynamics.
   `EnvironmentConfig.solver` is a backend-specific solver config; choose a
   registered config with `task.solver=mujoco` or `task.solver=steel`. Its

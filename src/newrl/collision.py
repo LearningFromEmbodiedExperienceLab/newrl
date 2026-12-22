@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING
 
 import newton
 
+from .box_bvh import BoxCollision
+from .solver_adapters import SteelSimConfig
 from .terrain_collision import CACHE_SKIN, MAX_CACHED_FACES, HybridTerrainCollision
 from .utils.config import cs
 
@@ -18,12 +20,17 @@ if TYPE_CHECKING:
     from newrl.core.scene import Scene
 
 
+def _matching(scene: "Scene"):
+    solver = scene.config.solver
+    return "latest" if isinstance(solver, SteelSimConfig) and solver.contact_warmstart else "disabled"
+
+
 @dataclass(frozen=True)
 class NewtonCollisionConfig:
     """Newton's ``CollisionPipeline`` for every shape pair (the default)."""
 
     def build(self, scene: "Scene", *, deterministic: bool) -> newton.CollisionPipeline:
-        return newton.CollisionPipeline(scene.model, deterministic=deterministic)
+        return newton.CollisionPipeline(scene.model, deterministic=deterministic, contact_matching=_matching(scene))
 
 
 @dataclass(frozen=True)
@@ -67,7 +74,23 @@ class NewrlCollisionConfig:
         )
 
 
-CollisionConfig = NewtonCollisionConfig | MujocoCollisionConfig | NewrlCollisionConfig
+@dataclass(frozen=True)
+class BoxBVHCollisionConfig:
+    """Newton narrowphase with a shared static BVH for parkour boxes."""
+
+    pairs_per_world: int = 256
+
+    def __post_init__(self):
+        if type(self.pairs_per_world) is not int or self.pairs_per_world < 1:
+            raise ValueError("pairs_per_world must be a positive integer")
+
+    def build(self, scene: "Scene", *, deterministic: bool) -> BoxCollision:
+        return BoxCollision(scene, deterministic, self.pairs_per_world, _matching(scene))
+
+
+CollisionConfig = NewtonCollisionConfig | MujocoCollisionConfig | NewrlCollisionConfig | BoxBVHCollisionConfig
+
+cs.store("box_bvh", BoxBVHCollisionConfig, group="collision")
 
 cs.store("newton", NewtonCollisionConfig, group="collision")
 cs.store("mujoco", MujocoCollisionConfig, group="collision")

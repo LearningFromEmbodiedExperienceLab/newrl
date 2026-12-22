@@ -42,7 +42,7 @@ class EnvironmentConfig:
     output_physical_fields: tuple[tuple[str, str], ...] = ()
     output_mdp_fields: tuple[str, ...] = ()
     name: str = "custom"
-    # Contact detection backend; select a preset with task.collision=newton|mujoco|newrl.
+    # Contact detection backend; select a preset with task.collision=newton|mujoco|newrl|box_bvh.
     collision: CollisionConfig = field(default_factory=NewtonCollisionConfig)
     sensors: dict[str, SensorConfig] = field(default_factory=dict)
     randomization: DomainRandomizationConfig | None = None

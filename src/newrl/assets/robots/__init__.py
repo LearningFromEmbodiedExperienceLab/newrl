@@ -10,6 +10,7 @@ from .spot import (
     MENAGERIE_SPOT, build_spot, build_spot_arm, assetx_spot, assetx_spot_arm, assetx_spot_arm_collision,
     assetx_spot_arm_manipulation, spot_cameras,
 )
+from .a2 import UNITREE_A2, build_a2, assetx_a2
 from .as2 import UNITREE_AS2, build_as2, assetx_as2
 from .as2w import UNITREE_AS2W, build_as2w, build_as2w_sphere, assetx_as2w, assetx_as2w_sphere
 from .m20s import DEEP_M20S, build_m20s, assetx_m20s
@@ -21,6 +22,7 @@ for _name, _recipe in {
     "g1": Recipe("g1", build_g1, MJLAB_G1),
     "spot": Recipe("spot", build_spot, MENAGERIE_SPOT),
     "spot_arm": Recipe("spot_arm", build_spot_arm, MENAGERIE_SPOT),
+    "a2": Recipe("a2", build_a2, UNITREE_A2),
     "as2": Recipe("as2", build_as2, UNITREE_AS2),
     "as2w": Recipe("as2w", build_as2w, UNITREE_AS2W),
     "as2w_sphere": Recipe("as2w_sphere", build_as2w_sphere, UNITREE_AS2W),
@@ -35,6 +37,7 @@ for _name, _factory in (
     ("spot_arm", assetx_spot_arm),
     ("spot_arm_collision", assetx_spot_arm_collision),
     ("spot_arm_manipulation", assetx_spot_arm_manipulation),
+    ("a2", assetx_a2),
     ("as2", assetx_as2),
     ("as2w", assetx_as2w),
     ("as2w_sphere", assetx_as2w_sphere),

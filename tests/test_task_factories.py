@@ -44,7 +44,7 @@ class TaskFactoryTests(unittest.TestCase):
     def test_flat_and_rough_defaults(self):
         from newrl.collision import MujocoCollisionConfig, NewrlCollisionConfig
         from newrl.terrains import GeneratedTerrainConfig, PlaneTerrainConfig
-        for robot in ("Anymal", "AS2", "AS2W", "G1", "Spot", "M20S"):
+        for robot in ("Anymal", "A2", "AS2", "AS2W", "G1", "Spot", "M20S"):
             flat = cs.get("task", robot + "LocoFlat")
             rough = cs.get("task", robot + "LocoRough")
             self.assertIsInstance(flat.terrain, PlaneTerrainConfig)

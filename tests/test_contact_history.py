@@ -6,7 +6,7 @@ import torch
 import warp as wp
 from tensordict import TensorDict
 
-from newrl.sensors.contact import _accumulate_forces, _update_contact_history
+from newrl.sensors.contact import _accumulate_forces, _reduce_contacts, _update_contact_history
 from dataclasses import replace
 
 from newrl.mdp.observations import BodyHeight, BodyLinearVelocity
@@ -20,11 +20,40 @@ from newrl.mdp.rewards import (
 
 
 class ContactHistoryTests(unittest.TestCase):
+    def test_sparse_contact_selection_and_moments(self):
+        # The same body touches two ground shapes on opposite sides of the
+        # pair. Ignore a wall, a missing shape, and an unused capacity slot.
+        def ints(values):
+            return wp.array(values, dtype=wp.int32, device="cpu")
+
+        def vectors(values):
+            return wp.array([[x, 0., 0.] for x in values], dtype=wp.vec3, device="cpu")
+
+        forces = wp.zeros(1, dtype=wp.vec3d, device="cpu")
+        moments = wp.zeros(1, dtype=wp.vec4d, device="cpu")
+        solved = wp.array([[0., 0., f, 0., 0., 0.] for f in (3., -1., 20., 40., 80.)],
+                          dtype=wp.spatial_vector, device="cpu")
+        poses = wp.array([wp.transform(wp.vec3(2., 0., 0.), wp.quat_identity())],
+                         dtype=wp.transform, device="cpu")
+        zero = vectors([0.] * 5)
+        wp.launch(
+            _reduce_contacts, dim=5, device="cpu",
+            inputs=[
+                ints([4]), ints([0, 2, 0, -1, 0]), ints([1, 0, 3, 0, 1]),
+                vectors([0., 4., 0., 0., 0.]), zero, zero, vectors([2., 2., 0., 0., 0.]),
+                solved, ints([0, -1, -1, -1]), poses, ints([0, -1, -1, -1]),
+                wp.array([False, True, True, False], dtype=wp.bool, device="cpu"),
+            ],
+            outputs=[forces, moments],
+        )
+        self.assertEqual(forces.numpy().tolist(), [[0., 0., 4.]])
+        # Contact midpoints at x=2 and x=4 carry weights 3 and 1.
+        self.assertEqual(moments.numpy().tolist(), [[10., 0., 0., 4.]])
+
     def test_substep_events_air_time_and_position(self):
         device = "cpu"
         force = wp.zeros(1, dtype=wp.vec3, device=device)
-        positions = wp.array([[[1.0, 2.0, 3.0]]], dtype=wp.vec3, device=device)
-        weights = wp.array([[2.0]], dtype=wp.float32, device=device)
+        moments = wp.array([[2.0, 4.0, 6.0, 2.0]], dtype=wp.vec4d, device=device)
         body_q = wp.array([wp.transform_identity()], dtype=wp.transform, device=device)
         body_ids = wp.zeros(1, dtype=wp.int32, device=device)
         # Same names and order as ContactSensor allocates them, since the kernel
@@ -55,7 +84,7 @@ class ContactHistoryTests(unittest.TestCase):
                 _update_contact_history,
                 dim=1,
                 inputs=[
-                    force, positions, weights, 1.0, 0.1, True, True, body_q, body_ids,
+                    force, moments, 1.0, 0.1, True, True, body_q, body_ids,
                     *history.values(),
                 ],
                 device=device,
@@ -85,7 +114,7 @@ class ContactHistoryTests(unittest.TestCase):
         self.assertFalse(read("last_contact_pose_valid").item())
         tick(8.0)
         torch.testing.assert_close(read("impact_force_w")[0], torch.tensor([0.0, 0.0, 5.0]))
-        wp.to_torch(positions)[0, 0] = torch.tensor([4.0, 5.0, 6.0])
+        wp.to_torch(moments)[0] = torch.tensor([8.0, 10.0, 12.0, 2.0])
         tick(8.0)
         torch.testing.assert_close(
             read("current_contact_pose_w")[0, :3], torch.tensor([4.0, 5.0, 6.0])
@@ -113,8 +142,8 @@ class ContactHistoryTests(unittest.TestCase):
         # Body 0 touches only on the second of four substeps; body 1 is pushed lightly throughout.
         loads = ((0.0, 0.5), (8.0, 0.5), (0.0, 0.5), (0.0, 0.5))
         for body0, body1 in loads:
-            matrix = wp.array([[[0.0, 0.0, body0]], [[0.0, 0.0, body1]]], dtype=wp.vec3, device=device)
-            wp.launch(_accumulate_forces, dim=2, inputs=[matrix, 1.0, 0.25],
+            sums = wp.array([[0.0, 0.0, body0], [0.0, 0.0, body1]], dtype=wp.vec3d, device=device)
+            wp.launch(_accumulate_forces, dim=2, inputs=[sums, 1.0, 0.25],
                       outputs=[substep_force, force, loaded], device=device)
         torch.testing.assert_close(wp.to_torch(force)[:, 2], torch.tensor([2.0, 0.5]))
         self.assertEqual(wp.to_torch(loaded).tolist(), [True, False])

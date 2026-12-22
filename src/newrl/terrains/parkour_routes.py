@@ -14,7 +14,10 @@ from newrl.terrains.parkour import COURSES
 
 @dataclass(frozen=True, kw_only=True)
 class ParkourRoutesConfig(TerrainConfig):
-    courses: ClassVar[tuple[str, ...]] = (*COURSES, "bridge", "overhang", "platform_gap", "corridor", "precision_stones")
+    courses: ClassVar[tuple[str, ...]] = (
+        *COURSES, "bridge", "overhang", "platform_gap", "corridor", "precision_stones",
+        "irregular_stones", "pallet_climb", "obstacle_platforms", "debris", "medley",
+    )
     levels: int = 8
     seed: int = 0
     mirrored: bool = False
@@ -43,12 +46,14 @@ class ParkourRoutesConfig(TerrainConfig):
                 anchors.append((x, y, 0.0))
                 side = (-1 if (level + i) % 2 else 1) * (-1 if self.mirrored else 1)
 
-                def box(left, right, height=0.0, center=0.0, width=3.0, bottom=-0.85, yaw=0.0, group="ground"):
+                def box(left, right, height=0.0, center=0.0, width=3.0, bottom=-0.85, yaw=0.0, group="ground",
+                        *, roll=0., pitch=0.):
                     groups[group].append(builder.shape_count)
                     add_terrain_box(
                         builder, mesh, x + (left + right) / 2, y + side * center,
                         (right - left) / 2, width / 2, height, bottom,
                         f"route_{course}_{level}_{builder.shape_count}", yaw=side * yaw,
+                        tilt_x=side * roll, tilt_y=pitch,
                     )
 
                 # Barriers start at the lane edges. At high levels the two
@@ -173,6 +178,98 @@ class ParkourRoutesConfig(TerrainConfig):
                                     continue
                                 footholds[-1].append((x + cx, y + side * cy, top, size / 2))
                                 box(cx - size / 2, cx + size / 2, top, cy, size, bottom=top - 0.06)
+                elif course == "irregular_stones":
+                    # Independent offsets and yaw break up the grid. Keep the inner
+                    # pair continuous while the outside offers alternate steps.
+                    pitch = length / 17
+                    for row in range(17):
+                        for lane in (-1.5, -.5, .5, 1.5):
+                            if abs(lane) > 1 and rng.random() < .22 * difficulty:
+                                continue
+                            cx = start + (row + .5) * pitch + rng.uniform(-.05, .05) * difficulty
+                            cy = lane * .37 + rng.uniform(-.055, .055) * difficulty
+                            span = .35 - difficulty * rng.uniform(.13, .19)
+                            box(cx - span / 2, cx + span / 2, rng.uniform(-.09, .09) * difficulty,
+                                cy, span * rng.uniform(.91, 1.04), yaw=rng.uniform(-.65, .65) * difficulty)
+                elif course == "pallet_climb":
+                    # Climb from paired pillars onto slatted pallets and back down.
+                    rise = .035 + .115 * difficulty
+                    pitch = length / 18
+                    for row in range(18):
+                        left = start + row * pitch
+                        step = min(row, 17 - row)
+                        height = min(step, 5) * rise
+                        if step < 5:
+                            inset = .012 + .066 * difficulty
+                            for sign in (-1, 1):
+                                box(left + inset, left + pitch - inset, height,
+                                    sign * .20 + rng.uniform(-.045, .045) * difficulty,
+                                    .37 - .16 * difficulty)
+                        else:
+                            # Slats stand above a recessed support deck.
+                            if row in (5, 9):
+                                box(left, left + 4 * pitch, height - .09, width=1.16)
+                            gap = .012 + .048 * difficulty
+                            for slat in range(2):
+                                edge = left + slat * pitch / 2
+                                box(edge, edge + pitch / 2 - gap, height, width=1.16, bottom=height - .09)
+                elif course == "obstacle_platforms":
+                    gap = .035 + .32 * difficulty
+                    stride = (length + gap) / 4
+                    for j in range(4):
+                        left = start + j * stride
+                        right = left + stride - gap
+                        height = (.04 + .14 * difficulty) * (1 + j % 2)
+                        box(left, right, height, width=2.4)
+                        # A pair of crossed boxes forms a faceted post. Both
+                        # shapes are walls so brushing them is recoverable.
+                        radius = .20 + .17 * difficulty
+                        center = (-1)**(j + 1) * (.79 - .45 * difficulty)
+                        cx = (left + right) / 2 + rng.uniform(-.08, .08)
+                        for yaw in (0., pi / 4):
+                            box(cx - radius, cx + radius, height + 1., center,
+                                2 * radius, height, yaw, group="wall")
+                elif course == "debris":
+                    box(start, end, -.055 - .14 * difficulty)
+                    for row in range(10):
+                        for lane in (-1, 0, 1):
+                            cx = start + (row + .5) * length / 10 + rng.uniform(-.08, .08) * difficulty
+                            cy = lane * .86 + rng.uniform(-.1, .1) * difficulty
+                            top = rng.uniform(-.05, .15) * difficulty
+                            half = rng.uniform(.29, .36)
+                            box(cx - half, cx + half, top, cy, rng.uniform(.72, .89), top - .17,
+                                yaw=rng.uniform(-.5, .5) * difficulty,
+                                roll=rng.uniform(-.25, .25) * difficulty,
+                                pitch=rng.uniform(-.32, .32) * difficulty)
+                elif course == "medley":
+                    # One continuous line through beams, stairs, high pillars,
+                    # a descending ramp and uneven sleepers.
+                    rise = .025 + .105 * difficulty
+                    for j in range(5):
+                        left = start + .26 * j
+                        box(left, left + .24 - .075 * difficulty, rng.uniform(0, .07) * difficulty,
+                            width=1.35, yaw=(-1)**j * .14 * difficulty)
+                    for j in range(4):
+                        left = start + 1.3 + .3 * j
+                        box(left, left + .3, (j + 1) * rise, width=1.1)
+                    for j in range(5):
+                        cx = start + 2.5 + (j + .5) * .34
+                        half = .157 - .065 * difficulty
+                        for lane in (-1, 1):
+                            box(cx - half, cx + half, 4 * rise + rng.uniform(-.06, .06) * difficulty,
+                                lane * .19 + rng.uniform(-.04, .04) * difficulty, 2 * half)
+                    angle = atan2(4 * rise, 1.4)
+                    half = hypot(1.4, 4 * rise) / 2
+                    cx = start + 4.9 - .06 * sin(angle)
+                    cz = 2 * rise - .06 * cos(angle)
+                    box(cx - half, cx + half, cz + .06, width=1.1 - .35 * difficulty,
+                        bottom=cz - .06, pitch=angle)
+                    for j in range(5):
+                        left = end - .9 + j * .18
+                        box(left, left + .17, rng.uniform(0, .11) * difficulty,
+                            width=1.25, roll=(-1)**j * .1 * difficulty)
+                else:
+                    raise ValueError(f"Unknown parkour course {course}")
                 box(end, 13.5)
         return Terrain(tuple(anchors), meta={
             "footholds": tuple(map(tuple, footholds)),

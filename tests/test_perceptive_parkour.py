@@ -23,7 +23,8 @@ class PerceptiveParkourTests(unittest.TestCase):
         groups = cfg.terrain.build(builder).shape_groups
         ids = [i for group in groups.values() for i in group]
         self.assertEqual(sorted(ids), list(range(builder.shape_count)))
-        self.assertEqual(len(groups["wall"]), cfg.terrain.levels * (len(cfg.terrain.courses) * 2 + 6))
+        # Two gates per course, six corridor walls and four two-box posts.
+        self.assertEqual(len(groups["wall"]), cfg.terrain.levels * (len(cfg.terrain.courses) * 2 + 6 + 8))
         self.assertEqual(len(groups["ceiling"]), cfg.terrain.levels)
         self.assertEqual(cfg.sensors["feet_ground"].terrain_groups, ("ground",))
         with self.assertRaises(ValueError):

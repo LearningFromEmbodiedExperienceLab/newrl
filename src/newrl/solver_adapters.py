@@ -10,7 +10,7 @@ import torch
 import warp as wp
 
 from newrl.core.solver import SolverAdapter
-from .steel import reconstruct_augmented_drive_torque
+from .steel import PatchHistory, reconstruct_augmented_drive_torque
 
 if TYPE_CHECKING:
     from newrl.core.scene import Scene
@@ -181,19 +181,21 @@ class SteelSim:
             drive_mode="augmented",
             # None keeps Steel's default anchor gain, which selects friction patches.
             friction_anchor_beta=0.0 if config.friction == "point" else None,
-            contact_warmstart=False,
+            contact_warmstart=config.contact_warmstart,
+            nesterov_momentum=config.nesterov_momentum,
+            reuse_kinematics=config.reuse_kinematics,
             contact_speculative_scale=config.contact_speculative_scale,
             contact_gap_gate=config.contact_gap_gate,
             contact_friction_gap_max=config.contact_friction_gap_max,
-            update_mass_matrix_interval=1,
+            update_mass_matrix_interval=config.update_mass_matrix_interval,
             deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else None,
         )
-        # Patch anchors are not checkpointed, so every control step starts without them.
-        self._clear_anchors = (
-            wp.ones(self.num_envs + 1, dtype=wp.bool, device=self.model.device)
-            if config.friction == "patches"
-            else None
-        )
+        # Never carry a stale factorization or warm-start impulses into a branch.
+        self._restart = config.update_mass_matrix_interval > 1 or config.contact_warmstart
+        self._reuse = config.reuse_kinematics
+        self.patches = None
+        if config.friction == "patches":
+            self.patches = PatchHistory(self.model, self.solver._friction_patches)
         self.observables = (
             SimpleNamespace(
                 qfrc_actuator=wp.zeros(
@@ -273,20 +275,25 @@ class SteelSim:
             )
 
     def begin_step(self, state: newton.State) -> None:
-        if self._clear_anchors is not None:
-            self.solver.reset(state, world_mask=self._clear_anchors)
+        if self._restart:
+            self.solver.reset(state)
+        elif self._reuse:
+            self.solver.notify_state_changed(state)
 
     def capacity_overflow(self) -> torch.Tensor | None:
-        return wp.to_torch(self.solver.constraint_overflow)[: self.num_envs]
+        return wp.to_torch(self.solver.constraint_overflow)
 
     def reset(self, state: newton.State, mask: torch.Tensor) -> None:
         self.solver.reset(state, world_mask=wp.from_torch(mask, dtype=wp.bool))
+        if self.patches:
+            self.patches.q.masked_fill_(mask[:-1, None, None], 0)
         for name, worlds in (("joint_q", self._q_world), ("joint_qd", self._dof_world)):
             target = wp.to_torch(getattr(state, name))
             torch.where(mask[worlds], wp.to_torch(getattr(self.model, name)), target, out=target)
 
     def checkpoint_views(self) -> dict[str, torch.Tensor]:
         return {
+            **(self.patches.checkpoint_views() if self.patches else {}),
             "constraint_overflow": wp.to_torch(self.solver.constraint_overflow)[
                 : self.num_envs
             ].reshape(self.num_envs, 1)
@@ -341,14 +348,17 @@ class MujocoSimConfig:
 @dataclass
 class SteelSimConfig:
     iterations: int = 12
-    articulation_constraint_max: int = 256
+    articulation_constraint_max: int | None = 256
     """Constraint rows per articulation and world. Joint limits use two rows per limited
     DOF every step, so the 29-DoF G1 needs about 190 with its feet on the ground."""
+    update_mass_matrix_interval: int = 1
+    reuse_kinematics: bool = False
+    contact_warmstart: bool = False
+    nesterov_momentum: bool = False
     friction: Literal["point", "patches"] = "point"
     """Contact friction model. "point" uses two tangent rows per contact and creeps under
     sustained tangential load. "patches" uses Steel's persistent friction patches, which
-    hold static friction; their anchors are cleared at the start of every control step,
-    so they persist across substeps only and checkpoints stay complete."""
+    carry anchors across control steps and include them in simulator checkpoints."""
     # Steel builds speculative rows from contacts inside the gap, so the asset gaps
     # matter for its dynamics. A float overrides every shape's gap, in meters.
     contact_gap: float | None = None
@@ -362,6 +372,14 @@ class SteelSimConfig:
     contact_friction_gap_max: float | None = None
 
     def __post_init__(self) -> None:
+        for name in ("iterations", "update_mass_matrix_interval", "articulation_constraint_max"):
+            value = getattr(self, name)
+            if name == "articulation_constraint_max" and value is None:
+                continue
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        if self.friction == "patches" and (self.contact_warmstart or self.update_mass_matrix_interval > 1):
+            raise ValueError("Persistent patches cannot use options that reset solver history each control step")
         if self.friction not in ("point", "patches"):
             raise ValueError("SteelSimConfig.friction must be 'point' or 'patches'")
         if not math.isfinite(self.contact_speculative_scale) or self.contact_speculative_scale < 0:
