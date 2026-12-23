@@ -30,3 +30,4 @@ wheels/
 
 # Agent worktrees
 /.claude/worktrees/
+/experiment-worktrees/

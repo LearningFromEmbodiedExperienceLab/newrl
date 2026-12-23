@@ -2,6 +2,7 @@
 
 import unittest
 from dataclasses import dataclass
+from typing import override
 
 import newton
 import torch
@@ -18,6 +19,7 @@ from newrl.core.scene import Scene
 class Payload(BoxConfig):
     extra: bool = False
 
+    @override
     def build(self):
         builder = super().build()
         if self.extra:
@@ -30,6 +32,7 @@ class Payload(BoxConfig):
 class Lift(MechanismConfig):
     name: str
 
+    @override
     def bind(self, scene, entity):
         return BoundLift(scene.entities[entity].body_indices[:, 0])
 
@@ -40,15 +43,19 @@ class BoundLift(Mechanism):
     def __init__(self, bodies):
         self.bodies = bodies
 
+    @override
     def read(self, field):
         raise KeyError(field)
 
+    @override
     def reset(self, mask):
         pass
 
+    @override
     def checkpoint_views(self):
         return {}
 
+    @override
     def apply_substep(self, state, control):
         wp.to_torch(state.body_f)[self.bodies, 2] += 3.
 

@@ -951,7 +951,7 @@ class EnvironmentTests(unittest.TestCase):
                   collision=NewtonCollisionConfig(), solver=SteelSimConfig() if backend == "steel" else MujocoSimConfig(),
                   output_physical_fields=(("robot", "joint_pos"),),
                   output_mdp_fields=("velocity_command",))
-        cfg.mdp = replace(cfg.mdp, hold_steps=25)
+        cfg.mdp = replace(cfg.mdp, hold_steps=25, uniform_joint_position={".*": (-0.05, 0.05)})
         env = StatelessEnvironment(cfg)
         sim, mdp, initial = env.reset()
         nominal = env.scene.entities["robot"].default_position
