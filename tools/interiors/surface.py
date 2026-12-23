@@ -119,7 +119,7 @@ def bake(root, geometry, output, direct=False):
     np.savez(output, vertices=vertices, faces=faces, tiles=tiles, texels=texels.numpy())
 
 
-def benchmark(root, folder, direct=False):
+def benchmark(root, folder, direct=False, *, rgb_samples=1):
     path = np.load(root / "path.npz")
     if direct:
         settings = json.loads((root / "render.json").read_text())
@@ -133,6 +133,7 @@ def benchmark(root, folder, direct=False):
     if json.loads((root / "render.json").read_text())["horizontal_fov"] != 90:
         raise ValueError("Expected a 90 degree horizontal field of view")
     cfg = OptixCameraConfig(
+        rgb_samples=rgb_samples,
         surface=str(folder / "surface.npz"),
         pos=(0.0, 0.0, 0.0),
         width=w,
@@ -167,6 +168,7 @@ def benchmark(root, folder, direct=False):
     metrics = compare(folder, rgb[:n].numpy().astype(np.float32) / 255, d, reference, z, renderer="OptiX")
     near = (z > 0) & (z < 1)
     metrics.update(
+        rgb_samples=rgb_samples,
         batch=batch,
         samples_ms=samples,
         fps=round(batch * 1000 / np.median(samples)),

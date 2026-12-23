@@ -20,13 +20,19 @@ class OptixCameraConfig(CameraConfig):
     """Render the baked surface bundle, or the shared terrain with matte shading."""
 
     surface: str | None = None
+    rgb_samples: int = 1  # Fixed subpixel pattern. Depth always samples the center.
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if type(self.rgb_samples) is not int or self.rgb_samples not in (1, 2, 4):
+            raise ValueError("rgb_samples must be 1, 2 or 4")
 
     @override
     def build(self, scene: "Scene") -> "OptixCamera":
         return OptixCamera(self, scene.entities[self.entity], scene.model)
 
 
-def _raygen():
+def _raygen(samples: int):
     import warp_optix as wo
 
     @wp.kernel(module="unique", enable_backward=False)
@@ -53,31 +59,46 @@ def _raygen():
         ray = wp.vec3(
             1.0, (float(width - 1) * 0.5 - float(x)) / focal, (float(height - 1) * 0.5 - float(y)) / focal
         )
-        direction = wp.transform_vector(pose, ray)
-        # The unnormalized ray parameter is forward depth in metres.
-        hit = wo.accel_query_ray(mesh, wp.transform_get_translation(pose), direction, 1.0e6)
-        if depth:
-            value = float(0.0)
-            if hit.result and hit.t > 0.0 and hit.t <= limit:
-                value = wp.max(hit.t, 5.960464477539063e-8)
-            depth[i, y, x] = wp.float16(value)
+        origin = wp.transform_get_translation(pose)
+        if depth or wp.static(samples == 1):
+            direction = wp.transform_vector(pose, ray)
+            hit = wo.accel_query_ray(mesh, origin, direction, 1.0e6)
+            if depth:
+                value = float(0.0)
+                if hit.result and hit.t > 0.0 and hit.t <= limit:
+                    value = wp.max(hit.t, 5.960464477539063e-8)
+                depth[i, y, x] = wp.float16(value)
         if rgb:
-            color = wp.vec3ub(wp.uint8(172), wp.uint8(204), wp.uint8(235))
-            if hit.result:
-                tile = tiles[int(hit.primitive_index)]
-                n = tile[1]
-                # The triangle occupies the lower half of its square tile.
-                u = wp.clamp(hit.u, 0.0, 1.0) * float(n - 1)
-                v = wp.clamp(hit.v, 0.0, 1.0) * float(n - 1)
-                acc = wp.vec3(0.0)
-                for j in range(4):
-                    a, b = j % 2, j // 2
-                    col, row = wp.min(int(u) + a, n - 1), wp.min(int(v) + b, n - 1)
-                    c = texels[tile[0] + row * n + col]
-                    weight = (1.0 - wp.abs(u - float(int(u) + a))) * (1.0 - wp.abs(v - float(int(v) + b)))
-                    acc += weight * wp.vec3(float(c[0]), float(c[1]), float(c[2]))
-                color = wp.vec3ub(wp.uint8(acc[0] + 0.5), wp.uint8(acc[1] + 0.5), wp.uint8(acc[2] + 0.5))
-            rgb[i, y, x] = color
+            total = wp.vec3(0.0)
+            for k in range(wp.static(samples)):
+                if wp.static(samples > 1):
+                    # Opposite quadrants for two samples, all four for four.
+                    dx = float(k % 2) * 0.5 - 0.25
+                    dy = dx
+                    if wp.static(samples == 4):
+                        dy = float(k // 2) * 0.5 - 0.25
+                    subray = ray + wp.vec3(0.0, dx / focal, dy / focal)
+                    direction = wp.transform_vector(pose, subray)
+                    hit = wo.accel_query_ray(mesh, origin, direction, 1.0e6)
+                acc = wp.vec3(172.0, 204.0, 235.0)
+                if hit.result:
+                    tile = tiles[int(hit.primitive_index)]
+                    n = tile[1]
+                    # The triangle occupies the lower half of its square tile.
+                    u = wp.clamp(hit.u, 0.0, 1.0) * float(n - 1)
+                    v = wp.clamp(hit.v, 0.0, 1.0) * float(n - 1)
+                    acc = wp.vec3(0.0)
+                    for j in range(4):
+                        a, b = j % 2, j // 2
+                        col, row = wp.min(int(u) + a, n - 1), wp.min(int(v) + b, n - 1)
+                        c = texels[tile[0] + row * n + col]
+                        weight = (1.0 - wp.abs(u - float(int(u) + a))) * (1.0 - wp.abs(v - float(int(v) + b)))
+                        acc += weight * wp.vec3(float(c[0]), float(c[1]), float(c[2]))
+                total += acc
+            mean = total / float(wp.static(samples))
+            rgb[i, y, x] = wp.vec3ub(
+                wp.uint8(mean[0] + 0.5), wp.uint8(mean[1] + 0.5), wp.uint8(mean[2] + 0.5)
+            )
 
     return render
 
@@ -132,7 +153,7 @@ class StaticRenderer:
             points = wp.array(vertices, dtype=wp.vec3)
             indices = wp.array(faces.ravel(), dtype=int)
             self.mesh = wo.Accel([wo.triangles(points, indices, validate=False)], compact=True)
-            self.pipeline = wo.Pipeline(_raygen(), device=device)
+            self.pipeline = wo.Pipeline(_raygen(config.rgb_samples), device=device)
         self.mount = wp.transform(config.pos, wp.quat_rpy(*config.rpy))
         self.focal = 0.5 * config.height / tan(config.fov_y / 2)
 

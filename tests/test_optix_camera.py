@@ -21,6 +21,8 @@ from tests.helpers import assert_sensor_refresh_cycle, zero_action
 class OptixTests(unittest.TestCase):
     def test_config(self):
         task = SpotLocoOffice(cameras=("rgb", "depth"), camera_backend="optix")
+        with self.assertRaises(ValueError):
+            OptixCameraConfig(rgb_samples=3)
         self.assertIsInstance(task.sensors["head"], OptixCameraConfig)
         self.assertEqual(load(dump(task)).sensors["head"], task.sensors["head"])
         with self.assertRaises(ValueError):
@@ -48,7 +50,28 @@ class OptixTests(unittest.TestCase):
             np.testing.assert_array_equal(depth.numpy()[1], 0.0)
             renderer.render(poses, bodies, None, rgb, None)
             image = rgb.numpy()[0]
+            for samples in (2, 4):
+                aa = StaticRenderer(replace(cfg, rgb_samples=samples), "cuda:0")
+                aa.render(poses, bodies, None, rgb, depth)
+                np.testing.assert_array_equal(depth.numpy()[0], 2.0)
+                np.testing.assert_array_equal(depth.numpy()[1], 0.0)
+                np.testing.assert_array_equal(rgb.numpy()[0, 1, 1], [60, 60, 0])
+                aa.render(poses, bodies, None, rgb, None)
+                np.testing.assert_array_equal(rgb.numpy()[0, 1, 1], [60, 60, 0])
             np.testing.assert_array_equal(image[1, 1], [60, 60, 0])
+            # A vertical edge just beyond pixel center covers half the subrays.
+            np.savez(
+                path,
+                vertices=np.array([[2, -4, -4], [2, 0.001, -4], [2, 0.001, 8]], np.float32),
+                faces=np.array([[0, 1, 2]], np.int32),
+                tiles=np.array([[0, 1]], np.int32),
+                texels=np.array([[0, 0, 1]], np.uint8),
+            )
+            for samples in (2, 4):
+                aa = StaticRenderer(replace(cfg, rgb_samples=samples), "cuda:0")
+                aa.render(poses, bodies, None, rgb, depth)
+                np.testing.assert_array_equal(rgb.numpy()[0, 1, 1], [86, 102, 118])
+                self.assertEqual(depth.numpy()[0, 1, 1], 2.0)
             self.assertGreater(image[1, 0, 0], image[1, 2, 0])
             self.assertGreater(image[0, 1, 1], image[2, 1, 1])
 
