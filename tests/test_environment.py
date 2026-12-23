@@ -13,7 +13,7 @@ import torch
 import warp as wp
 from tensordict import TensorDict
 
-from newrl.tasks.locomotion.configs import AS2LocoFlat
+from newrl.tasks.locomotion.configs import A2LocoFlat, AS2LocoFlat
 from newrl.tasks.locomotion.configs import AS2WLocoFlat
 from newrl.tasks.locomotion.configs import AnymalLocoFlat
 from newrl.core.configs import EnvironmentConfig
@@ -49,6 +49,34 @@ def _reward_term(env, transition, group, term):
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class EnvironmentTests(unittest.TestCase):
+    def test_a2_flat_hip_and_thigh_contact_are_independent(self):
+        task = A2LocoFlat()
+        state = TensorDict({}, batch_size=[3])
+        physical = TensorDict({}, batch_size=[3])
+        for i, name in enumerate(("hips_ground", "thighs_ground")):
+            loaded = torch.zeros(3, 4, dtype=torch.bool)
+            loaded[i, 3] = True
+            physical[name, "loaded"] = loaded
+        for i, name in enumerate(("hips_ground", "thighs_ground")):
+            flags = task.mdp.terminations[name](physical, state)
+            torch.testing.assert_close(flags, (torch.arange(3) == i).unsqueeze(-1))
+
+    def test_a2_flat_base_contact_terminates_only_loaded_world(self):
+        env = StatelessEnvironment(replace(A2LocoFlat(), num_envs=2))
+        sim, mdp, _ = env.reset()
+        # Extend the legs horizontally so the feet cannot support the lowered base.
+        robot = env.scene.entities["robot"]
+        q = sim["joint_q"].flatten()
+        q[robot.joint_q_indices[0]] = 0.0
+        thighs, _ = robot.find_joints(".*_thigh_joint")
+        q[robot.joint_q_indices[0, thighs]] = torch.pi / 2
+        q[robot.root_q_indices[0, 2]] = 0.06
+        inputs = TensorDict({"action": torch.zeros(2, env.action_dim, device=env.device)}, batch_size=[2])
+        _, _, step = env.step(sim, mdp, inputs)
+        self.assertFalse(step["termination_terms", "tilt"].any())
+        self.assertEqual(step["termination_terms", "base_ground"].tolist(), [[True], [False]])
+        self.assertEqual(step["terminated"].tolist(), [[True], [False]])
+
     def test_velocity_reset_joint_offsets_and_world_velocity(self):
         cfg = replace(G1LocoFlat(), num_envs=4090)
         cfg.mdp.uniform_joint_position = {".*_knee_joint": (0.02, 0.1), "left_hip_roll_joint": (10., 10.)}

@@ -790,11 +790,19 @@ def AS2WLocoParkourPerceptive(
 
 
 def A2LocoFlat(*, history: int = 1, contact_observation: bool = False, foot_slip_weight: float = 0.1) -> EnvironmentConfig:
-    return _locomotion_task(
+    task = _locomotion_task(
         "A2LocoFlat", assetx_a2, actions={"position": JointPosition(scale=0.4)},
         base="base_link", feet=".*_foot", calves=r"(FL|FR|RL|RR)_calf",
         history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight,
     )
+    for sensor, bodies in (
+        ("base_ground", task.mdp.root_body),
+        ("hips_ground", r"(FL|FR|RL|RR)_hip"),
+        ("thighs_ground", r"(FL|FR|RL|RR)_thigh"),
+    ):
+        task.sensors[sensor] = ContactSensorConfig("robot", bodies)
+        task.mdp.terminations[sensor] = IllegalContact(sensor)
+    return task
 
 
 def A2LocoRough(*, history: int = 1, contact_observation: bool = False, foot_slip_weight: float = 0.1) -> EnvironmentConfig:
