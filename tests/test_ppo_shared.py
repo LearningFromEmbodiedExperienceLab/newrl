@@ -121,11 +121,24 @@ class SharedTests(unittest.TestCase):
                 obs = observation().where(done.squeeze(-1), successor)
             batch = model.rollout.storage
             torch.testing.assert_close(batch["next", "value"], torch.stack(expected))
-            self.assertEqual("mirrored_policy_observation" in batch, bool(symmetry))
+            self.assertTrue("mirrored_policy_observation" in batch)
             self.assertEqual(model.policy_norm.count.item(), 0)
+            with torch.no_grad():
+                reflected = batch["mirrored_policy_observation"]
+                shared = model._shared(reflected, batch["extero"], model.extero_mirrors)
+                mirrored_log_prob = model.actor.log_prob(
+                    model._head_input(shared, model.policy_extero, reflected, None),
+                    model.action_mirror(batch["action"]),
+                )
+                delta = mirrored_log_prob - batch["action_log_prob"]
+                expected_kl = (delta.expm1() - delta).mean().item() / 2
             before = model.trunk.layers[0].weight.detach().clone()
+            calls = []
+            hook = model.trunk.register_forward_hook(lambda module, args, output: calls.append(output.shape[0]))
             metrics = model.train_op()
-            self.assertAlmostEqual(metrics["actor/approx_kl"], 0., places=6)
+            hook.remove()
+            self.assertEqual(calls, [24])
+            self.assertAlmostEqual(metrics["actor/approx_kl"], expected_kl, places=6)
             self.assertEqual(metrics["actor/symmetry_loss"] > 0, bool(symmetry))
             self.assertFalse(torch.equal(model.trunk.layers[0].weight, before))
             self.assertEqual(model.policy_norm.count.item(), 12)

@@ -193,9 +193,8 @@ Private encoders may query all vectors visible to their head. In evaluation
 mode the actor can run without critic-only inputs.
 
 Both losses backpropagate through the shared trunk. One optimizer clips
-the joint gradient once. A positive `symmetry_coef` adds a reflected policy
-pass, including shared spatial inputs, without reflecting the critic's private
-groups. It defaults to zero. All observation statistics stay frozen through
+the joint gradient once. Each shuffled minibatch includes paired reflections
+for the actor and critic, including their private inputs. All observation statistics stay frozen through
 collection and optimization, then update from the rollout. Continuing rows
 reuse the following decision's value. Episode endings and the rollout boundary
 evaluate their true successors before reset or optimization.
@@ -227,10 +226,10 @@ critic statistics during collection, retaining scalar predictions for GAE.
 The update refreshes critic statistics from decision observations and reports
 policy gain and explained variance from the final epoch minibatches. Policy-side spatial
 statistics stay frozen while acting and during the update, and refresh from the
-batch only afterwards, so the first PPO ratio is exactly one. Critic-side
+batch only afterwards, so the first PPO ratio is one for original samples. Critic-side
 statistics refresh at the start of the update, like the critic's vector
 statistics. PPO SymAug reflects each spatial group's width before normalization for
-its mirror loss. For XYZ scans it also negates the lateral coordinates.
+both heads. For XYZ scans it also negates the lateral coordinates.
 GenPO, SAC, Qflex and SuperMimic do not encode spatial groups: listing one in their
 `*_obs_keys` raises, and an unlisted `extero` group is simply unused.
 
@@ -523,11 +522,21 @@ at phase boundaries. Total GPU readings include other processes on the device.
 When sampling ends, training writes a chart to
 `outputs_train/<task>/profiles/<run-id>/gpu_memory.svg`.
 
-For left–right actor regularization on the ANYmal, Spot, and AS2 flat tasks,
-select `algo=ppo_symaug` or set `algo=genpo algo.symmetry_coef=1.0`.
-PPO SymAug defaults to a coefficient of `1.0`. GenPO defaults to `0.0`.
-Both log the active penalty in W&B as `diagnostics/actor/symmetry_loss`
-and compute likelihood ratios on collected samples.
+Use `ppo_symaug`, `ppo_shared` or `genpo` for left–right augmentation.
+Each requires reflection rules for all actor and critic observations and actions.
+The learner shuffles real transitions, then appends the corresponding reflections
+to each minibatch. Both halves train the actor and critic with the same advantages
+and returns. GenPO also reflects the flow history. Real environment frame counts
+and the number of optimizer steps stay unchanged.
+
+The reflected action keeps the original behavior log probability because a
+signed permutation preserves density under the transformed behavior policy.
+The current policy can assign a different probability to the reflected sample
+even before the first update. The reported approximate KL includes that difference.
+
+`algo.symmetry_coef` defaults to `0.1` and weights the optional equivariance loss.
+Set it to zero to retain augmentation alone. The loss reuses the paired actor
+predictions. Plain `ppo` uses only the collected samples.
 
 ## Checkpoints from W&B
 

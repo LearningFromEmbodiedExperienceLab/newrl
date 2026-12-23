@@ -240,13 +240,13 @@ class PPOExteroTests(unittest.TestCase):
         action_mirror = SymmetryTransform([1, 0], (1, 1))
         width = SymmetryTransform(list(reversed(range(7))), (1,) * 7)
         learner = PPOSymAug(self.config(PPOSymAugConfig), policy_dim=2, critic_dim=2, action_dim=2,
-                            policy_extero=shapes, critic_extero=shapes, observation_mirror=mirror,
+                            policy_extero=shapes, critic_extero=shapes, observation_mirror=mirror, critic_observation_mirror=mirror,
                             action_mirror=action_mirror, extero_mirrors={"extero": width})
         metrics = learner._train_batch(_ppo_batch(learner))
         self.assertTrue(torch.isfinite(torch.tensor(metrics["actor/symmetry_loss"])))
         with self.assertRaisesRegex(ValueError, "width reflection"):
             PPOSymAug(self.config(PPOSymAugConfig), policy_dim=2, critic_dim=2, action_dim=2,
-                      policy_extero=shapes, observation_mirror=mirror, action_mirror=action_mirror)
+                      policy_extero=shapes, observation_mirror=mirror, critic_observation_mirror=mirror, action_mirror=action_mirror)
 
 
 class SpatialShapeTests(unittest.TestCase):

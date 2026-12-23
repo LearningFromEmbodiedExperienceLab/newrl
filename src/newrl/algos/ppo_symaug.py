@@ -31,6 +31,7 @@ from .common.batch import (
     collect_metrics,
     group_width,
     minibatches,
+    paired_minibatch,
     stack_groups,
 )
 from .common.capture import CapturedUpdate
@@ -116,8 +117,8 @@ class PPOSymAugConfig:
     )
     # Collect timing metrics for the learner update.
     profile: bool = False
-    # Weight of the mirror-equivariance loss.
-    symmetry_coef: float = 1.0
+    # Mirror augmentation is always applied. This only weights the optional equivariance loss.
+    symmetry_coef: float = 0.1
 
     def __post_init__(self) -> None:
         if self.update_every < 1 or self.num_epochs < 1 or self.num_minibatches < 1:
@@ -131,8 +132,8 @@ class PPOSymAugConfig:
                 f"Unknown activation {self.activation!r}; expected one of {tuple(_ACTIVATIONS)}"
             )
         clip_bounds(self.clip_eps)
-        if not isfinite(self.symmetry_coef) or self.symmetry_coef <= 0.0:
-            raise ValueError("symmetry_coef must be finite and positive")
+        if not isfinite(self.symmetry_coef) or self.symmetry_coef < 0.0:
+            raise ValueError("symmetry_coef must be finite and nonnegative")
 
     def build(self, env: "StatefulEnvironment") -> "PPOSymAug":
         return PPOSymAug(
@@ -144,9 +145,10 @@ class PPOSymAugConfig:
             action_dim=env.action_dim,
             env=env,
             observation_mirror=env.observation_symmetry_transform(self.policy_obs_keys),
+            critic_observation_mirror=env.observation_symmetry_transform(self.critic_obs_keys),
             extero_mirrors={
                 name: env.observation_symmetry_transform((name,))
-                for name in spatial_shapes(env.mdp, self.policy_encoders)
+                for name in (spatial_shapes(env.mdp, self.policy_encoders) | spatial_shapes(env.mdp, self.critic_encoders))
             },
             action_mirror=env.scene.action_symmetry_transform(),
             device=env.device,
@@ -172,6 +174,7 @@ class PPOSymAug(nn.Module):
         policy_extero: Mapping[str, torch.Size] | None = None,
         critic_extero: Mapping[str, torch.Size] | None = None,
         observation_mirror: SymmetryTransform,
+        critic_observation_mirror: SymmetryTransform,
         action_mirror: SymmetryTransform,
         extero_mirrors: Mapping[str, SymmetryTransform] | None = None,
         device: torch.device | str = "cpu",
@@ -181,6 +184,7 @@ class PPOSymAug(nn.Module):
         self.rollout: ReplayBuffer | None = None
         self.episode_stats = EpisodeStats()
         self.observation_mirror = observation_mirror
+        self.critic_observation_mirror = critic_observation_mirror
         self.action_mirror = action_mirror
         activation = _ACTIVATIONS[cfg.activation]
         self.clip_eps = clip_bounds(cfg.clip_eps)
@@ -201,8 +205,8 @@ class PPOSymAug(nn.Module):
         )
         self.critic = Value(critic_dim + self.critic_extero.width, cfg.critic_hidden, activation)
         mirrors = dict(extero_mirrors or {})
-        if set(mirrors) != set(self.policy_extero.names):
-            raise ValueError("PPO SymAug needs a width reflection for every policy spatial group")
+        if set(mirrors) != set(policy_extero) | set(critic_extero):
+            raise ValueError("PPO SymAug needs a width reflection for every spatial group")
         self.extero_mirrors = nn.ModuleDict(mirrors)
         # Raw spatial groups stored once per transition for both encoders.
         self._extero_names = tuple(dict.fromkeys((*self.policy_extero.names, *self.critic_extero.names)))
@@ -385,9 +389,10 @@ class PPOSymAug(nn.Module):
         return dict(sorted(metrics.items()))
 
     def _update_batch(self, batch: TensorDict) -> TensorDict:
-        distribution = self.actor.distribution(
-            self.policy_extero.fuse(batch[POLICY_OBSERVATION], batch.get(EXTERO))
-        )
+        batch = paired_minibatch(batch, self.critic_observation_mirror, self.action_mirror, self.extero_mirrors)
+        spatial = batch.get(EXTERO)
+        vector = batch[POLICY_OBSERVATION]
+        distribution = self.actor.distribution(self.policy_extero.fuse(vector, spatial))
         log_prob = distribution.log_prob(batch[ACTION]).sum(-1, keepdim=True)
         log_ratio = log_prob - batch[ACTION_LOG_PROB]
         ratio = log_ratio.exp()
@@ -397,17 +402,16 @@ class PPOSymAug(nn.Module):
         policy_loss = -torch.min(ratio * advantage, clipped * advantage).mean()
         entropy = distribution.entropy().sum(-1, keepdim=True).mean()
         value = self.critic(self.critic_extero.fuse(
-            self.critic_norm.normalize(batch[CRITIC_OBSERVATION]), batch.get(EXTERO),
+            self.critic_norm.normalize(batch[CRITIC_OBSERVATION]), spatial,
         ))
         value_loss = (value - batch["ret"]).square().mean()
-        mirrored_observation = self.policy_extero.fuse(
-            batch["mirrored_policy_observation"], batch.get(EXTERO), self.extero_mirrors,
-        )
-        mirrored_mean = self.actor.mean(self.actor.backbone(mirrored_observation))
-        scale = self.actor.scale()
-        symmetry_loss = F.mse_loss(
-            mirrored_mean, self.action_mirror(distribution.mean)
-        ) + F.mse_loss(scale, self.action_mirror.permute(scale))
+        symmetry_loss = distribution.loc.new_zeros(())
+        if self.cfg.symmetry_coef:
+            mean, mirrored_mean = distribution.mean.chunk(2)
+            scale = self.actor.scale()
+            symmetry_loss = F.mse_loss(mirrored_mean, self.action_mirror(mean)) + F.mse_loss(
+                scale, self.action_mirror.permute(scale)
+            )
         loss = (
             policy_loss
             + self.cfg.value_coef * value_loss

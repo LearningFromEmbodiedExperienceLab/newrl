@@ -6,6 +6,7 @@ import torch
 from tensordict import TensorDict
 
 from newrl.algos.genpo import GenPOConfig
+from newrl.algos.common.batch import paired_minibatch
 from newrl.algos.ppo_symaug import PPOSymAugConfig
 from tests.helpers import assert_capture_matches_eager
 from newrl.core.mdp import ObservationGroup
@@ -14,6 +15,35 @@ from newrl.utils.symmetry import SymmetryTransform, mirrored
 
 
 class SymmetryTests(unittest.TestCase):
+    def test_pairing_after_shuffle(self):
+        batch = TensorDict({
+            "policy_observation": torch.randn(5, 2),
+            "mirrored_policy_observation": torch.randn(5, 2),
+            "critic_observation": torch.randn(5, 3),
+            "action": torch.randn(5, 2),
+            "flow_hist": torch.randn(5, 2),
+            "action_log_prob": torch.randn(5, 1),
+            "adv": torch.randn(5, 1),
+            "ret": torch.randn(5, 1),
+            "extero": {"depth": torch.randn(5, 1, 2, 4)},
+        }, [5])[torch.tensor([4, 0, 2])]
+        paired = paired_minibatch(
+            batch, SymmetryTransform((2, 1, 0), (1, -1, 1)),
+            SymmetryTransform((1, 0), (-1, -1)),
+            {"depth": SymmetryTransform((3, 2, 1, 0), (1,) * 4)},
+        )
+        self.assertEqual(paired.batch_size, (6,))
+        torch.testing.assert_close(paired[:3], batch.exclude("mirrored_policy_observation"))
+        reflected = paired[3:]
+        torch.testing.assert_close(reflected["policy_observation"], batch["mirrored_policy_observation"])
+        torch.testing.assert_close(reflected["critic_observation"],
+                                   batch["critic_observation"].flip(-1) * torch.tensor([1, -1, 1]))
+        torch.testing.assert_close(reflected["extero", "depth"], batch["extero", "depth"].flip(-1))
+        for key in ("action", "flow_hist"):
+            torch.testing.assert_close(reflected[key], -batch[key].flip(-1))
+        for key in ("action_log_prob", "adv", "ret"):
+            torch.testing.assert_close(reflected[key], batch[key])
+
     def test_mirrored_fills_reverse_partners(self):
         source = {
             "fl_hx": ("fr_hx", -1),
@@ -106,9 +136,21 @@ class SymmetryTests(unittest.TestCase):
                 record_values(batch, lambda obs: policy.critic(policy.critic_norm.normalize(obs["command"])))
                 batch = batch.exclude("observation", ("next", "observation"))
                 norm_count = policy.policy_norm.count.clone()
+                with torch.no_grad():
+                    inputs = [batch["mirrored_policy_observation"], policy.action_mirror(batch["action"])]
+                    if config_type is GenPOConfig:
+                        inputs.append(policy.action_mirror(batch["flow_hist"]))
+                    delta = policy.actor.log_prob(*inputs) - batch["action_log_prob"]
+                    expected_kl = (delta.expm1() - delta).mean().item() / 2
+                calls = []
+                hook = policy.actor.backbone.register_forward_hook(
+                    lambda module, args, output: calls.append(output.shape[0])
+                )
                 metrics = policy._train_batch(batch)
+                hook.remove()
+                self.assertEqual(calls, [16] * (cfg.flow_steps if config_type is GenPOConfig else 1))
                 self.assertGreater(metrics["actor/symmetry_loss"], 0.0)
-                self.assertLess(abs(metrics["actor/approx_kl"]), 1e-6)
+                self.assertAlmostEqual(metrics["actor/approx_kl"], expected_kl, places=6)
                 torch.testing.assert_close(policy.policy_norm.count, norm_count)
                 restored = cfg.build(env)
                 restored.load_training_state_dict(policy.training_state_dict())

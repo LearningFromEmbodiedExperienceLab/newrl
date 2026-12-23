@@ -84,6 +84,24 @@ def aggregate_reward(batch: TensorDict) -> torch.Tensor:
     return torch.cat(parts, dim=-1).sum(dim=-1, keepdim=True)
 
 
+def paired_minibatch(batch: TensorDict, critic_mirror, action_mirror, spatial_mirrors=None) -> TensorDict:
+    """Append reflections after shuffling so matching rows stay aligned for the mirror loss."""
+    original = batch.exclude("mirrored_policy_observation")
+    reflected = original.clone(False)
+    reflected[POLICY_OBSERVATION] = batch["mirrored_policy_observation"]
+    reflected[CRITIC_OBSERVATION] = critic_mirror(batch[CRITIC_OBSERVATION])
+    reflected[ACTION] = action_mirror(batch[ACTION])
+    if "flow_hist" in batch:
+        reflected["flow_hist"] = action_mirror(batch["flow_hist"])
+    if spatial_mirrors:
+        reflected["extero"] = TensorDict(
+            {name: mirror(batch["extero", name]) for name, mirror in spatial_mirrors.items()},
+            batch_size=batch.batch_size, device=batch.device,
+        )
+    # Signed permutations preserve the behavior density of the transformed sample.
+    return TensorDict.cat((original, reflected), dim=0)
+
+
 def minibatches(batch: TensorDict, num_minibatches: int) -> Iterator[TensorDict]:
     flat = batch.reshape(-1)
     usable = (flat.shape[0] // num_minibatches) * num_minibatches

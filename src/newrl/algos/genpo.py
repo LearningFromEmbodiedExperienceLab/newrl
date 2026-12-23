@@ -27,6 +27,7 @@ from .common.batch import (
     collect_metrics,
     group_width,
     minibatches,
+    paired_minibatch,
     stack_groups,
 )
 from .common.modules import MLP, Value
@@ -113,8 +114,8 @@ class GenPOConfig:
     sigma: float = 0.75
     # Target augmented KL for adapting the actor learning rate. None disables adaptation.
     desired_kl: float | None = 0.04
-    # Weight of the mirror-equivariance loss. Zero disables it.
-    symmetry_coef: float = 0.0
+    # Mirror augmentation is always applied. This only weights the optional equivariance loss.
+    symmetry_coef: float = 0.1
 
     def __post_init__(self) -> None:
         if self.update_every < 1 or self.num_epochs < 1 or self.num_minibatches < 1:
@@ -144,12 +145,11 @@ class GenPOConfig:
             raise ValueError("symmetry_coef must be finite and nonnegative")
 
     def build(self, env: "StatefulEnvironment") -> "GenPO":
-        mirrors = None
-        if self.symmetry_coef > 0.0:
-            mirrors = (
-                env.observation_symmetry_transform(self.policy_obs_keys),
-                env.scene.action_symmetry_transform(),
-            )
+        mirrors = (
+            env.observation_symmetry_transform(self.policy_obs_keys),
+            env.observation_symmetry_transform(self.critic_obs_keys),
+            env.scene.action_symmetry_transform(),
+        )
         return GenPO(
             self,
             policy_dim=group_width(env.mdp, self.policy_obs_keys),
@@ -221,16 +221,19 @@ class ReversibleFlowActor(nn.Module):
 
     def invert(
         self, observation: torch.Tensor, action: torch.Tensor, history: torch.Tensor
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Recover the noise and retain the final forward velocity for symmetry."""
         sigma = self.sigma
         next_x, x = action, history
         for step in reversed(range(self.flow_steps)):
             velocity = self.velocity(observation, x, step)
+            if step == self.flow_steps - 1:
+                final_velocity = velocity
             previous_x = (
                 next_x - (1.0 - sigma) * x - (1.0 + sigma) * self.dt * velocity
             ) / sigma
             next_x, x = x, previous_x
-        return torch.cat((next_x, x), dim=-1)
+        return torch.cat((next_x, x), dim=-1), final_velocity
 
     def sample(
         self, observation: torch.Tensor, *, deterministic: bool = False
@@ -249,7 +252,8 @@ class ReversibleFlowActor(nn.Module):
         self, observation: torch.Tensor, action: torch.Tensor, history: torch.Tensor
     ) -> torch.Tensor:
         # The constant log determinant cancels in the PPO likelihood ratio.
-        return _base_log_prob(self.invert(observation, action, history))
+        noise, _ = self.invert(observation, action, history)
+        return _base_log_prob(noise)
 
 
 cs.store(GenPOConfig.algo_id, GenPOConfig(), group="algo")
@@ -263,15 +267,13 @@ class GenPO(nn.Module):
         policy_dim: int,
         critic_dim: int,
         action_dim: int,
-        mirrors: tuple[SymmetryTransform, SymmetryTransform] | None = None,
+        mirrors: tuple[SymmetryTransform, SymmetryTransform, SymmetryTransform],
     ) -> None:
         super().__init__()
         self.cfg = cfg
         self.rollout: ReplayBuffer | None = None
         self.episode_stats = EpisodeStats()
-        if cfg.symmetry_coef > 0.0 and mirrors is None:
-            raise ValueError("GenPO symmetry requires observation and action mirrors")
-        self.observation_mirror, self.action_mirror = mirrors or (None, None)
+        self.observation_mirror, self.critic_observation_mirror, self.action_mirror = mirrors
         activation = _ACTIVATIONS[cfg.activation]
         self.clip_eps = clip_bounds(cfg.clip_eps)
         self.actor = ReversibleFlowActor(policy_dim, action_dim, activation, cfg)
@@ -323,10 +325,9 @@ class GenPO(nn.Module):
             normalized, deterministic=deterministic
         )
         tensordict[POLICY_OBSERVATION] = normalized
-        if self.observation_mirror is not None:
-            tensordict["mirrored_policy_observation"] = self.policy_norm.normalize(
-                self.observation_mirror(policy_observation.to(self.device))
-            )
+        tensordict["mirrored_policy_observation"] = self.policy_norm.normalize(
+            self.observation_mirror(policy_observation.to(self.device))
+        )
         tensordict[CRITIC_OBSERVATION] = critic_observation
         tensordict[ACTION] = action
         tensordict[FLOW_HIST] = history
@@ -414,8 +415,7 @@ class GenPO(nn.Module):
                 device=self.device,
             )
             last_epoch: list[dict[str, torch.Tensor]] = []
-            if self.observation_mirror is not None:
-                training["mirrored_policy_observation"] = batch["mirrored_policy_observation"]
+            training["mirrored_policy_observation"] = batch["mirrored_policy_observation"]
             for _ in range(self.cfg.num_epochs):
                 last_epoch = [
                     self._update(minibatch, profiler=profiler)
@@ -449,8 +449,10 @@ class GenPO(nn.Module):
     ) -> dict[str, torch.Tensor]:
         stage = nullcontext if profiler is None else profiler.stage
         with stage("forward_loss"):
+            batch = paired_minibatch(batch, self.critic_observation_mirror, self.action_mirror)
             observation = batch[POLICY_OBSERVATION]
-            log_prob = self.actor.log_prob(observation, batch[ACTION], batch[FLOW_HIST])
+            noise, final_velocity = self.actor.invert(observation, batch[ACTION], batch[FLOW_HIST])
+            log_prob = _base_log_prob(noise)
             log_ratio = log_prob - batch[ACTION_LOG_PROB]
             ratio = log_ratio.exp()
             advantage = batch["adv"]
@@ -465,15 +467,8 @@ class GenPO(nn.Module):
                 - self.cfg.entropy_coef * self.augmented_entropy
             )
             symmetry_loss = None
-            if self.observation_mirror is not None:
-                mirrored_observation = batch["mirrored_policy_observation"]
-                # The stored history is the input to the final flow step.
-                history = batch[FLOW_HIST]
-                step = self.cfg.flow_steps - 1
-                velocity = self.actor.velocity(observation, history, step)
-                mirrored_velocity = self.actor.velocity(
-                    mirrored_observation, self.action_mirror(history), step
-                )
+            if self.cfg.symmetry_coef:
+                velocity, mirrored_velocity = final_velocity.chunk(2)
                 symmetry_loss = F.mse_loss(
                     mirrored_velocity, self.action_mirror(velocity)
                 )

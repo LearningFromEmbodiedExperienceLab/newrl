@@ -17,7 +17,7 @@ class GenPOTests(unittest.TestCase):
         observation = torch.randn(4, 3)
         noise = torch.randn(4, 4)
         action, history = actor.integrate(observation, *noise.chunk(2, dim=-1))
-        torch.testing.assert_close(actor.invert(observation, action, history), noise)
+        torch.testing.assert_close(actor.invert(observation, action, history)[0], noise)
 
         action, history, log_prob = actor.sample(observation)
         self.assertEqual(log_prob.shape, (4, 1))
@@ -25,18 +25,20 @@ class GenPOTests(unittest.TestCase):
         torch.testing.assert_close(ratio, torch.ones_like(log_prob))
         action, history, _ = actor.sample(observation, deterministic=True)
         torch.testing.assert_close(
-            actor.invert(observation, action, history), torch.zeros_like(noise)
+            actor.invert(observation, action, history)[0], torch.zeros_like(noise)
         )
 
     def test_kl_adapts_all_actor_groups(self):
         cfg = GenPOConfig(
             muon=True,
+            symmetry_coef=0.0,
             actor_hidden=(8, 8),
             critic_hidden=(8, 8),
             num_epochs=1,
             num_minibatches=1,
         )
-        policy = GenPO(cfg, policy_dim=3, critic_dim=3, action_dim=2)
+        policy = GenPO(cfg, policy_dim=3, critic_dim=3, action_dim=2,
+                       mirrors=(nn.Identity(), nn.Identity(), nn.Identity()))
         groups = policy.optimizer.param_groups
         self.assertEqual(len(groups), 4)
         for log_ratio, actor_lr in (
@@ -50,6 +52,7 @@ class GenPOTests(unittest.TestCase):
             batch = TensorDict(
                 {
                     "policy_observation": obs,
+                    "mirrored_policy_observation": obs,
                     "critic_observation": obs,
                     "value": torch.zeros(2, 2, 1),
                     ("next", "value"): torch.zeros(2, 2, 1),

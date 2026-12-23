@@ -29,6 +29,7 @@ from .common.batch import (
     collect_metrics,
     group_width,
     minibatches,
+    paired_minibatch,
     stack_groups,
 )
 from .common.capture import CapturedUpdate
@@ -114,8 +115,8 @@ class PPOSharedConfig:
     )
     # Collect timing metrics for the learner update.
     profile: bool = False
-    # Weight of the mirror-equivariance loss.
-    symmetry_coef: float = 0.0
+    # Mirror augmentation is always applied. This only weights the optional equivariance loss.
+    symmetry_coef: float = 0.1
 
     def __post_init__(self) -> None:
         if self.update_every < 1 or self.num_epochs < 1 or self.num_minibatches < 1:
@@ -196,13 +197,13 @@ class PPOShared(nn.Module):
         )
         self.critic = Value(width + critic_dim - self.common_dim + self.critic_extero.width,
                             cfg.critic_hidden, activation)
-        if cfg.symmetry_coef:
-            self.observation_mirror = env.observation_symmetry_transform(self.policy_keys)
-            self.action_mirror = env.scene.action_symmetry_transform()
-            self.extero_mirrors = nn.ModuleDict({
-                name: env.observation_symmetry_transform((name,))
-                for name in (*self.shared_extero.names, *self.policy_extero.names)
-            })
+        self.observation_mirror = env.observation_symmetry_transform(self.policy_keys)
+        self.critic_observation_mirror = env.observation_symmetry_transform(self.critic_keys)
+        self.action_mirror = env.scene.action_symmetry_transform()
+        self.extero_mirrors = nn.ModuleDict({
+            name: env.observation_symmetry_transform((name,))
+            for name in self._extero_names
+        })
         self.to(env.device)
         capture = cfg.capture_update and self.device.type == "cuda"
         self.optimizer = build_optimizer(
@@ -265,8 +266,7 @@ class PPOShared(nn.Module):
         tensordict[VALUE] = self._value(shared, critic, observation)
         tensordict[POLICY_OBSERVATION] = vector
         tensordict[CRITIC_OBSERVATION] = critic
-        if self.cfg.symmetry_coef:
-            tensordict["mirrored_policy_observation"] = self.policy_norm.normalize(self.observation_mirror(raw))
+        tensordict["mirrored_policy_observation"] = self.policy_norm.normalize(self.observation_mirror(raw))
         for name in self._extero_names:
             tensordict[EXTERO, name] = observation[name]
         return tensordict
@@ -363,8 +363,7 @@ class PPOShared(nn.Module):
         if self._extero_names:
             training[EXTERO] = batch[EXTERO]
         last_epoch: list[TensorDict] = []
-        if self.cfg.symmetry_coef:
-            training["mirrored_policy_observation"] = batch["mirrored_policy_observation"]
+        training["mirrored_policy_observation"] = batch["mirrored_policy_observation"]
         stage = nullcontext if profiler is None else profiler.stage
         for _ in range(self.cfg.num_epochs):
             last_epoch = []
@@ -402,6 +401,7 @@ class PPOShared(nn.Module):
         return dict(sorted(metrics.items()))
 
     def _update_batch(self, batch: TensorDict) -> TensorDict:
+        batch = paired_minibatch(batch, self.critic_observation_mirror, self.action_mirror, self.extero_mirrors)
         spatial = batch.get(EXTERO)
         vector = batch[POLICY_OBSERVATION]
         shared = self._shared(vector, spatial)
@@ -419,13 +419,10 @@ class PPOShared(nn.Module):
         loss = policy_loss + self.cfg.value_coef * value_loss - self.cfg.entropy_coef * entropy
         symmetry_loss = loss.new_zeros(())
         if self.cfg.symmetry_coef:
-            mirrored = batch["mirrored_policy_observation"]
-            reflected = self._shared(mirrored, spatial, self.extero_mirrors)
-            inputs = self._head_input(reflected, self.policy_extero, mirrored, spatial, self.extero_mirrors)
-            mirrored_mean = self.actor.mean(self.actor.backbone(inputs))
+            mean, mirrored_mean = distribution.mean.chunk(2)
             scale = self.actor.scale()
             symmetry_loss = F.mse_loss(
-                mirrored_mean, self.action_mirror(distribution.mean)
+                mirrored_mean, self.action_mirror(mean)
             ) + F.mse_loss(scale, self.action_mirror.permute(scale))
             loss = loss + self.cfg.symmetry_coef * symmetry_loss
         self.optimizer.zero_grad(set_to_none=True)
