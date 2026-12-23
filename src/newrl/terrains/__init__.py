@@ -17,6 +17,7 @@ from .core import (
 )
 from .heightfields import HfPyramidSlope, HfRandomUniform, HfWave
 from .hiking import HikingTrackTerrainConfig
+from .indoor import IndoorTerrainConfig
 from .office import OfficeTerrainConfig
 from .primitives import BoxFlat, BoxGrid, BoxSpread, BoxStairs, BoxSteppingStones
 
@@ -33,6 +34,7 @@ __all__ = [
     "HfRandomUniform",
     "HfWave",
     "HikingTrackTerrainConfig",
+    "IndoorTerrainConfig",
     "MeshTerrainConfig",
     "OfficeTerrainConfig",
     "PlaneTerrainConfig",

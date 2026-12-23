@@ -10,7 +10,7 @@ from tensordict import TensorDict
 from newrl.algos.common.encoders import ConvEncoderConfig, ExteroEncoder
 from newrl.commands.train import TrainConfig
 from newrl.core.env import StatelessEnvironment
-from newrl.sensors import ContactSensorConfig
+from newrl.sensors import ContactSensorConfig, OptixCameraConfig
 from newrl.tasks.locomotion.configs import AS2LocoParkourPerceptive
 from newrl.utils.config import dump, load, resolve
 
@@ -33,6 +33,11 @@ class PerceptiveParkourTests(unittest.TestCase):
             task = AS2LocoParkourPerceptive(scan=scan, depth=False)
             self.assertNotIn("forward", task.sensors)
             self.assertNotIn("depth", task.mdp.observations)
+        optix = AS2LocoParkourPerceptive(camera_backend="optix")
+        self.assertIsInstance(optix.sensors["forward"], OptixCameraConfig)
+        self.assertEqual(load(dump(optix)), optix)
+        with self.assertRaises(ValueError):
+            AS2LocoParkourPerceptive(camera_backend="uniray")
 
     def test_encoder_selection_and_fusion(self):
         for algo in ("ppo", "ppo_symaug"):

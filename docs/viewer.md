@@ -340,6 +340,31 @@ Gaussian cameras default to 20 Hz. Set `frequency_hz` to change the rate or
 Gaussian depth measures expected forward-axis depth and reports pixels below
 `min_alpha` as invalid.
 
+## Baked indoor scenes
+
+Build the browser bundle as above. Use a [cooked interior](../tools/interiors/README.md)
+containing collision.ply, navigation.npz and optix/surface.npz. The examples use
+local RoboHome bundles, which are excluded from Git.
+
+```sh
+newrl play task=SpotLocoIndoor viewer=browser num_envs=1 viewer.paused=true
+newrl play 'task=SpotLocoIndoor(directory=benchmark-results/robohome/corridor)' viewer=browser num_envs=1 viewer.paused=true
+```
+
+The preset uses Spot velocity tracking and starts at the graph node with the
+greatest clearance. Studio is the default. Under **Scene**, disable **Cutaway**
+to see above 1.1 m, enable **Navigation graph** to see connected samples, or
+switch off **Baked interior** and enable **Ground** to inspect collision geometry.
+The baked mesh follows the selected world. Its texture must fit one 8192 × 8192
+atlas. Cutaway only affects the browser.
+
+For the optional two-sample RGB-D head camera use the OptiX environment and open
+**Camera preview**.
+
+```sh
+scripts/optix.sh -m newrl.cli play 'task=SpotLocoIndoor(cameras=(rgb,depth))' viewer=browser num_envs=1 viewer.camera_preview=true
+```
+
 ## Reconstructed scenes
 
 Use the standalone gsrender editor to record a camera trajectory and export

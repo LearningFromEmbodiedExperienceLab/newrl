@@ -264,6 +264,10 @@ thickness independently of clearance from 40 to 75 cm per overhang tile.
 - `depth` contains forward depth in meters and validity (2 × 24 × 32). The
   centered camera sits 33 cm forward and 4 cm up, pitches down 5°, and has
   90° vertical FOV and a 3 m limit. Both sensors update every step.
+- Perceptive presets accept `camera_backend=optix` to trace the forward depth
+  camera through the static terrain mesh with the hardware OptiX pipeline.
+  The camera excludes the robot and movable objects. The terrain scan still uses Warp.
+  Run with `scripts/optix.sh -m newrl.cli` for the CUDA 12 Warp build and its separate kernel cache.
 - The default inputs contain one frame. The task includes foot positions
   for foot-query experiments. PPO and PPO SymAug concatenate independently
   normalized features with their vector inputs.

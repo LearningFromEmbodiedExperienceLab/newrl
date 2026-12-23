@@ -10,6 +10,7 @@ import { LineSegments2 } from "three/addons/lines/webgpu/LineSegments2.js";
 import { GaussianSplatRenderer, SplatMesh } from "gaussian-splat-lite";
 import { Axis3d, Camera, createIcons, Layers3 } from "lucide";
 import { buildGhost, buildMeshBatches, buildTerrainWireframes, instanceUpdater } from "./batches.js";
+import { setupIndoor } from "./indoor.js";
 import { setupOffice } from "./office.js";
 import { setupCameraPreview } from "./camera-preview.js";
 import { setupRecording } from "./recording.js";
@@ -468,7 +469,7 @@ async function main() {
   while (!(manifest = await latest("/scene.json", {cache: "no-cache"}, headers => {
     sceneTag = headers.get("ETag");
   }))) await delay(150);
-  if (manifest.protocol !== 17) {
+  if (manifest.protocol !== 18) {
     throw new Error("Viewer protocol mismatch. Rebuild the viewer on the simulation host and reload.");
   }
   if (manifest.training) setupTraining();
@@ -478,7 +479,7 @@ async function main() {
   const meshEntries = Object.entries(manifest.meshes);
   const bundleSizes = new Map();
   for (const [, mesh] of meshEntries) {
-    for (const key of ["points", "indices", "normals", "uvs"]) {
+    for (const key of ["points", "indices", "normals", "uvs", "edges"]) {
       if (mesh[key]) bundleSizes.set(mesh.bundle, (bundleSizes.get(mesh.bundle) ?? 0) + mesh[key][1]);
     }
   }
@@ -502,6 +503,7 @@ async function main() {
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(array("points")), 3));
     geometry.setIndex(new THREE.BufferAttribute(new Uint32Array(array("indices")), 1));
+    if (mesh.edges) geometry.userData.edges = new Float32Array(array("edges"));
     if (mesh.normals) geometry.setAttribute("normal", new THREE.BufferAttribute(new Float32Array(array("normals")), 3));
     else geometry.computeVertexNormals();
     if (mesh.texture) {
@@ -526,7 +528,7 @@ async function main() {
     for (const name of batch.layers.flat()) layers.set(name, null);
   }
   for (const name of [...layers.keys()].sort()) {
-    layers.set(name, visibilityControl(name, !name.endsWith(" collision") && !(manifest.office && name === "Scan mesh")).input);
+    layers.set(name, visibilityControl(name, !name.endsWith(" collision") && !((manifest.office || manifest.indoor) && name === "Scan mesh") && !(manifest.indoor && name === "Ground")).input);
   }
   const shadows = visibilityControl("Shadows", true);
   const gridInput = visibilityControl("1 m grid", true).input;
@@ -538,6 +540,11 @@ async function main() {
   const tessellation = hasTerrainMesh ? visibilityControl("Terrain triangles", false).input : null;
   let terrainWireframes;
   const batches = buildMeshBatches(scene, manifest.instances, geometries, layers, gridEnabled, !!manifest.office);
+  const indoor = manifest.indoor && setupIndoor(scene, geometries.get(manifest.indoor), visibilityControl);
+  if (indoor) {
+    document.querySelector("#controls").classList.add("indoor-controls");
+    camera.position.set(2.2, -3, 4.8);
+  }
   const office = manifest.office && setupOffice(scene, manifest.office, layers.get("Ground"), gridEnabled);
   const offsets = [];
   for (const target of manifest.targets) {
@@ -1076,6 +1083,7 @@ async function main() {
     moveFreeCamera(dt);
     orbit.update(dt);
     office?.(camera.position, followTarget);
+    indoor?.(manifest.targets[Number(targetSelect.value)]?.offset ?? [0, 0, 0]);
     const gaussianVisible = Array.from(clouds.values()).some(cloud => cloud.parent === scene);
     if (shadows.input.disabled !== gaussianVisible) {
       shadows.input.disabled = gaussianVisible;

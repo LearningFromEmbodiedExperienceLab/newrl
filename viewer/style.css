@@ -47,3 +47,4 @@ dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
 .signed-meter > div { background: linear-gradient(90deg, #37414c 49.5%, #8996a4 49.5% 50.5%, #37414c 50.5%); height: 6px; }
 .signed-meter > div > div { height: 100%; margin-left: 50%; background: currentColor; transform-origin: left; }
 #task-settings form > span { display: flex; flex-wrap: wrap; gap: 8px 12px; }
+#controls.indoor-controls { width: min(280px, 30vw); }

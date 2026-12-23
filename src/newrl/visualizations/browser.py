@@ -29,6 +29,7 @@ from newton._src.viewer.utils import prepare_viewer_texture
 from newrl.sensors import Camera, GaussianCamera
 from newrl.utils.gaussian_scene import resolve_gaussian_scene
 from .camera_preview import CameraPreviews
+from .indoor import indoor_mesh, navigation_lines
 from .configs import validate_playback_speed
 from newrl.core.markers import Marker, Pose, RobotGhost, check_pose
 
@@ -36,7 +37,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
 
-PROTOCOL = 17
+PROTOCOL = 18
 FRAME_MAGIC = b"NRF2"
 # Unacknowledged live-frame bytes and frames per client. Over a slow link or a
 # busy browser these bound the stale data queued in TCP and SSH buffers; the
@@ -325,6 +326,8 @@ class BrowserViewer(newton.viewer.ViewerNull):
             ))
         self.gpu_stats = b"null"
         self._stop_stats = Event()
+        self._surface = scene.terrain.meta.get("surface")
+        self._navigation = scene.terrain.meta.get("navigation")
         self._office = scene.terrain.meta.get("office")
         self._terrain_shapes = set(scene.terrain_shapes)
         self._scan_mesh = scene.terrain.mesh if terrain_scan_mesh else None
@@ -1153,6 +1156,21 @@ class BrowserViewer(newton.viewer.ViewerNull):
         that changes the terrain still reuses cached robot geometry. Arrays are
         byte-shuffled before gzip, which compresses float data noticeably better.
         """
+        indoor = None
+        if self._surface is not None:
+            points, uv, atlas = indoor_mesh(self._surface)
+            height, width, _ = atlas.shape
+            texture = _Asset(atlas.tobytes(), level=1)
+            url = f"/textures/{width}x{height}-{texture.etag[1:-1]}.rgba"
+            self._assets[url] = texture
+            self.meshes["indoor"] = {
+                "points": _raw(points, "<f4"),
+                "indices": _raw(np.arange(points.size // 3), "<u4"),
+                "uvs": _raw(uv, "<f4"),
+                "texture": {"width": width, "height": height, "url": url, "hasAlpha": False},
+                "edges": _raw(navigation_lines(self._navigation), "<f4"),
+            }
+            indoor = "indoor"
         large, small = [], []
         for name, mesh in self.meshes.items():
             size = sum(len(value) for value in mesh.values() if isinstance(value, bytes))
@@ -1181,6 +1199,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
             {
                 "protocol": PROTOCOL,
                 "scans": self._scans,
+                "indoor": indoor,
                 "office": asdict(self._office) if self._office else None,
                 "meshes": meshes,
                 "instances": self.instances,

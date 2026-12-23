@@ -103,6 +103,7 @@ from newrl.tasks.locomotion.office import (
     ScanHeading,
 )
 from newrl.tasks.locomotion.office_graph import office_probes
+from newrl.tasks.locomotion.indoor import IndoorNavigation, Travel, Arrival as IndoorArrival
 from newrl.tasks.locomotion.parkour import (
     CourseCommand,
     CourseFailure,
@@ -121,7 +122,7 @@ from newrl.tasks.locomotion.terms import (
     velocity_command,
     twist_tracking,
 )
-from newrl.terrains import OfficeTerrainConfig, PlaneTerrainConfig
+from newrl.terrains import IndoorTerrainConfig, OfficeTerrainConfig, PlaneTerrainConfig
 from newrl.terrains.parkour import ParkourTerrainConfig
 from newrl.terrains.parkour_routes import ParkourRoutesConfig
 from newrl.terrains.presets import rough_hard
@@ -281,6 +282,29 @@ def SpotLocoRough(*, history: int = 1, contact_observation: bool = False, foot_s
         rough=True, history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight,
     )
     _spot_terms(task)
+    return task
+
+
+def SpotLocoIndoor(
+    *, directory: str = "benchmark-results/robohome/studio", cameras: tuple[str, ...] = (),
+    history: int = 1,
+) -> EnvironmentConfig:
+    """Inspect a cooked interior with Spot and an optional baked RGB-D camera."""
+    task = _locomotion_task(
+        "SpotLocoIndoor", assetx_spot,
+        actions={"position": JointPosition(scale=0.5, alpha=0.9)},
+        base="base_link", feet=".*_foot", calves=r"(fl|fr|hl|hr)_lleg",
+        history=history, contact_observation=False, foot_slip_weight=0.1,
+    )
+    _spot_terms(task)
+    terrain = IndoorTerrainConfig(directory=directory)
+    task.terrain = terrain
+    task.collision = NewrlCollisionConfig()
+    if cameras:
+        mount_cameras(task, cameras, wrist=False)
+        task.sensors["head"] = OptixCameraConfig(
+            **asdict(task.sensors["head"]), surface=str(terrain.surface), rgb_samples=2,
+        )
     return task
 
 
@@ -665,8 +689,11 @@ def _configure_parkour_perceptive(
     scan: str = "perspective", depth: bool = True, stall_weight: float = 0.8,
     overspeed_cap: float = 0.1, collision_weight: float = 0.5,
     foothold_weight: float = 0., speed_floor: float = 1., stance_weight: float = 0.,
+    camera_backend: str = "newton",
 ) -> None:
     """Perceptive routes with optional precision landing and speed tolerance."""
+    if camera_backend not in ("newton", "optix"):
+        raise ValueError(f"Unknown perceptive camera backend {camera_backend!r}")
     if not 0 < speed_floor <= 1 or not 0 <= foothold_weight < float("inf"):
         raise ValueError("Expected speed_floor in (0, 1] and finite nonnegative foothold_weight")
     robot = task.robots["robot"]
@@ -688,23 +715,7 @@ def _configure_parkour_perceptive(
         mdp.rewards["stance"] = RewardGroup({"width": StanceWidth(stance_weight, feet=feet)})
     if foothold_weight:
         mdp.rewards["foothold"] = RewardGroup({"touchdown": PrecisionTouchdown(foothold_weight)})
-    grid = dict(body="base_link", rows=25, cols=21, spacing=0.08, forward_offset=0.4)
-    height = {assetx_a2: 0.44, assetx_as2: 0.32, assetx_as2w: 0.40, assetx_spot: 0.52}[robot]
-    if scan == "perspective":
-        task.sensors["terrain_scan"] = PerspectiveHeightMapConfig(**grid, nominal_height=height, ray_length=2.5)
-        mdp.observations["extero"] = ObservationGroup({
-            "scan": PerspectiveHeightMapObservation("terrain_scan", include_valid=True),
-        })
-    elif scan == "vertical":
-        task.sensors["terrain_scan"] = HeightMapConfig(**grid, ray_start_height=1.2, ray_length=4.0)
-    else:
-        raise ValueError("scan must be perspective or vertical")
-    if depth:
-        task.sensors["forward"] = CameraConfig(
-            body="base_link", pos=(0.45 if robot in (assetx_a2, assetx_spot) else 0.33, 0., 0.04), rpy=(0., pi / 36, 0.),
-            width=32, height=24, fov_y=pi / 2, max_depth=3.0, outputs=("depth",),
-        )
-        mdp.observations["depth"] = ObservationGroup({"forward": DepthCameraObservation("forward")})
+    _perceptive_sensors(task, scan, depth, camera_backend)
 
     for sensor in ("feet_ground", "calves_ground"):
         task.sensors[sensor] = replace(task.sensors[sensor], terrain_groups=("ground",))
@@ -717,10 +728,55 @@ def _configure_parkour_perceptive(
     })
 
 
+def _perceptive_sensors(task, scan, depth, camera_backend="newton"):
+    robot = task.robots["robot"]
+    mdp = task.mdp
+    grid = dict(body="base_link", rows=25, cols=21, spacing=0.08, forward_offset=0.4)
+    height = {assetx_a2: 0.44, assetx_as2: 0.32, assetx_as2w: 0.40, assetx_spot: 0.52}[robot]
+    if scan == "perspective":
+        task.sensors["terrain_scan"] = PerspectiveHeightMapConfig(**grid, nominal_height=height, ray_length=2.5)
+        mdp.observations["extero"] = ObservationGroup({
+            "scan": PerspectiveHeightMapObservation("terrain_scan", include_valid=True),
+        })
+    elif scan == "vertical":
+        task.sensors["terrain_scan"] = HeightMapConfig(**grid, ray_start_height=1.2, ray_length=4.0)
+    else:
+        raise ValueError("scan must be perspective or vertical")
+    if depth:
+        camera_config = OptixCameraConfig if camera_backend == "optix" else CameraConfig
+        task.sensors["forward"] = camera_config(
+            body="base_link", pos=(0.45 if robot in (assetx_a2, assetx_spot) else 0.33, 0., 0.04), rpy=(0., pi / 36, 0.),
+            width=32, height=24, fov_y=pi / 2, max_depth=3.0, outputs=("depth",),
+        )
+        mdp.observations["depth"] = ObservationGroup({"forward": DepthCameraObservation("forward")})
+
+
+def SpotNavigateIndoor(*, directory: str = "benchmark-results/mansion", history: int = 1) -> EnvironmentConfig:
+    """Track short-horizon directions on connected Aster Hall routes."""
+    task = _locomotion_task(
+        "SpotNavigateIndoor", **_parkour_robot(assetx_spot), history=history, mdp_type=IndoorNavigation,
+    )
+    task.terrain = IndoorTerrainConfig(directory=directory)
+    task.collision = NewrlCollisionConfig()
+    _spot_terms(task)
+    _perceptive_sensors(task, "perspective", True)
+    mdp = task.mdp
+    mdp.perturbations = {}
+    mdp.observations["command"] = ObservationGroup({"direction": CourseCommand()})
+    mdp.observations["privileged"] = ObservationGroup({
+        **dict(mdp.observations["privileged"].terms),
+        "feet_pos_b": BodyPosition("robot", ".*_foot", root_body=mdp.root_body),
+    })
+    mdp.truncations = {"arrival": IndoorArrival(), "timeout": Timeout(1200)}
+    mdp.rewards["navigation"] = RewardGroup({"travel": Travel()})
+    return task
+
+
 def A2LocoParkourPerceptive(
     *, history: int = 1, scan: str = "perspective", depth: bool = True, stall_weight: float = 0.8,
     overspeed_cap: float = 0.1, collision_weight: float = 0.5,
     foothold_weight: float = 0., speed_floor: float = 1., stance_weight: float = 0.,
+    camera_backend: str = "newton",
 ) -> EnvironmentConfig:
     task = _locomotion_task(
         "A2LocoParkourPerceptive", **_parkour_robot(assetx_a2), history=history,
@@ -731,6 +787,7 @@ def A2LocoParkourPerceptive(
         scan=scan, depth=depth, stall_weight=stall_weight,
         overspeed_cap=overspeed_cap, collision_weight=collision_weight, foothold_weight=foothold_weight,
         speed_floor=speed_floor, stance_weight=stance_weight,
+        camera_backend=camera_backend,
     )
     return task
 
@@ -739,6 +796,7 @@ def AS2LocoParkourPerceptive(
     *, history: int = 1, scan: str = "perspective", depth: bool = True, stall_weight: float = 0.8,
     overspeed_cap: float = 0.1, collision_weight: float = 0.5,
     foothold_weight: float = 0., speed_floor: float = 1., stance_weight: float = 0.,
+    camera_backend: str = "newton",
 ) -> EnvironmentConfig:
     task = _locomotion_task(
         "AS2LocoParkourPerceptive", **_parkour_robot(assetx_as2), history=history,
@@ -749,6 +807,7 @@ def AS2LocoParkourPerceptive(
         scan=scan, depth=depth, stall_weight=stall_weight,
         overspeed_cap=overspeed_cap, collision_weight=collision_weight, foothold_weight=foothold_weight,
         speed_floor=speed_floor, stance_weight=stance_weight,
+        camera_backend=camera_backend,
     )
     return task
 
@@ -757,6 +816,7 @@ def SpotLocoParkourPerceptive(
     *, history: int = 1, scan: str = "perspective", depth: bool = True, stall_weight: float = 0.8,
     overspeed_cap: float = 0.1, collision_weight: float = 0.5,
     foothold_weight: float = 0., speed_floor: float = 1., stance_weight: float = 0.,
+    camera_backend: str = "newton",
 ) -> EnvironmentConfig:
     task = _locomotion_task(
         "SpotLocoParkourPerceptive", **_parkour_robot(assetx_spot), history=history,
@@ -767,6 +827,7 @@ def SpotLocoParkourPerceptive(
         scan=scan, depth=depth, stall_weight=stall_weight,
         overspeed_cap=overspeed_cap, collision_weight=collision_weight, foothold_weight=foothold_weight,
         speed_floor=speed_floor, stance_weight=stance_weight,
+        camera_backend=camera_backend,
     )
     return task
 
@@ -775,6 +836,7 @@ def AS2WLocoParkourPerceptive(
     *, history: int = 1, scan: str = "perspective", depth: bool = True, stall_weight: float = 0.8,
     overspeed_cap: float = 0.1, collision_weight: float = 0.5,
     foothold_weight: float = 0., speed_floor: float = 1., stance_weight: float = 0.,
+    camera_backend: str = "newton",
 ) -> EnvironmentConfig:
     task = _locomotion_task(
         "AS2WLocoParkourPerceptive", **_parkour_robot(assetx_as2w), history=history,
@@ -785,6 +847,7 @@ def AS2WLocoParkourPerceptive(
         scan=scan, depth=depth, stall_weight=stall_weight,
         overspeed_cap=overspeed_cap, collision_weight=collision_weight, foothold_weight=foothold_weight,
         speed_floor=speed_floor, stance_weight=stance_weight,
+        camera_backend=camera_backend,
     )
     return task
 
@@ -934,7 +997,7 @@ def M20SLocoRough(*, history: int = 1, contact_observation: bool = False) -> Env
 
 
 for factory in (
-    AnymalLocoFlat, AnymalLocoRough, SpotLocoFlat, SpotLocoRough, SpotLocoOffice, SpotArmLoco,
+    AnymalLocoFlat, AnymalLocoRough, SpotLocoFlat, SpotLocoRough, SpotLocoIndoor, SpotNavigateIndoor, SpotLocoOffice, SpotArmLoco,
     A2LocoFlat, A2LocoRough, AS2LocoFlat, AS2LocoRough, G1LocoFlat, G1LocoRough,
     A2LocoParkour, AS2LocoParkour, SpotLocoParkour, AS2WLocoParkour,
     A2LocoParkourDiverse, AS2LocoParkourDiverse, SpotLocoParkourDiverse, AS2WLocoParkourDiverse,
