@@ -239,6 +239,19 @@ using augmented KL. Set `algo.capture_update=true` to capture each CUDA PPO
 or PPO SymAug minibatch after warmup. GAE, reward and observation statistics,
 and minibatch shuffle stay on the host.
 
+For left–right symmetric tasks, set `algo.symmetry_augmentation=true` with
+SAC, Qflex or the project learners SAC-LQL, SAC-HQL and QF3. The default is
+off. Each sampled window is paired with its reflection after any hindsight
+relabeling and before normalization. The actor and critic train on both
+orientations. Each configured batch of B windows therefore trains on 2B
+windows, with unchanged replay capacity and optimizer step count. Prior
+windows are paired in the same way. Observation statistics still come from
+real collection. This option adds no auxiliary loss.
+
+All actor and critic groups and the action layout must support reflection.
+Enable this only when reflection preserves dynamics, reward group totals
+and episode endings.
+
 Select online SAC with `algo=sac`. Set `algo.critic=scalar`, `c51`, or
 `classification` to choose the critic loss. SAC maintains an ensemble with
 one value head per reward group, plus a final head for the soft entropy bonus.

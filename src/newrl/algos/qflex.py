@@ -49,7 +49,7 @@ from newrl.algos.common.policy_evaluation import (
 )
 from newrl.core.learners import CollectionStats
 from newrl.algos.rollout import EpisodeStats, collect_rollout
-from newrl.algos.common.replay import ReplayBuffer, compact_observations, sample_replay_mix
+from newrl.algos.common.replay import ReplayBuffer, ReplaySymmetry, compact_observations, sample_replay_mix
 from newrl.algos.common.support import ValueSupport
 from newrl.utils.config import cs
 from newrl.utils.distributed import average_gradients
@@ -133,6 +133,7 @@ class QflexConfig:
     # Divide the actor's task values by the running std of the discounted total
     # return, which makes alpha dimensionless (see _value_scale).
     normalize_policy_value: bool = True
+    symmetry_augmentation: bool = False
     policy_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
     critic_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
     prior_data: str | None = None
@@ -465,6 +466,8 @@ class Qflex(nn.Module):
             self.replay = ReplayBuffer(
                 self.cfg.buffer_steps, self.num_envs, self.device,
                 compact=compact_observations(env),
+                symmetry=ReplaySymmetry(env, self.cfg.policy_obs_keys + self.cfg.critic_obs_keys)
+                if self.cfg.symmetry_augmentation else None,
             )
             if self.cfg.prior_data is not None:
                 # The archive carries its own layout, compact fields included.
@@ -527,7 +530,7 @@ class Qflex(nn.Module):
         batch, online_count = sample_replay_mix(
             self.replay, self.prior, cfg.batch_size, cfg.prior_data_ratio, cfg.n_steps,
         )
-        noise_shape = (cfg.batch_size, self.action_dim)
+        noise_shape = (batch.shape[0], self.action_dim)
         batch["target_action_noise"] = torch.randn(noise_shape, device=self.device).unsqueeze(1).expand(-1, cfg.n_steps, -1)
         batch["target_smoothing_noise"] = torch.randn(noise_shape, device=self.device).unsqueeze(1).expand(-1, cfg.n_steps, -1)
         metrics = dict(self._critic_update(batch).items())
@@ -633,7 +636,7 @@ class Qflex(nn.Module):
             reward, batch["next", "terminated"], batch["next", "done"], batch["valid"],
             gamma=cfg.gamma,
         )
-        rows = torch.arange(cfg.batch_size, device=self.device)
+        rows = torch.arange(batch.shape[0], device=self.device)
         last = batch[rows, index]
         obs = self.critic_norm.normalize(stack_groups(batch["observation"][:, 0], cfg.critic_obs_keys))
         policy_next = self.policy_norm.normalize(stack_groups(last["next", "observation"], cfg.policy_obs_keys))
@@ -710,11 +713,11 @@ class Qflex(nn.Module):
         cfg = self.cfg
         batch, online_count = sample_replay_mix(self.replay, self.prior, cfg.batch_size, cfg.prior_data_ratio, 1)
         batch = batch[:, 0]
-        batch["policy_noise"] = torch.randn(cfg.batch_size, self.action_dim, device=self.device)
-        batch["flow_time"] = torch.rand(cfg.batch_size, 1, device=self.device)
+        batch["policy_noise"] = torch.randn(batch.shape[0], self.action_dim, device=self.device)
+        batch["flow_time"] = torch.rand(batch.shape[0], 1, device=self.device)
         result = self._actor_update(batch)
         metrics = {key: value for key, value in result.items() if key != "executed_action"}
-        if diagnostics and self.prior is not None and online_count < cfg.batch_size:
+        if diagnostics and self.prior is not None and online_count < batch.shape[0]:
             with torch.no_grad():
                 critic_obs = self.critic_norm.normalize(stack_groups(batch["observation"], cfg.critic_obs_keys))
                 # Evaluate the executed policy: the flow transport of the Gaussian sample.

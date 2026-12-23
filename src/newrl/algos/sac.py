@@ -25,7 +25,7 @@ from newrl.core.hindsight import Hindsight
 from newrl.core.learners import CollectionStats
 from newrl.algos.rollout import EpisodeStats, collect_rollout
 from newrl.algos.common.replay import (
-    ReplayBuffer, compact_observations, make_hindsight, sample_replay_batches,
+    ReplayBuffer, ReplaySymmetry, compact_observations, make_hindsight, sample_replay_batches,
 )
 from newrl.algos.common.support import ValueSupport
 from newrl.utils.config import cs
@@ -103,6 +103,7 @@ class SACConfig:
     # Divide the actor's task values by the running std of the discounted total
     # return, which makes alpha dimensionless (see _value_scale).
     normalize_policy_value: bool = True
+    symmetry_augmentation: bool = False
     policy_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
     critic_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
     prior_data: str | None = None
@@ -429,6 +430,8 @@ class SAC(nn.Module):
             self.replay = ReplayBuffer(
                 self.cfg.buffer_steps, self.num_envs, self.device,
                 compact=compact_observations(env),
+                symmetry=ReplaySymmetry(env, self.cfg.policy_obs_keys + self.cfg.critic_obs_keys)
+                if self.cfg.symmetry_augmentation else None,
             )
             if self.cfg.prior_data is not None:
                 # The archive carries its own layout, compact fields included.
@@ -621,7 +624,7 @@ class SAC(nn.Module):
             reward, batch["next", "terminated"], batch["next", "done"], batch["valid"],
             gamma=cfg.gamma,
         )
-        rows = torch.arange(cfg.batch_size, device=self.device)
+        rows = torch.arange(batch.shape[0], device=self.device)
         last = batch[rows, index]
         obs = self.critic_norm.normalize(stack_groups(batch["observation"][:, 0], cfg.critic_obs_keys))
         policy_next = self.policy_norm.normalize(stack_groups(last["next", "observation"], cfg.policy_obs_keys))
@@ -674,7 +677,7 @@ class SAC(nn.Module):
         if self.value_norm is not None:
             # S, the raw discounted-return std dividing the actor's task values.
             metrics["actor/value_scale"] = self.value_norm.scale()[0]
-        if diagnostics and self.prior is not None and online_count < cfg.batch_size:
+        if diagnostics and self.prior is not None and online_count < batch.shape[0]:
             with torch.no_grad():
                 critic_obs = self.critic_norm.normalize(stack_groups(batch["observation"], cfg.critic_obs_keys))
                 action = result["action"]
@@ -755,7 +758,7 @@ class SAC(nn.Module):
                            "action": action}, batch_size=[])
 
     def _sample(self, window: int, count: int) -> tuple[tuple[TensorDict, ...], int]:
-        """Sample count mixed batches [batch_size, window] for one update phase."""
+        """Sample mixed batches for one update phase, including any reflections."""
         cfg = self.cfg
         return sample_replay_batches(
             self.replay, self.prior, cfg.batch_size, cfg.prior_data_ratio, window, count,
@@ -766,8 +769,8 @@ class SAC(nn.Module):
         cfg = self.cfg
         updates = cfg.update_every * cfg.utd_ratio
         critic_batches, critic_online = self._sample(cfg.n_steps, updates)
-        action_noises = torch.randn(updates, cfg.batch_size, 1, self.action_dim, device=self.device)
-        smoothing_noises = torch.randn(updates, cfg.batch_size, 1, self.action_dim, device=self.device)
+        action_noises = torch.randn(updates, critic_batches[0].shape[0], 1, self.action_dim, device=self.device)
+        smoothing_noises = torch.randn(updates, critic_batches[0].shape[0], 1, self.action_dim, device=self.device)
         for index, critic_batch in enumerate(critic_batches):
             critic_batch["target_action_noise"] = action_noises[index].expand(-1, cfg.n_steps, -1)
             critic_batch["target_smoothing_noise"] = smoothing_noises[index].expand(-1, cfg.n_steps, -1)
@@ -776,7 +779,7 @@ class SAC(nn.Module):
             )
         metrics.update(self.her_metrics)
         actor_batches, actor_online = self._sample(1, cfg.update_every)
-        policy_noises = torch.randn(cfg.update_every, cfg.batch_size, self.action_dim, device=self.device)
+        policy_noises = torch.randn(cfg.update_every, actor_batches[0].shape[0], self.action_dim, device=self.device)
         for iteration, actor_batch in enumerate(actor_batches):
             actor_batch = actor_batch[:, 0]
             actor_batch["policy_noise"] = policy_noises[iteration]

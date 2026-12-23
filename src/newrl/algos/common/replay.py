@@ -150,6 +150,26 @@ class ReplayWindows(NamedTuple):
     worlds: Annotated[torch.Tensor, "int64[B]"]
 
 
+class ReplaySymmetry:
+    """Reflect raw replay windows once per draw, before splitting optimizer batches."""
+
+    def __init__(self, env: "StatefulEnvironment", groups: Sequence[str]) -> None:
+        self.observations = {
+            name: env.observation_symmetry_transform((name,)).to(env.device)
+            for name in dict.fromkeys(groups)
+        }
+        self.action = env.scene.action_symmetry_transform().to(env.device)
+
+    def pair(self, batch: TensorDict) -> TensorDict:
+        # Keep pairs adjacent so each chunk and each online/prior prefix stays balanced.
+        mirrored = batch.clone(False)
+        for name, transform in self.observations.items():
+            mirrored["observation", name] = transform(batch["observation", name])
+            mirrored["next", "observation", name] = transform(batch["next", "observation", name])
+        mirrored["action"] = self.action(batch["action"])
+        return torch.stack((batch, mirrored), dim=1).flatten(0, 1)
+
+
 class ReplayBuffer:
     def __init__(
         self,
@@ -157,10 +177,12 @@ class ReplayBuffer:
         num_envs: int,
         device: torch.device | str,
         compact: Sequence[CompactField] = (),
+        symmetry: ReplaySymmetry | None = None,
     ) -> None:
         if min(capacity, num_envs) < 1:
             raise ValueError('Replay capacity and world count must be positive')
         self.capacity, self.num_envs, self.device = capacity, num_envs, device
+        self.symmetry = symmetry
         self.compact = tuple(compact)
         if len({field.group for field in self.compact}) != len(self.compact):
             raise ValueError("Compact fields must name distinct observation groups")
@@ -642,7 +664,7 @@ def sample_replay_batches(
     hindsight: Hindsight | None = None, her_ratio: float = 0.,
     metrics: dict[str, torch.Tensor] | None = None,
 ) -> tuple[tuple[TensorDict, ...], int]:
-    """Return count batches [batch_size, window] and the online prefix length."""
+    """Return batches and online prefix length, both counting any reflected rows."""
     if count < 1:
         raise ValueError("Replay batch count must be positive")
     prior_count = int(batch_size * prior_ratio) if prior is not None else 0
@@ -654,10 +676,15 @@ def sample_replay_batches(
             stats = _relabel(online, sample, hindsight, her_ratio)
             if metrics is not None:
                 metrics.update(stats)
-        online_chunks = sample.batch.chunk(count, dim=0)
+        batch = sample.batch
+        if online.symmetry is not None:
+            batch = online.symmetry.pair(batch)
+            online_count *= 2
+        online_chunks = batch.chunk(count, dim=0)
     if prior_count:
         sample = prior.sample_windows(prior_count * count, window, allow_partial=True)
-        prior_chunks = sample.batch.chunk(count, dim=0)
+        batch = sample.batch if online.symmetry is None else online.symmetry.pair(sample.batch)
+        prior_chunks = batch.chunk(count, dim=0)
     if online_chunks is None:
         return prior_chunks, 0
     if prior_chunks is None:

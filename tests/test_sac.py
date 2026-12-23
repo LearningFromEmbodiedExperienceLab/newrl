@@ -5,6 +5,7 @@ import unittest
 import tempfile
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock
 
 import torch
 from tensordict import TensorDict
@@ -21,7 +22,8 @@ from newrl.algos.common.modules import hold_out_net, std_ceiling_penalty
 from newrl.algos.common.optimizer import MuonAdamW
 from newrl.tasks.locomotion.configs import AS2WLocoFlat
 from newrl.core.env import StatefulEnvironment
-from newrl.algos.common.replay import ARCHIVE_VERSION, ReplayBuffer, sample_replay_mix
+from newrl.algos.common.replay import ARCHIVE_VERSION, ReplayBuffer, ReplaySymmetry, sample_replay_mix
+from newrl.utils.symmetry import SymmetryTransform
 
 
 class SACCriticTests(unittest.TestCase):
@@ -147,6 +149,34 @@ class SACCriticTests(unittest.TestCase):
         torch.testing.assert_close(discount, torch.tensor([[0.25], [0.]]))
         self.assertEqual(index.tolist(), [1, 1])
 
+    def test_symmetry_pairs_whole_windows_before_normalization(self):
+        env = Mock(device="cpu")
+        swap = SymmetryTransform([1, 0], [-1, -1])
+        flip = SymmetryTransform([0], [-1])
+        env.scene.action_symmetry_transform.return_value = swap
+        env.observation_symmetry_transform.side_effect = [swap, flip]
+        symmetry = ReplaySymmetry(env, ("actor", "actor", "private"))
+        x = torch.arange(12).float().reshape(2, 3, 2)
+        batch = TensorDict({
+            "action": x,
+            "observation": {"actor": x + 1, "private": x[..., :1]},
+            "valid": x[..., :1] > 0,
+            "next": {"observation": {"actor": x + 2, "private": x[..., 1:]},
+                     "reward": {"tracking": x}, "done": x[..., :1] > 5},
+        }, batch_size=[2, 3])
+        original = batch.clone()
+        paired = symmetry.pair(batch)
+        self.assertEqual(paired.batch_size, (4, 3))
+        torch.testing.assert_close(batch, original)
+        torch.testing.assert_close(paired[::2], original)
+        mirrored = paired[1::2]
+        torch.testing.assert_close(mirrored["action"], -x.flip(-1))
+        for key in ("observation", ("next", "observation")):
+            torch.testing.assert_close(mirrored[key]["actor"], -original[key]["actor"].flip(-1))
+            torch.testing.assert_close(mirrored[key]["private"], -original[key]["private"])
+        for key in ("valid", ("next", "done"), ("next", "reward")):
+            torch.testing.assert_close(mirrored[key], original[key])
+
     def test_prior_loading_returns_and_sampling(self):
         cfg = SACConfig(critic="scalar", actor_hidden=(8,), critic_hidden=(8,),
                         policy_obs_keys=("obs",), critic_obs_keys=("obs",),
@@ -185,6 +215,19 @@ class SACCriticTests(unittest.TestCase):
             mixed, online = sample_replay_mix(learner.replay, learner.prior, 4, 0.5, 2)
             self.assertEqual(online, 2)
             self.assertEqual(mixed.batch_size, torch.Size([4, 2]))
+            self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in learner.train_op().values()))
+
+            env = Mock(device="cpu")
+            mirror = SymmetryTransform([0], [-1])
+            env.scene.action_symmetry_transform.return_value = mirror
+            env.observation_symmetry_transform.return_value = mirror
+            learner.replay.symmetry = ReplaySymmetry(env, ("obs",))
+            mixed, online = sample_replay_mix(learner.replay, learner.prior, 4, 0.5, 2)
+            self.assertEqual(online, 4)
+            self.assertEqual(mixed.batch_size, (8, 2))
+            self.assertFalse(mixed["return_to_go"][:online].any())
+            self.assertTrue(mixed["return_to_go"][online:, 0].all())
+            torch.testing.assert_close(mixed["observation", "obs"][::2], -mixed["observation", "obs"][1::2])
             self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in learner.train_op().values()))
 
     def test_critic_value_terminated_uses_first_step_mask(self):
