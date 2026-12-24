@@ -9,6 +9,8 @@ import numpy as np
 import torch
 import warp as wp
 
+from newrl.scenes import surface_path
+
 from .camera import Camera, CameraConfig, camera_refresh_mask
 
 if TYPE_CHECKING:
@@ -111,7 +113,7 @@ class StaticRenderer:
 
         self.config = config
         if config.surface is not None:
-            with np.load(config.surface) as bundle:
+            with np.load(surface_path(config.surface)) as bundle:
                 vertices, faces = bundle["vertices"], bundle["faces"]
                 tiles, texels = bundle["tiles"], bundle["texels"]
             if (

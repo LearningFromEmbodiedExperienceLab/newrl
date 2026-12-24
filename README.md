@@ -59,6 +59,28 @@ Playback opens the custom viewer with the 1 m grid enabled. Open the URL it
 prints. Use `viewer=none steps=100` for a short headless run, `viewer=gl`
 for Newton GL, `viewer=viser` for Viser, or `viewer.port=0` to request a free port.
 
+## Procedural scenes
+
+The [navigation fixtures](https://github.com/LearningFromEmbodiedExperienceLab/newrl-scenes) include 18 layouts in six families. Try `newrl scene fetch office_02@2 --visual` for the split-level office. The scene repository also documents local Cycles bakes for textured layouts.
+
+Use the [scene reproduction skill](skills/reproduce-scenes/SKILL.md) to rebuild
+the five static interiors or install their versioned release archives. Set
+`NEWRL_SCENE_SOURCE` to a folder or HTTP(S) mirror containing the ZIPs.
+The default is the [public GitHub release](https://github.com/LearningFromEmbodiedExperienceLab/newrl-scenes/releases/tag/v1). Installed files
+live in `~/.cache/newrl/scenes` unless you set `NEWRL_SCENE_CACHE`.
+
+```sh
+newrl scene list
+newrl scene fetch aster_hall@1
+newrl play task=SpotNavigateIndoor viewer=none num_envs=2 steps=3
+newrl scene fetch courtyard@1 --visual --validation
+newrl play 'task=SpotLocoIndoor(directory=scene:courtyard@1)' viewer=browser num_envs=1
+```
+
+Aster Hall supports the Spot navigation curriculum. Use SpotLocoIndoor to
+inspect any of the five interiors. Local builds accept a directory path in
+place of the versioned selector. Office is built directly by SpotLocoOffice.
+
 ## Features
 
 - **Tasks and terrain.** Quadruped and wheeled locomotion, G1 motion tracking,

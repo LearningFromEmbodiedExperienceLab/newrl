@@ -8,6 +8,7 @@ import newton
 import numpy as np
 
 from newrl.core.terrain import Terrain, TerrainConfig
+from newrl.scenes import scene_directory
 from .core import MeshTerrainConfig
 
 
@@ -21,7 +22,7 @@ class IndoorTerrainConfig(TerrainConfig):
 
     @override
     def build(self, builder: newton.ModelBuilder) -> Terrain:
-        root = Path(self.directory)
+        root = scene_directory(self.directory)
         navigation = root / "navigation.npz"
         anchors = self.spawn_locations
         if not anchors:

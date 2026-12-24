@@ -4,9 +4,11 @@ import math
 
 import numpy as np
 
+from newrl.scenes import surface_path
+
 
 def indoor_mesh(surface):
-    with np.load(surface) as data:
+    with np.load(surface_path(surface)) as data:
         points = data["vertices"][data["faces"]]
         tiles = data["tiles"].astype(np.int64)
         texels = data["texels"]

@@ -286,7 +286,7 @@ def SpotLocoRough(*, history: int = 1, contact_observation: bool = False, foot_s
 
 
 def SpotLocoIndoor(
-    *, directory: str = "benchmark-results/robohome/studio", cameras: tuple[str, ...] = (),
+    *, directory: str = "scene:robohome_studio@1", cameras: tuple[str, ...] = (),
     history: int = 1,
 ) -> EnvironmentConfig:
     """Inspect a cooked interior with Spot and an optional baked RGB-D camera."""
@@ -751,7 +751,7 @@ def _perceptive_sensors(task, scan, depth, camera_backend="newton"):
         mdp.observations["depth"] = ObservationGroup({"forward": DepthCameraObservation("forward")})
 
 
-def SpotNavigateIndoor(*, directory: str = "benchmark-results/mansion", history: int = 1) -> EnvironmentConfig:
+def SpotNavigateIndoor(*, directory: str = "scene:aster_hall@1", history: int = 1) -> EnvironmentConfig:
     """Track short-horizon directions on connected Aster Hall routes."""
     task = _locomotion_task(
         "SpotNavigateIndoor", **_parkour_robot(assetx_spot), history=history, mdp_type=IndoorNavigation,

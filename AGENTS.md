@@ -317,6 +317,23 @@ next/
 
 ## Validation and benchmarking
 
+### OptiX camera compatibility
+
+On Linux x86-64, use `scripts/optix.sh -m unittest tests.test_optix_camera -v`
+for camera tests and `scripts/optix.sh -m newrl.cli` for OptiX training or play.
+The launcher selects Warp 1.19.0+cu12 and isolates its kernel cache. Keep
+CUDA 12 and CUDA 13 Warp caches separate.
+
+On 2026-12-23 with driver 590.48.01, pyoptix 9.1.5 and warp-optix 0.4.0,
+the CUDA 13.4 wheels of Warp 1.19.0 and 1.20.1 both failed fresh compilation
+of `tests.test_optix_camera.OptixTests.test_surface`. OptiX rejected the PTX
+for `_optix_hitobject_traverse` (expected float, got i32). The same test
+passed with Warp 1.19.0+cu12. After driver or compiler upgrades, retest with
+fresh `WARP_CACHE_PATH` and `OPTIX_CACHE_PATH` directories before retiring
+the workaround.
+
+### Regression tests
+
 Run the environment regression suite and the terrain collision tests after
 changing the relevant paths. The CUDA suite covers stateful and
 stateless parity, checkpoint replay, selective resets, and mesh spawn replay.

@@ -21,6 +21,13 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("target", metavar="TARGET")
         command.add_argument("overrides", nargs=argparse.REMAINDER, metavar="key=value")
         command.set_defaults(config_command=f"newrl.commands.{module}", config_schema=schema)
+    scene = commands.add_parser("scene", help="Manage versioned procedural interiors")
+    scenes = scene.add_subparsers(dest="scene_command", required=True)
+    scenes.add_parser("list")
+    fetch = scenes.add_parser("fetch")
+    fetch.add_argument("names", nargs="+", metavar="NAME@VERSION")
+    fetch.add_argument("--visual", action="store_true")
+    fetch.add_argument("--validation", action="store_true")
     assets = commands.add_parser('assets', help='Manage cached robot assets')
     asset_commands = assets.add_subparsers(dest='assets_command', required=True)
     asset_commands.add_parser("list", help="List registered cooking recipes")
@@ -71,6 +78,17 @@ def main(argv: list[str] | None = None) -> None:
             import_module(args.config_command).main(args.overrides)
         except ConfigError as error:
             parser.error(str(error))
+    elif args.command == "scene":
+        from newrl.scenes import CATALOG, fetch
+
+        if args.scene_command == "list":
+            print(*CATALOG, sep="\n")
+        else:
+            try:
+                for name in args.names:
+                    print(fetch(name, visual=args.visual, validation=args.validation))
+            except (ValueError, OSError) as error:
+                parser.error(str(error))
     elif args.command in ("assets", "robots"):
         from newrl.assets.cooking import cooked_robot, robot_model_dir
         from newrl.projects import load_projects
