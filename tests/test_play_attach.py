@@ -116,7 +116,7 @@ class MonitorTests(unittest.TestCase):
                 remote.close()
 
     def test_run_id_resolution(self):
-        with patch("newrl.commands.play_attach.TRAIN_OUTPUT_DIR", self.directory):
+        with patch("newrl.utils.checkpoints.TRAIN_OUTPUT_DIR", self.directory):
             path = self.directory / "a/checkpoints/12345678"
             path.mkdir(parents=True)
             self.assertEqual(run_directory("12345678"), path)

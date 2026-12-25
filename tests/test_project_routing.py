@@ -71,7 +71,7 @@ class ProjectRoutingTests(unittest.TestCase):
                     'task=Foo(path="foo:bar")',
                     "algo=ppo",
                     "task.device=cuda:1",
-                    "checkpoint=wandb:run",
+                    "checkpoint=run:12345678",
                 ]
             )
         )

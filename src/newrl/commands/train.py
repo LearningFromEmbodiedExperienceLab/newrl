@@ -21,15 +21,14 @@ import newrl.tasks.presets  # Register built-in task presets.
 from newrl.core.env import StatefulEnvironment
 from newrl.projects import load_projects
 from newrl.utils.config import dump, main
-from newrl.utils.logging import RunLogger, WandbConfig
+from newrl.utils.checkpoints import TRAIN_OUTPUT_DIR
+from newrl.utils.logging import RunLogger, TrackioConfig
 from newrl.utils.profiling import RolloutProfiler
 from newrl.utils.nan_guard import check_metrics_finite, check_module_finite
 from newrl.utils.status import StatusBoard, gpu_memory_row, quiet_simulator_logs
 from newrl.utils.training_status import TrainingStatus
 from newrl.utils.memory import CudaMemoryProfiler, replay_bytes, write_memory_chart
 from newrl.utils.distributed import broadcast_module, max_times, rank, training_process, world_size
-
-TRAIN_OUTPUT_DIR = Path("outputs_train")
 
 
 @dataclass
@@ -38,7 +37,7 @@ class TrainConfig:
     algo: TrainingConfig = field(metadata={"preset_group": "algo"})
     seed: int = 0
     iterations: int = 2000
-    logger: WandbConfig = field(default_factory=WandbConfig)
+    logger: TrackioConfig = field(default_factory=TrackioConfig)
     checkpoint_interval: int = 250
     preview_interval: int = 0
     episode_log_interval: int = 500
@@ -76,7 +75,7 @@ def _task_output_dir(task: str) -> Path:
 
 
 def _make_logger(cfg: TrainConfig, *, run_id: str | None = None) -> RunLogger:
-    if not cfg.logger.enabled or cfg.logger.mode == "disabled":
+    if not cfg.logger.enabled:
         return RunLogger(cfg.logger, cfg)
 
     task = cfg.task.name
@@ -86,6 +85,7 @@ def _make_logger(cfg: TrainConfig, *, run_id: str | None = None) -> RunLogger:
     suffix = cfg.logger.name if cfg.logger.name is not None else f"{task}-{algo}-{timestamp}"
     logger_cfg = replace(
         cfg.logger,
+        name=suffix,
         group=cfg.logger.group if cfg.logger.group is not None else task,
     )
     run_config = {
@@ -98,6 +98,7 @@ def _make_logger(cfg: TrainConfig, *, run_id: str | None = None) -> RunLogger:
         for factory in cfg.task.robots.values()
     })
     run_config.update(
+        run_id=run_id,
         task=task,
         robot=robots[0] if len(robots) == 1 else robots,
         algo=cfg.algo.algo_id,
@@ -107,10 +108,7 @@ def _make_logger(cfg: TrainConfig, *, run_id: str | None = None) -> RunLogger:
         world_size=world_size(),
         total_num_envs=cfg.task.num_envs * world_size(),
     )
-    return RunLogger(
-        logger_cfg, run_config, run_id=run_id, directory=_task_output_dir(task),
-        name_suffix=suffix,
-    )
+    return RunLogger(logger_cfg, run_config, run_id=run_id)
 
 
 def _save_checkpoint(
@@ -341,7 +339,7 @@ def _train(cfg: TrainConfig) -> None:
                     )
                 board.update(display.rows(
                     metrics, completed=completed, eta=eta, size=size,
-                    wandb_path=None if logger is None else logger.path,
+                    trackio_path=None if logger is None else logger.path,
                     gpu=gpu,
                 ))
             elif primary and board is None:
@@ -366,9 +364,8 @@ def _train(cfg: TrainConfig) -> None:
                     completed % cfg.preview_interval == 0 or completed == cfg.iterations
                 )):
                     _save_checkpoint(checkpoint_dir, policy, cfg, completed, frames, preview=True)
-            if logger is not None and cfg.checkpoint_interval and (completed % cfg.checkpoint_interval == 0 or completed == cfg.iterations):
+            if primary and cfg.checkpoint_interval and (completed % cfg.checkpoint_interval == 0 or completed == cfg.iterations):
                 path = _save_checkpoint(checkpoint_dir, policy, cfg, completed, frames)
-                logger.save_checkpoint(path)
                 message = f"Saved checkpoint {path}"
                 if board is None:
                     print(message, flush=True)

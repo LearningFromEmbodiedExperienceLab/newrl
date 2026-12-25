@@ -37,7 +37,7 @@ class TrainingStatusTests(unittest.TestCase):
 
     def render(self, size=(100, 25)):
         return self.display.rows(self.metrics, completed=100, eta="00:01:00", size=size,
-                                 gpu="gpu 4.0/24.0 GiB", wandb_path="team/project/run")
+                                 gpu="gpu 4.0/24.0 GiB", trackio_path="team/project/run")
 
     def test_independent_windows_and_timing(self):
         self.display.record_window(500 * 4090, self.window | {"train/return": 9})

@@ -1,28 +1,16 @@
-"""W&B metric axes and profiling payloads without a network connection."""
+"""Trackio metrics and profiling payloads without a network connection."""
 
 import unittest
-from types import SimpleNamespace
-from unittest.mock import call, patch
+from unittest.mock import patch
 
-from newrl.utils.logging import RunLogger, WandbConfig
+from newrl.utils.logging import RunLogger, TrackioConfig
 
 
-class WandbLoggingTests(unittest.TestCase):
-    def test_axes_and_sampled_performance(self) -> None:
-        with patch("wandb.init") as init:
-            logger = RunLogger(WandbConfig(), {})
+class TrackioLoggingTests(unittest.TestCase):
+    def test_sampled_performance(self) -> None:
+        with patch("trackio.init") as init:
+            logger = RunLogger(TrackioConfig(), {})
             run = init.return_value
-            run.define_metric.assert_has_calls(
-                [
-                    call("learning/*", step_metric="env_frames", step_sync=False),
-                    call("performance/*", step_metric="iteration", step_sync=False),
-                    call("diagnostics/*", step_metric="iteration", step_sync=False),
-                ]
-            )
-
-            for section in ("reward_episode", "reward_active", "metric_episode", "metric_active",
-                            "episode_native", "episode_prior", "endings"):
-                run.define_metric.assert_any_call(f"{section}/*", step_metric="env_frames", step_sync=False)
             logger.log(
                 {
                     "env_frames": 128,
@@ -68,7 +56,6 @@ class WandbLoggingTests(unittest.TestCase):
                     "performance/rollout_device_used_mib": 64,
                     "performance/replay_mib": 1536.0,
                 },
-                commit=True,
             )
 
             logger.log({"env_frames": 256, "train/return": 3}, iteration=2)
@@ -76,12 +63,11 @@ class WandbLoggingTests(unittest.TestCase):
             self.assertEqual(run.log.call_count, 2)
             run.log.assert_called_with(
                 {"iteration": 2, "env_frames": 256, "learning/return": 3},
-                commit=True,
             )
 
-    def test_finish_flushes_profile_details_as_table_rows(self) -> None:
-        with patch("wandb.init") as init:
-            logger = RunLogger(WandbConfig(), {})
+    def test_profile_details_are_scalars(self) -> None:
+        with patch("trackio.init") as init:
+            logger = RunLogger(TrackioConfig(), {})
             run = init.return_value
             logger.log(
                 {
@@ -93,17 +79,20 @@ class WandbLoggingTests(unittest.TestCase):
                 },
                 iteration=1,
             )
-            run.log.assert_called_once_with({"iteration": 1, "env_frames": 128}, commit=True)
+            run.log.assert_called_once_with({
+                "iteration": 1, "env_frames": 128,
+                "profile/ppo/update/host_ms": 7.5,
+                "profile/ppo/update/calls": 4,
+                "memory/buffers/optimizer_mib": 32,
+                "performance/world_model_ms": 40,
+            })
             logger.finish()
+            logger.finish()
+            run.finish.assert_called_once()
 
-            table = run.log.call_args.args[0]["performance/profile"]
-            self.assertEqual(table.columns, ["iteration", "env_frames", "metric", "value", "unit"])
-            self.assertEqual(
-                table.data,
-                [
-                    [1, 128, "profile/ppo/update/host_ms", 7.5, "ms"],
-                    [1, 128, "profile/ppo/update/calls", 4, "count"],
-                    [1, 128, "memory/buffers/optimizer_mib", 32, "MiB"],
-                    [1, 128, "performance/world_model_time", 40, "ms"],
-                ],
-            )
+    def test_disabled(self):
+        with patch("trackio.init") as init:
+            logger = RunLogger(TrackioConfig(enabled=False), {})
+            logger.log({}, iteration=0)
+            logger.finish()
+            init.assert_not_called()

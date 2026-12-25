@@ -24,16 +24,33 @@ saves print above it. Set `status=false` to restore the full one-line metric
 log and Warp's per-kernel load messages. The same switch applies to `newrl play`
 and `newrl play-timeline`.
 
-Enable W&B with `logger.enabled=true`, or add `logger.mode=offline` to
-record locally. W&B still receives every metric when the status board is on. The trainer names runs `<index>-<task>-<algo>-<UTC timestamp>`,
-where `<index>` is W&B's project-wise run counter. It groups runs by task in
-W&B and stores logs under `outputs_train/<task>/wandb/` relative to the
-working directory. Use `logger.name` or `logger.group` to override the display
-suffix after the index, or the W&B group.
+### Trackio
 
-W&B groups charts by source and aggregation.
+Training logs locally to the `newrl` project by default. Start the dashboard
+on the training host with `uv run trackio show --project newrl`. Trackio uses
+`$HF_HOME/trackio` by default. To change the location, set `TRACKIO_DIR` to the
+same directory for training and the dashboard. Leave `TRACKIO_SPACE_ID` and
+`TRACKIO_SERVER_URL` unset for local logging. NewRL disables Trackio's extra
+CPU, GPU and console collection. Only rank zero writes metrics.
 
-| Section | Horizontal axis | Metrics |
+If a shell-wide SOCKS proxy interferes with the dashboard's local connection,
+start just the dashboard without proxy variables.
+
+```sh
+env -u ALL_PROXY -u all_proxy -u HTTP_PROXY -u http_proxy -u HTTPS_PROXY -u https_proxy \
+  uv run trackio show --project newrl --host 127.0.0.1
+```
+
+Use `logger.project`, `logger.group` and `logger.name` to change the project,
+task group and display name. Each name starts with the local checkpoint run ID
+followed by the requested name or the task, algorithm and UTC timestamp.
+Set `logger.enabled=false` to disable logging. Checkpoints still save locally.
+
+Each episode window and each update gets its own Trackio step. Both
+`iteration` and `env_frames` accompany every row, so multiple episode windows
+within an update remain distinct. Use the suggested axes below for comparisons.
+
+| Section | Suggested axis | Metrics |
 | --- | --- | --- |
 | `learning` | `env_frames` | Episode return and length, reward, and termination and truncation rates |
 | `performance` | `iteration` | Rollout, update, and iteration time in ms, throughput in environment steps/s, and sampled GPU memory in MiB |
@@ -76,7 +93,7 @@ probabilities.
 `env_frames` counts transitions across all workers, including learner warmup.
 `iteration` counts completed training updates starting at one. Rollout
 throughput covers collection. Training throughput includes collection, episode
-statistics, and the update, excluding W&B logging and checkpoint saves.
+statistics, and the update, excluding Trackio logging and checkpoint saves.
 
 Off-policy learners also log `performance/replay_mib` on every iteration: the
 GPU memory held by the online replay buffer and any GPU-resident prior archive.
@@ -89,8 +106,8 @@ warmup and 32 settling steps. Set `rollout_profile_interval=0` to disable
 sampling. Eager simulation defaults to off; set `rollout_profile_interval=500`
 to opt in. Change `rollout_profile_steps=16` to adjust the sample length.
 
-W&B plots `timing/*_ms` (milliseconds per batched control step) and
-`timing_share/*` (percent of sampled rollout time) against `env_frames`.
+Trackio records `timing/*_ms` (milliseconds per batched control step) and
+`timing_share/*` (percent of sampled rollout time) alongside `env_frames`.
 CUDA events span policy action selection through carry preparation, including
 stream idle time while waiting for the host. These are not kernel utilization
 figures. Events are reused and read after the existing rollout synchronization.
@@ -119,10 +136,9 @@ In the Performance section, you can overlay `rollout_ms` and `update_ms`
 in one panel. Use separate panels for the `*_peak_allocated_mib` series
 (PyTorch allocator peaks) and the `*_device_used_mib` series (whole-device
 usage at phase boundaries, including other processes). Both memory series
-come from rank zero and appear only on sampled iterations. The
-`performance/profile` table holds stage timings, detailed memory samples,
-and buffer inventories with the iteration, environment frame count, and unit.
-It is logged in batches and flushed at run finish.
+come from rank zero and appear only on sampled iterations. Trackio records
+detailed stage timing and memory samples as individual scalar series under
+`profile/` and `memory/`.
 
 The trainer saves a local checkpoint every 250 completed updates under
 `outputs_train/<task>/checkpoints/<run-id>/`. Set `checkpoint_interval=<updates>`
@@ -608,20 +624,13 @@ even before the first update. The reported approximate KL includes that differen
 Set it to zero to retain augmentation alone. The loss reuses the paired actor
 predictions. Plain `ppo` uses only the collected samples.
 
-## Checkpoints from W&B
+## Playback by local run ID
 
-With online W&B logging enabled (`logger.enabled=true`), the trainer queues
-each checkpoint for upload as soon as it is saved. On another machine with
-access to the run, pull the latest uploaded checkpoint at playback startup.
-
-```sh
-newrl play algo=ppo "checkpoint=run:$wandb_run_path"
-```
-
-Set `wandb_run_path` to `entity/project/run_id`. Append `:250` to pin
-checkpoint 250. You can omit `algo` to infer it from the checkpoint. Playback
-checks W&B on each launch and reuses downloaded files from
-`.cache/wandb-checkpoints/`.
+Use `newrl play checkpoint=run:<run-id>` from the training workspace for the
+latest numbered checkpoint or append `:250` to pin update 250. The run ID is
+the first eight characters of the Trackio run name. A direct file path also
+works. Checkpoints stay in the local output directory. For a remote trainer,
+use [SSH playback attachment](viewer.md).
 
 ## G1 motion tracking
 

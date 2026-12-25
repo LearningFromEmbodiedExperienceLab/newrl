@@ -19,7 +19,6 @@ from newrl.core.env import StatefulEnvironment
 from newrl.assets.robots import newton_anymal_c
 from newrl.solver_adapters import MujocoSimConfig, SteelSimConfig
 from newrl.utils.config import cs, load_config, main, save_config
-from newrl.utils.logging import RunLogger, WandbConfig
 from newrl.collision import MujocoCollisionConfig, NewrlCollisionConfig, NewtonCollisionConfig
 
 @dataclass
@@ -387,44 +386,28 @@ class ConfigTests(unittest.TestCase):
             TrainConfig,
             ["task=SpotLocoFlat", "algo=ppo", "algo.name=ppo-muon", "logger.enabled=true"],
         )
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "outputs_train"
-
-            def start_run(**kwargs):
-                return SimpleNamespace(
-                    name="curious-sun-12",
-                    define_metric=lambda *args, **kwargs: None,
-                    log=lambda *args, **kwargs: None,
-                    finish=lambda: None,
-                    save=lambda *args, **kwargs: None,
-                )
-
-            with patch.object(_module, "TRAIN_OUTPUT_DIR", output), patch("wandb.init", side_effect=start_run) as init:
-                logger = _module._make_logger(cfg)
-                kwargs = init.call_args.kwargs
-                self.assertNotIn("name", kwargs)
-                self.assertEqual(kwargs["group"], "SpotLocoFlat")
-                logged = kwargs["config"]
-                self.assertEqual(logged["task"], "SpotLocoFlat")
-                self.assertEqual(logged["robot"], "spot")
-                self.assertEqual(logged["algo"], "ppo")
-                self.assertEqual(logged["algo_config"]["name"], "ppo-muon")
-                self.assertEqual(logged["algo_config"]["lr"], cfg.algo.lr)
-                tracking = logged["task_config"]["mdp"]["rewards"]["tracking"]["terms"]
-                self.assertEqual(tracking["track_xy_velocity"]["weight"], 2.0)
-                self.assertNotIn('"__type__"', json.dumps(logged))
-                self.assertEqual(kwargs["dir"], output / "SpotLocoFlat")
-                self.assertTrue(kwargs["dir"].is_dir())
-                self.assertRegex(logger.name, r"^12-SpotLocoFlat-ppo-muon-\d{8}-\d{6}Z$")
-                logger.finish()
-
-                cfg.logger.name = "custom name"
-                cfg.logger.group = "custom group"
-                custom = _module._make_logger(cfg)
-                self.assertEqual(custom.name, "12-custom name")
-                self.assertEqual(init.call_args.kwargs["group"], "custom group")
-                self.assertEqual(init.call_args.kwargs["dir"], output / "SpotLocoFlat")
-                custom.finish()
+        with patch("trackio.init", side_effect=lambda **kw: SimpleNamespace(name=kw["name"], finish=lambda: None)) as init:
+            logger = _module._make_logger(cfg, run_id="abc123")
+            kwargs = init.call_args.kwargs
+            self.assertEqual(kwargs["group"], "SpotLocoFlat")
+            logged = kwargs["config"]
+            self.assertEqual(logged["run_id"], "abc123")
+            self.assertEqual(logged["task"], "SpotLocoFlat")
+            self.assertEqual(logged["robot"], "spot")
+            self.assertEqual(logged["algo"], "ppo")
+            self.assertEqual(logged["algo_config"]["name"], "ppo-muon")
+            self.assertEqual(logged["algo_config"]["lr"], cfg.algo.lr)
+            tracking = logged["task_config"]["mdp"]["rewards"]["tracking"]["terms"]
+            self.assertEqual(tracking["track_xy_velocity"]["weight"], 2.0)
+            self.assertNotIn('"__type__"', json.dumps(logged))
+            self.assertRegex(logger.name, r"^abc123-SpotLocoFlat-ppo-muon-\d{8}-\d{6}Z$")
+            logger.finish()
+            cfg.logger.name = "custom name"
+            cfg.logger.group = "custom group"
+            custom = _module._make_logger(cfg, run_id="abc124")
+            self.assertEqual(custom.name, "abc124-custom name")
+            self.assertEqual(init.call_args.kwargs["group"], "custom group")
+            custom.finish()
 
 
 if __name__ == "__main__":

@@ -273,7 +273,7 @@ latest** when the preview arrives. Before the first save, attaching requests
 a preview automatically.
 
 The trainer atomically replaces `preview.pt` with the policy and config,
-excluding optimizer state and W&B uploads. Scheduled previews default to off.
+excluding optimizer state. Scheduled previews default to off.
 Requests are available when either interval is positive and require write
 access to the run directory. If both intervals are zero, monitoring is disabled.
 Older trainers and finished runs support playback from existing checkpoints

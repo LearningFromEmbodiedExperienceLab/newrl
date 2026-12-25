@@ -87,7 +87,7 @@ place of the versioned selector. Office is built directly by SpotLocoOffice.
   procedural terrain, reconstructed meshes, contact sensors, and RGB or depth
   cameras. [Simulation and task design](docs/simulation.md)
 - **Training.** PPO, PPO SymAug, GenPO++, and SuperMimic. The built-in trainer
-  supports checkpoints, W&B logging, and multi-GPU training for on-policy
+  supports checkpoints, local Trackio logging, and multi-GPU training for on-policy
   learners. [Training reference](docs/training.md)
 - **Visualization.** Robot follow, free camera controls, Gaussian splats,
   camera images, markers, video recording, and a timeline for rewinding and

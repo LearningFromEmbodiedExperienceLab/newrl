@@ -64,7 +64,7 @@ class TrainingStatus:
 
     def rows(
         self, metrics: Mapping[str, float], *, completed: int, eta: str,
-        size: tuple[int, int] | None, gpu: str | None, wandb_path: str | None,
+        size: tuple[int, int] | None, gpu: str | None, trackio_path: str | None,
     ) -> list[str]:
         frames = int(metrics["env_frames"])
         step = frames // self.worlds
@@ -86,7 +86,7 @@ class TrainingStatus:
             score.append(f"First episode window in {max(0, self.interval - step):,} steps")
         elif not ep.get("train/episodes_in_window"):
             score.append("No completed episodes")
-        footer = [row for row in (gpu, f"wandb  {wandb_path}" if wandb_path else None) if row]
+        footer = [row for row in (gpu, f"trackio  {trackio_path}" if trackio_path else None) if row]
         rewards = [(k.removeprefix("train/reward_episode/"), v)
                    for k, v in ep.items() if k.startswith("train/reward_episode/")]
         counts = Counter(key.partition("/")[2] for key, _ in rewards)

@@ -43,7 +43,7 @@ def main(argv: list[str]) -> None:
         workers_per_host=len(indices),
         backend=None,
         copy_env_vars=torchrunx.DEFAULT_ENV_VARS_FOR_COPY + (
-            "CUDA_VISIBLE_DEVICES", "NEWRL*", "ASSETX*", "WARP*", "WANDB*", "MUJOCO*",
+            "CUDA_VISIBLE_DEVICES", "NEWRL*", "ASSETX*", "WARP*", "TRACKIO*", "MUJOCO*",
             "TORCHRUNX_LOG_DIR",
         ),
     ).run(train, [*overrides, "task.device=cuda:0"])

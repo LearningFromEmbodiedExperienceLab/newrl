@@ -11,7 +11,7 @@ import torch
 
 from newrl.commands.play import PlayConfig, run_playback
 from newrl.commands.ssh_attach import RemoteRun, ssh_target
-from newrl.commands.train import TRAIN_OUTPUT_DIR
+from newrl.utils.checkpoints import run_directory
 from newrl.projects import load_projects
 from newrl.utils.config import ConfigError, main as config_main
 
@@ -20,19 +20,6 @@ from newrl.utils.config import ConfigError, main as config_main
 class AttachConfig(PlayConfig):
     auto_refresh: bool = True
     remote_workspace: str = "~/workspace/newrl"
-
-
-def run_directory(target: str) -> Path:
-    path = Path(target).expanduser()
-    if path.is_dir():
-        return path
-    if re.fullmatch(r"[\w-]+", target):
-        matches = [p for p in TRAIN_OUTPUT_DIR.glob(f"*/checkpoints/{target}") if p.is_dir()]
-        if len(matches) == 1:
-            return matches[0]
-        if matches:
-            raise ConfigError("Ambiguous run ID. Supply the checkpoint directory.")
-    raise ConfigError(f"No checkpoint directory or local run ID found for {target!r}")
 
 
 class TrainingMonitor:

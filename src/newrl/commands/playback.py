@@ -13,7 +13,7 @@ from newrl.tasks.hiking.mdp import HikingMDP
 from newrl.sensors.contact import ContactSensorConfig
 from newrl.visualizations.configs import validate_playback_speed
 from newrl.utils.config import load
-from newrl.utils.wandb import CHECKPOINT_CACHE_DIR, resolve_checkpoint
+from newrl.utils.checkpoints import resolve_checkpoint
 
 
 @dataclass
@@ -43,7 +43,7 @@ def build_playback(
     weights = None
     checkpoint = snapshot
     if cfg.checkpoint is not None:
-        path = resolve_checkpoint(cfg.checkpoint, CHECKPOINT_CACHE_DIR)
+        path = resolve_checkpoint(cfg.checkpoint)
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     if checkpoint is not None:
         saved_config = checkpoint["config"]

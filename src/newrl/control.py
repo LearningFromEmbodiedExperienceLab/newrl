@@ -6,7 +6,7 @@ import torch
 
 from newrl.core.learners import LearnerConfig
 from newrl.utils.config import load
-from newrl.utils.wandb import CHECKPOINT_CACHE_DIR, resolve_checkpoint
+from newrl.utils.checkpoints import resolve_checkpoint
 
 if TYPE_CHECKING:
     from newrl.core.env import StatefulEnvironment
@@ -24,7 +24,7 @@ def load_controller(checkpoint: str, env: "StatefulEnvironment") -> torch.nn.Mod
     observation normalizer no longer tracks statistics. Call ``act`` with
     ``deterministic=True`` to drive it.
     """
-    path = resolve_checkpoint(checkpoint, CHECKPOINT_CACHE_DIR)
+    path = resolve_checkpoint(checkpoint)
     saved = torch.load(path, map_location="cpu", weights_only=True)
     config = saved["config"]
     version = config.get("version")
