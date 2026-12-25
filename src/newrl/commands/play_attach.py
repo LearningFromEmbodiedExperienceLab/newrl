@@ -153,7 +153,11 @@ class TrainingMonitor:
 
 def main(argv: list[str]) -> None:
     load_projects()
-    if any(arg.split(".", 1)[0].split("=", 1)[0] in {"checkpoint", "algo", "task"} for arg in argv[1:]):
+    import newrl.experiments  # Register built-in experiment presets.
+    if any(
+        arg.split(".", 1)[0].split("=", 1)[0] in {"checkpoint", "algo", "task", "+exp", "exp"}
+        for arg in argv[1:]
+    ):
         raise ConfigError("play-attach uses the run's task and algorithm. Use num_envs to change world count.")
     target = ssh_target(argv[0])
 

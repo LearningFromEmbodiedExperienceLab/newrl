@@ -383,4 +383,5 @@ def _train(cfg: TrainConfig) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     load_projects()
+    import newrl.experiments  # Register built-in experiment presets.
     train(argv)

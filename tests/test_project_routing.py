@@ -47,6 +47,7 @@ class ProjectRoutingTests(unittest.TestCase):
                 ["task=SpotLocoOffice", "algo=my_project:ppo", "algo.name=run 1"],
             ),
             ("play", ["num_envs=2", "task=my_project:Office(history=4)"]),
+            ("train", ["+exp=my_project:anymal_ppo"]),
             (
                 "play-timeline",
                 ["task=SpotLocoFlat", "task.robots.robot=my_project:Spot"],
@@ -72,6 +73,7 @@ class ProjectRoutingTests(unittest.TestCase):
                     "algo=ppo",
                     "task.device=cuda:1",
                     "checkpoint=run:12345678",
+                    "+exp=anymal_ppo_tuned",
                 ]
             )
         )

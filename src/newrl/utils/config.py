@@ -18,6 +18,12 @@ so an override can appear before the selection that supplies its field.
 Mapping fields may declare typed item presets using metadata
 ``{"item_preset_group": "group_name"}``.
 
+Select a full command dataclass with ``+exp=name``. Experiment presets live in
+the ``exp`` group and are ``TrainConfig`` instances or factories that return
+one. Playback commands adopt the experiment's ``task`` and ``algo``. CLI
+overrides apply on top of the experiment. Command defaults still apply after
+the experiment and before explicit field overrides.
+
 Values accept strings, numbers, booleans, ``None``, lists, tuples, JSON objects,
 ``Literal`` choices, and ``slice(start, stop, step)``. Quote the entire shell argument when it
 contains parentheses or spaces. Quote individual factory arguments inside
@@ -25,6 +31,7 @@ that shell argument when they contain commas or parentheses.
 
     newrl train task=AnymalLocoFlat algo=ppo task.num_envs=64 config_out=run.json
     newrl play task=AS2WSphereLocoFlat 'task.terrain=reconstructed("maps/west track")'
+    newrl train +exp=anymal_ppo_tuned algo.lr=1e-4
 
 Use ``resolve(Config, argv)`` from Python, or decorate a command with
 ``@main(Config)`` to pass it the resolved dataclass. A decorated command
@@ -240,8 +247,10 @@ def resolve(
 
     Defaults map dotted field paths to Python values. Paths through an absent
     optional config are skipped. Field metadata can declare a preset group.
+    ``+exp=name`` starts from a registered experiment dataclass.
     """
-    assignments = [_split_assignment(token) for token in argv]
+    experiment, tokens = _take_experiment(argv)
+    assignments = [_split_assignment(token) for token in tokens]
     hints = get_type_hints(config_cls)
     fields = dataclasses.fields(config_cls)
     preset_groups = {
@@ -249,46 +258,47 @@ def resolve(
         for field in fields
         if "preset_group" in field.metadata
     }
-    selected: dict[str, Any] = {}
     consumed: set[str] = set()
-    for key, raw in assignments:
-        if "." in key:
-            continue
-        hint = hints.get(key)
-        if key in preset_groups:
-            selected[key] = coerce(cs.get(preset_groups[key], raw), hint)
-            consumed.add(key)
-            continue
-        options = (hint,)
-        if get_origin(hint) in (Union, types.UnionType):
-            options = get_args(hint)
-        candidates = tuple(
-            option for option in options if dataclasses.is_dataclass(option)
-        )
-        if candidates and cs.names(key) and isinstance(parse_literal(raw), str):
-            preset = cs.get(key, raw)
-            if not isinstance(preset, candidates):
-                raise TypeError(f"Preset {key}={raw} is incompatible with {hint}")
+    if experiment is None:
+        selected: dict[str, Any] = {}
+        for key, raw in assignments:
+            if "." in key:
+                continue
+            preset = _top_level_preset(key, raw, hints, preset_groups)
+            if preset is _MISSING:
+                continue
             selected[key] = preset
             consumed.add(key)
-    missing = [
-        field.name
-        for field in fields
-        if field.init
-        and field.default is _MISSING
-        and field.default_factory is _MISSING
-        and field.name not in selected
-    ]
-    if missing:
-        details = []
-        for name in missing:
-            options = cs.names(preset_groups.get(name, name))
-            if options:
-                details.append(f"{name} (choose from {', '.join(options)})")
-            else:
-                details.append(name)
-        raise ValueError(f"Missing config values: {'; '.join(details)}")
-    config = config_cls(**selected)
+        missing = [
+            field.name
+            for field in fields
+            if field.init
+            and field.default is _MISSING
+            and field.default_factory is _MISSING
+            and field.name not in selected
+        ]
+        if missing:
+            details = []
+            for name in missing:
+                options = cs.names(preset_groups.get(name, name))
+                if name in ("task", "algo") or options:
+                    options = [*options, *(f"+exp={item}" for item in cs.names("exp"))]
+                if options:
+                    details.append(f"{name} (choose from {', '.join(options)})")
+                else:
+                    details.append(name)
+            raise ValueError(f"Missing config values: {'; '.join(details)}")
+        config = config_cls(**selected)
+    else:
+        config = _adopt_experiment(config_cls, cs.get("exp", experiment))
+        for key, raw in assignments:
+            if "." in key:
+                continue
+            preset = _top_level_preset(key, raw, hints, preset_groups)
+            if preset is _MISSING:
+                continue
+            config = dataclasses.replace(config, **{key: preset})
+            consumed.add(key)
     for key, raw in sorted(assignments, key=lambda item: item[0].count(".")):
         if key in consumed:
             continue
@@ -311,6 +321,71 @@ def resolve(
             continue
         config = _assign(config, key.split("."), raw)
     return config
+
+
+def _take_experiment(argv: Sequence[str]) -> tuple[str | None, list[str]]:
+    selected = None
+    tokens: list[str] = []
+    for token in argv:
+        if token.startswith("+exp="):
+            name = token.split("=", 1)[1]
+            if not name:
+                raise ValueError("Expected +exp=name")
+            if selected is not None:
+                raise ValueError("Only one +exp= selection is allowed")
+            selected = name
+            continue
+        if token == "+exp" or token.startswith("+exp"):
+            raise ValueError("Expected +exp=name")
+        if token.startswith("exp="):
+            raise ValueError("Use +exp=name to select an experiment preset")
+        tokens.append(token)
+    return selected, tokens
+
+
+def _top_level_preset(
+    key: str, raw: str, hints: Mapping[str, Any], preset_groups: Mapping[str, str]
+) -> Any:
+    hint = hints.get(key)
+    if key in preset_groups:
+        return coerce(cs.get(preset_groups[key], raw), hint)
+    options = (hint,)
+    if get_origin(hint) in (Union, types.UnionType):
+        options = get_args(hint)
+    candidates = tuple(option for option in options if dataclasses.is_dataclass(option))
+    if candidates and cs.names(key) and isinstance(parse_literal(raw), str):
+        preset = cs.get(key, raw)
+        if not isinstance(preset, candidates):
+            raise TypeError(f"Preset {key}={raw} is incompatible with {hint}")
+        return preset
+    return _MISSING
+
+
+def _adopt_experiment(config_cls: type, experiment: Any) -> Any:
+    if not dataclasses.is_dataclass(experiment) or isinstance(experiment, type):
+        raise TypeError(
+            f"Experiment must be a dataclass instance, got {type(experiment).__name__}"
+        )
+    if isinstance(experiment, config_cls):
+        return copy.deepcopy(experiment)
+    fields = {field.name: field for field in dataclasses.fields(config_cls)}
+    task_field = fields.get("task")
+    optional_task = task_field is not None and (
+        task_field.default is not _MISSING or task_field.default_factory is not _MISSING
+    )
+    if (
+        optional_task
+        and "algo" in fields
+        and hasattr(experiment, "task")
+        and hasattr(experiment, "algo")
+    ):
+        return config_cls(
+            task=copy.deepcopy(experiment.task),
+            algo=copy.deepcopy(experiment.algo),
+        )
+    raise TypeError(
+        f"Experiment {type(experiment).__name__} is incompatible with {config_cls.__name__}"
+    )
 
 
 def main(config_cls: type, *, defaults: Mapping[str, Any] | None = None) -> Callable:

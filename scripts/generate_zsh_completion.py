@@ -22,7 +22,8 @@ from typing import Literal, Union, get_args, get_origin, get_type_hints
 def config_completions(schema):
     from newrl.utils.config import cs
 
-    keys, values = {"config_out"}, defaultdict(set)
+    keys, values = {"config_out", "+exp"}, defaultdict(set)
+    values["+exp"].update(cs.names("exp"))
 
     def visit(node, prefix, ancestors):
         cls = node if isinstance(node, type) else type(node)
@@ -80,6 +81,7 @@ def config_completions(schema):
 
 def collect_presets(dest: Path) -> None:
     """Run in the selected environment. Never instantiate a task or robot."""
+    import newrl.experiments  # noqa: F401
     import newrl.tasks.presets  # noqa: F401
     from newrl.projects import load_projects
     from newrl.utils.config import cs
@@ -88,7 +90,7 @@ def collect_presets(dest: Path) -> None:
     load_projects()
     groups = {
         group: [name for name in cs.names(group) if ":" in name]
-        for group in ("task", "algo", "robot")
+        for group in ("task", "algo", "robot", "exp")
     }
     # An unqualified project robot cannot trigger automatic routing on its own.
     groups["local_robots"] = sorted(set(cs.names("robot")) - core_robots - set(groups["robot"]))
@@ -170,6 +172,7 @@ def render(parser: ArgumentParser) -> str:
             for group in ("task", "algo"):
                 if group in keys:
                     values[group].update(presets[group])
+            values["+exp"].update(presets["exp"])
             if "task.robots.robot" in keys:
                 values["task.robots.robot"].update(presets["robot"])
             row("_newrl_keys", path, keys)
@@ -186,6 +189,7 @@ def render(parser: ArgumentParser) -> str:
                     load_commands(child)
 
     load_commands(parser)
+    import newrl.experiments  # Register built-in experiment presets.
     visit(parser, "newrl")
     return "\n".join(lines) + "\n" + Path(__file__).with_name("newrl-completion.zsh").read_text()
 

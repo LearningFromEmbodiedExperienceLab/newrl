@@ -91,6 +91,7 @@ class ProjectTests(unittest.TestCase):
                 "foo_project:register",
             )
             self.assertTrue((root / "src/foo_project/__init__.py").is_file())
+            self.assertTrue((root / "src/foo_project/experiments.py").is_file())
             self.assertFalse((root / "uv.lock").exists())
             self.assertIn("uv.lock", (root / ".gitignore").read_text().splitlines())
             with self.assertRaises(FileExistsError):

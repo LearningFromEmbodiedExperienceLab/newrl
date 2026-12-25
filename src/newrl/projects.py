@@ -30,6 +30,7 @@ def load_projects() -> None:
         raise ValueError("Installed NewRL projects must have distinct entry-point names")
     if projects:
         import newrl.algos
+        import newrl.experiments  # noqa: F401
         import newrl.tasks.presets  # noqa: F401
 
     for project in projects:
@@ -97,7 +98,7 @@ def project_environment(overrides: list[str], project: str | None = None) -> Pat
     required = set()
     for token in overrides:
         key, _, value = token.partition("=")
-        if key in ("task", "algo") or key.startswith("task.robots."):
+        if key in ("task", "algo", "+exp") or key.startswith("task.robots."):
             namespace, separator, _ = value.partition("(")[0].partition(":")
             if separator:
                 required.add(namespace)
@@ -293,10 +294,21 @@ where = ["src"]
         ".venv/\nuv.lock\n__pycache__/\n*.egg-info/\nbuild/\ndist/\n/.cache/\n/outputs_train/\n",
         encoding="utf-8",
     )
+    (package / "experiments.py").write_text(
+        '''"""Experiment presets for this project.
+
+Build ``TrainConfig`` values with dataclass constructors and ``replace()``,
+then register them from ``register()`` in group ``exp``.
+"""
+''',
+        encoding="utf-8",
+    )
     (package / "__init__.py").write_text(
         '''"""Project presets for the NewRL commands."""
 
 from newrl.tasks.locomotion.configs import AnymalLocoFlat
+
+from . import experiments  # noqa: F401
 
 
 def register(store, project):
@@ -324,7 +336,8 @@ uv pip install -e .
 ```
 
 Add task and algorithm presets in `src/{name}/` and register them in
-`register(store, project)`. Use the project name as the preset namespace.
+`register(store, project)`. Put run presets in `src/{name}/experiments.py`
+and register them in group `exp`. Use the project name as the preset namespace.
 Add project dependencies in `pyproject.toml`. Keep this project's environment
 and package sources independent of other projects.
 

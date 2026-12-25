@@ -97,6 +97,7 @@ class TaskFactoryTests(unittest.TestCase):
         self.assertIn("G1LocoFlat", values["task"])
         self.assertIn("task.num_envs", keys)
         self.assertIn("task.mdp", keys)
+        self.assertIn("+exp", keys)
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_g1_history_shapes_and_rollout(self):

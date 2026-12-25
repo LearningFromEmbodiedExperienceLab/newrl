@@ -409,6 +409,116 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(init.call_args.kwargs["group"], "custom group")
             custom.finish()
 
+    def test_experiment_preset_resolves_train_config_and_cli_overrides(self):
+        from dataclasses import replace
+
+        from newrl.algos.ppo import PPOConfig
+        from newrl.tasks.locomotion.configs import AnymalLocoFlat
+        from newrl.utils.config import resolve
+
+        name = "test_anymal_ppo_tuned"
+        if ("exp", name) not in cs:
+            cs.store(
+                name,
+                TrainConfig(
+                    task=AnymalLocoFlat(),
+                    algo=replace(PPOConfig(), lr=3e-4, update_every=48),
+                    iterations=4000,
+                ),
+                group="exp",
+            )
+        stored = cs.get("exp", name)
+        config = resolve(
+            TrainConfig,
+            [f"+exp={name}", "algo.lr=1e-4", "seed=3", "task.solver.iterations=7", "task.solver=steel"],
+        )
+        self.assertEqual(config.task.name, "AnymalLocoFlat")
+        self.assertEqual(config.algo.lr, 1e-4)
+        self.assertEqual(config.algo.update_every, 48)
+        self.assertEqual(config.iterations, 4000)
+        self.assertEqual(config.seed, 3)
+        self.assertEqual(config.task.solver.iterations, 7)
+        self.assertEqual(stored.algo.lr, 3e-4)
+        replaced = resolve(TrainConfig, [f"+exp={name}", "task=SpotLocoFlat"])
+        self.assertEqual(replaced.task.name, "SpotLocoFlat")
+        self.assertEqual(replaced.algo.update_every, 48)
+
+    def test_experiment_factory_and_play_adoption(self):
+        from dataclasses import replace
+
+        from newrl.algos.ppo import PPOConfig
+        from newrl.commands.play import PlayConfig
+        from newrl.tasks.locomotion.configs import AnymalLocoFlat
+        from newrl.utils.config import resolve
+
+        def tuned(*, history: int = 1) -> TrainConfig:
+            return TrainConfig(
+                task=AnymalLocoFlat(history=history),
+                algo=replace(PPOConfig(), lr=2e-4),
+                iterations=3000,
+            )
+
+        name = "test_anymal_history"
+        if ("exp", name) not in cs:
+            cs.store(name, tuned, group="exp", factory=True)
+        train = resolve(TrainConfig, [f"+exp={name}(history=4)"])
+        self.assertEqual(train.task.num_envs, 4096)
+        self.assertEqual(train.algo.lr, 2e-4)
+        play = resolve(PlayConfig, [f"+exp={name}"], defaults={"task.num_envs": 4})
+        self.assertEqual(play.task.name, "AnymalLocoFlat")
+        self.assertEqual(play.algo.lr, 2e-4)
+        self.assertEqual(play.task.num_envs, 4)
+        self.assertEqual(play.viewer.__class__.__name__, "BrowserViewerConfig")
+        overridden = resolve(
+            PlayConfig,
+            [f"+exp={name}", "task.num_envs=16"],
+            defaults={"task.num_envs": 4},
+        )
+        self.assertEqual(overridden.task.num_envs, 16)
+
+    def test_experiment_selection_errors(self):
+        from newrl.commands.play import PlayConfig
+        from newrl.utils.config import resolve
+
+        with self.assertRaisesRegex(ValueError, r"\+exp=name"):
+            resolve(TrainConfig, ["exp=missing"])
+        with self.assertRaisesRegex(ValueError, "Only one"):
+            resolve(TrainConfig, ["+exp=one", "+exp=two"])
+        with self.assertRaises(KeyError) as caught:
+            resolve(TrainConfig, ["+exp=NoSuchExperiment"])
+        self.assertIn("Unknown exp config", str(caught.exception))
+        name = "test_play_only_exp"
+        if ("exp", name) not in cs:
+            cs.store(name, PlayConfig(), group="exp")
+        with self.assertRaisesRegex(TypeError, "incompatible with TrainConfig"):
+            resolve(TrainConfig, [f"+exp={name}"])
+
+    def test_main_saves_resolved_experiment(self):
+        from dataclasses import replace
+
+        from newrl.algos.ppo import PPOConfig
+        from newrl.tasks.locomotion.configs import AnymalLocoFlat
+
+        name = "test_saved_experiment"
+        if ("exp", name) not in cs:
+            cs.store(
+                name,
+                TrainConfig(task=AnymalLocoFlat(), algo=replace(PPOConfig(), lr=3e-4)),
+                group="exp",
+            )
+
+        @main(TrainConfig)
+        def entry(cfg: TrainConfig):
+            return cfg
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            cfg = entry([f"+exp={name}", f"config_out={path}"])
+            saved = load_config(path)
+        self.assertEqual(cfg.algo.lr, 3e-4)
+        self.assertEqual(saved.algo.lr, 3e-4)
+        self.assertEqual(saved.task.name, "AnymalLocoFlat")
+
 
 if __name__ == "__main__":
     unittest.main()
