@@ -197,6 +197,7 @@ class ReplayBuffer:
         self._evicted = torch.zeros((), dtype=torch.int64, device=device)
         self.ptr = self.filled = 0
         self.checkpoint_rows: list[tuple[TensorDict, TensorDict]] = []
+        self._checkpoint_table: tuple[TensorDict, TensorDict] | None = None
 
     def build(self, transition: TensorDict) -> None:
         """Allocate storage for one real transition's schema.
@@ -312,6 +313,7 @@ class ReplayBuffer:
             raise ValueError("Checkpoint batch must match replay worlds")
         if len(self.checkpoint_rows) >= self.capacity:
             self.checkpoint_rows.pop(0)
+        self._checkpoint_table = None
         self.checkpoint_rows.append((sim_state.detach().to("cpu"), mdp_state.detach().to("cpu")))
 
     def sample_checkpoints(self, count: int, device: torch.device | str) -> tuple[TensorDict, TensorDict]:
@@ -320,13 +322,14 @@ class ReplayBuffer:
             raise ValueError("This replay does not contain complete checkpoints")
         if count < 1:
             raise ValueError("Checkpoint sample count must be positive")
-        sims, mdps = [], []
-        for _ in range(count):
-            step = int(torch.randint(self.filled, ()).item())
-            world = int(torch.randint(self.num_envs, ()).item())
-            sims.append(self.checkpoint_rows[step][0][world])
-            mdps.append(self.checkpoint_rows[step][1][world])
-        return TensorDict.stack(sims, 0).to(device), TensorDict.stack(mdps, 0).to(device)
+        # Materialize only when prior resets are requested. Index both state
+        # tables with the same draw to keep each simulation and MDP pair intact.
+        if self._checkpoint_table is None:
+            sim, mdp = zip(*self.checkpoint_rows, strict=True)
+            self._checkpoint_table = (torch.stack(sim).flatten(0, 1), torch.stack(mdp).flatten(0, 1))
+        sims, mdps = self._checkpoint_table
+        rows = torch.randint(len(sims), (count,))
+        return sims[rows].to(device), mdps[rows].to(device)
 
     def save(self, path: str | Path) -> dict:
         """Write the stored transitions as a rollout archive.
@@ -434,6 +437,7 @@ class ReplayBuffer:
             self.frame_ids[group] = self.frame_ids[group][:, indices].contiguous()
             self._epoch[group] = self._epoch[group][indices].contiguous()
         if self.checkpoint_rows:
+            self._checkpoint_table = None
             selected = indices.cpu().tolist()
             self.checkpoint_rows = [
                 (sim[selected], mdp[selected]) for sim, mdp in self.checkpoint_rows
@@ -656,6 +660,29 @@ def _relabel(
         del batch["hindsight"]
     attempt = torch.rand(complete.shape, device=complete.device) < ratio
     return her.relabel(batch, memory, obs, complete, attempt)
+
+
+def replay_value_means(
+    value: torch.Tensor, batch_size: int, prior_ratio: float, rows: torch.Tensor | None = None,
+) -> dict[str, torch.Tensor]:
+    """Average task Q over critics and valid positions, separately for each replay source.
+
+    The sampler rounds the prior count before pairing reflected rows. Values
+    have shape [B, critics] or [B, horizon, critics] with matching row weights.
+    """
+    prior_count = int(batch_size * prior_ratio) * (value.shape[0] // batch_size)
+    split = value.shape[0] - prior_count
+    metrics = {}
+    for name, start, stop in (("critic/value_mean", 0, split),
+                              ("critic/prior_value_mean", split, value.shape[0])):
+        if start < stop:
+            part = value[start:stop]
+            if rows is None:
+                metrics[name] = part.mean()
+            else:
+                weights = rows[start:stop]
+                metrics[name] = (part * weights).sum() / weights.sum().clamp_min(1)
+    return metrics
 
 
 def sample_replay_batches(

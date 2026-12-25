@@ -130,7 +130,29 @@ def collect_rollout(
 
 
 class EpisodeStats:
-    """Accumulate compact episode metrics on the device across collection calls."""
+    """Accumulate compact episode metrics on the device across collection calls.
+
+    With ``split_origins`` (off by default), completed episodes are also
+    reported separately by reset origin under
+    ``train/episode_native/{episodes,length,return,success}`` and
+    ``train/episode_prior/{episodes,length,return,success}`` (``success``
+    only when a ``success`` metric exists), alongside the pooled totals.
+
+    Motivation: a learner that resets some finished worlds from archived
+    prior-data checkpoints (SAC's ``prior_reset_probability``) starts those
+    episodes mid-trajectory, so their length, return, and success are not
+    comparable to fresh (``native``) resets and would distort the pooled
+    averages. Splitting keeps both populations visible without changing
+    collection or training.
+
+    Usage: enable it only when such prior resets are in use — SAC does so
+    automatically when ``prior_data`` is set and
+    ``prior_reset_probability > 0``; other learners leave it off. The reset
+    path must call :meth:`mark_prior` with the worlds it restored from prior
+    checkpoints; the tag then sticks to each world until its next episode
+    ends (or :meth:`reset` discards it) and is cleared on completion. When
+    disabled, no per-world tag is allocated and ``mark_prior`` is a no-op.
+    """
 
     def __init__(self, interval: int = 500, *, split_origins: bool = False) -> None:
         if type(interval) is not int or interval < 1:

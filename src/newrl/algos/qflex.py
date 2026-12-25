@@ -49,7 +49,7 @@ from newrl.algos.common.policy_evaluation import (
 )
 from newrl.core.learners import CollectionStats
 from newrl.algos.rollout import EpisodeStats, collect_rollout
-from newrl.algos.common.replay import ReplayBuffer, ReplaySymmetry, compact_observations, sample_replay_mix
+from newrl.algos.common.replay import ReplayBuffer, ReplaySymmetry, compact_observations, replay_value_means, sample_replay_mix
 from newrl.algos.common.support import ValueSupport
 from newrl.utils.config import cs
 from newrl.utils.distributed import average_gradients
@@ -672,7 +672,7 @@ class Qflex(nn.Module):
             value_terminated = (value * terminated).sum() / terminated.sum().clamp_min(1)
         metrics = {
             "critic/loss": loss_q.detach(),
-            "critic/value_mean": value.mean(),
+            **replay_value_means(value, cfg.batch_size, cfg.prior_data_ratio if self.prior is not None else 0.),
             "critic/value_terminated": value_terminated,
             "critic/entropy_value_mean": entropy_value.mean(),
             "critic/grad_norm": critic_grad,

@@ -9,7 +9,7 @@ from newrl.collision import MujocoCollisionConfig
 from newrl.core.configs import EnvironmentConfig
 from newrl.core.mdp import History, ObservationGroup, RewardGroup
 from newrl.mdp.actions import JointPosition
-from newrl.mdp.episode_ends import Timeout
+from newrl.mdp.episode_ends import HeightTermination, TiltTermination, Timeout
 from newrl.mdp.observations import BodyAngularVelocity, BodyHeight, BodyLinearVelocity, ContactObservation, ProjectedGravity, previous_action
 from newrl.mdp.observations import JointPosition as JointPositionObservation
 from newrl.mdp.observations import JointVelocity as JointVelocityObservation
@@ -105,6 +105,21 @@ def G1JumpTurn(*, history: int = 1) -> EnvironmentConfig:
     return cfg
 
 
+def G1JumpTurnFull(*, history: int = 1) -> EnvironmentConfig:
+    """Sample positive accumulated rotation through one complete revolution."""
+    # At 50 Hz the last 100 steps require two seconds of stable recovery.
+    goal = ManeuverGoal(horizon=193, stable_steps=100, rotation_axis=(0., 0., 1.),
+                        rotation=pi, touchdown_heading=True)
+    cfg = _g1_task('G1JumpTurnFull', goal, history)
+    cfg.output_mdp_fields = ('maneuver_touchdown_rotation',)
+    cfg.mdp.terminations.update({
+        "fall_height": HeightTermination(BodyHeight("robot", cfg.mdp.root_body), min_height=.4),
+        "fall_tilt": TiltTermination("robot", cfg.mdp.root_body),
+    })
+    cfg.mdp.rotation_range = (0., 2 * pi)
+    return cfg
+
+
 def G1JumpTurn90(*, history: int = 1) -> EnvironmentConfig:
     return _g1_task('G1JumpTurn90', ManeuverGoal(horizon=93, rotation_axis=(0., 0., 1.), rotation=pi / 2), history)
 
@@ -143,7 +158,7 @@ def _decomposed(factory, suffix, *, history=1, discount=0.99):
 
 
 MANEUVER_TASKS = {}
-for task in (AS2Maneuver, AS2ForwardJump, AS2Backflip, G1Maneuver, G1JumpTurn, G1JumpTurn90, G1JumpTurn270,
+for task in (AS2Maneuver, AS2ForwardJump, AS2Backflip, G1Maneuver, G1JumpTurn, G1JumpTurnFull, G1JumpTurn90, G1JumpTurn270,
              G1FrontFlip, G1RightFlip):
     MANEUVER_TASKS[task.__name__] = task
     for suffix in ('Sparse', 'Shaped'):

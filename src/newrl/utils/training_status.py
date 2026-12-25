@@ -37,7 +37,7 @@ def _section(title: str, entries: list[tuple[str, str]], width: int, height: int
 _PRIORITY = (
     "actor/policy_loss", "actor/loss", "critic/value_loss", "critic/loss", "critic/td_loss",
     "actor/approx_kl", "critic/explained_var", "actor/entropy", "actor/alpha", "actor/lr",
-    "actor/grad_norm", "critic/grad_norm", "critic/value_mean", "critic/support_clip",
+    "actor/grad_norm", "critic/grad_norm", "critic/value_mean", "critic/prior_value_mean", "critic/support_clip",
 )
 
 

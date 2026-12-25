@@ -25,7 +25,7 @@ from newrl.core.hindsight import Hindsight
 from newrl.core.learners import CollectionStats
 from newrl.algos.rollout import EpisodeStats, collect_rollout
 from newrl.algos.common.replay import (
-    ReplayBuffer, ReplaySymmetry, compact_observations, make_hindsight, sample_replay_batches,
+    ReplayBuffer, ReplaySymmetry, compact_observations, make_hindsight, replay_value_means, sample_replay_batches,
 )
 from newrl.algos.common.support import ValueSupport
 from newrl.utils.config import cs
@@ -501,7 +501,11 @@ class SAC(nn.Module):
             ("next", "observation"), ("next", "reward"), ("next", "terminated"), ("next", "done"),
         )
         if self.hindsight is not None and self.hindsight.fields:
-            row["hindsight"] = transition["next", "mdp_state"].select(*self.hindsight.fields)
+            memory = transition["next", "mdp_state"].select(*self.hindsight.fields)
+            if self.episode_stats.split_origins:
+                prior = self.episode_stats.prior
+                memory["prior_reset"] = prior if prior is not None else torch.zeros_like(transition["next", "done"])
+            row["hindsight"] = memory
         if self.replay.storage is None:
             self.replay.build(row)
         self.replay.add(row)
@@ -651,7 +655,7 @@ class SAC(nn.Module):
             value_terminated = (value * terminated).sum() / terminated.sum().clamp_min(1)
         metrics = {
             "critic/loss": loss_q.detach(),
-            "critic/value_mean": value.mean(),
+            **replay_value_means(value, cfg.batch_size, cfg.prior_data_ratio if self.prior is not None else 0.),
             "critic/value_terminated": value_terminated,
             "critic/entropy_value_mean": entropy_value.mean(),
             "critic/grad_norm": critic_grad,

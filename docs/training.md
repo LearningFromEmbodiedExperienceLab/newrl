@@ -335,7 +335,16 @@ accumulates the bootstrapped bonus `-alpha * log pi * entropy_scale`. The actor
 and Qflex's action ascent maximize the soft value: every task head converted to
 one unit (`Q * D * (1 - gamma)`, optionally normalized; see below), so each
 reward group keeps its true weight, plus the entropy head.
-`critic/value_mean`, `critic/value_terminated`, prior advantages, `nstep_bias`
+For SAC, Qflex, LQL and HQL, `critic/value_mean` averages the predicted task
+Q of recorded online actions. `critic/prior_value_mean` does the same for
+demonstrations, including partial trajectories. Online transitions collected
+after a prior reset still count as online. Both means average over critics
+and valid positions, and each appears only when its source is sampled.
+The difference between these means includes differences in visited states.
+`prior/online_advantage` compares policy actions on prior states with
+recorded returns and requires complete returns.
+
+Both means, `critic/value_terminated`, prior advantages, `nstep_bias`
 and the `explore/*` gains cover task heads only. The entropy head is logged as
 `critic/entropy_value_mean` in the critic's own units; the bonus is not a
 reward, so no reward scale applies. Replay stores raw rewards. The critic

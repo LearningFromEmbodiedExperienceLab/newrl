@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 from tensordict import TensorDict
 
+from newrl.algos.common.policy_evaluation import n_step_return
 from newrl.algos.common.replay import (
     ARCHIVE_VERSION, CompactField, ReplayBuffer, compact_observations, rollout_row,
     sample_replay_mix,
@@ -69,6 +70,7 @@ class CompactReplayTest(unittest.TestCase):
             sim, mdp = restored.sample_checkpoints(5, "cpu")
             self.assertEqual(sim.batch_size, torch.Size([5]))
             self.assertEqual(mdp.batch_size, torch.Size([5]))
+            torch.testing.assert_close(sim["joint_q"], mdp["episode_step"].expand(-1, 4))
 
     def fill(self, capacity: int, *, margin: int = 2, ends: tuple[int, ...] = ()) -> ReplayBuffer:
         replay = ReplayBuffer(
@@ -96,6 +98,22 @@ class CompactReplayTest(unittest.TestCase):
             capture = torch.where(done, capture + (step + 1) // INTERVAL + 1, capture)
             step = torch.where(done, torch.zeros_like(step), step + 1)
         return replay
+
+    def test_unfinished_prior_bootstraps_at_recording_boundary(self):
+        replay = ReplayBuffer(1, self.worlds, "cpu")
+        row = transition(torch.zeros(self.worlds, dtype=torch.long),
+                         torch.zeros(self.worlds, dtype=torch.bool), self.frames)
+        replay.build(row)
+        replay.add(row)
+        replay.compute_return(.99, lambda r: r["task"])
+        self.assertFalse(replay.storage["return_complete"].any())
+        batch, _, _ = replay.sample_windows(8, 3, allow_partial=True)
+        after = batch["next"]
+        _, discount, index = n_step_return(after["reward", "task"], after["terminated"],
+                                           after["done"], batch["valid"], gamma=.99)
+        self.assertFalse(index.any())
+        torch.testing.assert_close(discount, torch.full_like(discount, .99))
+        self.assertTrue((after["observation", "proprio"][:, 0, 0] == 1).all())
 
     def test_window_coordinates_after_wraparound(self) -> None:
         replay = self.fill(13)

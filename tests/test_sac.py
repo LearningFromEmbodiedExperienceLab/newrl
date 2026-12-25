@@ -22,7 +22,7 @@ from newrl.algos.common.modules import hold_out_net, std_ceiling_penalty
 from newrl.algos.common.optimizer import MuonAdamW
 from newrl.tasks.locomotion.configs import AS2WLocoFlat
 from newrl.core.env import StatefulEnvironment
-from newrl.algos.common.replay import ARCHIVE_VERSION, ReplayBuffer, ReplaySymmetry, sample_replay_mix
+from newrl.algos.common.replay import ARCHIVE_VERSION, ReplayBuffer, ReplaySymmetry, replay_value_means, sample_replay_mix
 from newrl.utils.symmetry import SymmetryTransform
 
 
@@ -230,6 +230,16 @@ class SACCriticTests(unittest.TestCase):
             torch.testing.assert_close(mixed["observation", "obs"][::2], -mixed["observation", "obs"][1::2])
             self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in learner.train_op().values()))
 
+    def test_window_value_means_by_source(self):
+        # Three windows, one prior, then each paired with its reflection.
+        value = torch.tensor([[[1., 3.], [3., 5.]], [[9., 9.], [100., 100.]],
+                              [[12., 14.], [200., 200.]]]).repeat_interleave(2, 0)
+        rows = (value < 100).float()
+        metrics = replay_value_means(value, 3, .5, rows)
+        self.assertEqual(metrics["critic/value_mean"].item(), 5.)
+        self.assertEqual(metrics["critic/prior_value_mean"].item(), 13.)
+        self.assertEqual(set(replay_value_means(value, 3, 1., rows)), {"critic/prior_value_mean"})
+
     def test_critic_value_terminated_uses_first_step_mask(self):
         cfg = SACConfig(critic="scalar", actor_hidden=(8,), critic_hidden=(8,),
                         policy_obs_keys=("obs",), critic_obs_keys=("obs",),
@@ -258,9 +268,17 @@ class SACCriticTests(unittest.TestCase):
             expected_terminated = value[terminated[:, 0, 0]].mean()
         metrics = learner._update_critic_batch(batch)
         torch.testing.assert_close(metrics["critic/value_mean"], value.mean())
+        self.assertNotIn("critic/prior_value_mean", metrics)
         torch.testing.assert_close(metrics["critic/entropy_value_mean"], entropy_value.mean())
         torch.testing.assert_close(metrics["critic/value_terminated"], expected_terminated)
         self.assertFalse(torch.allclose(metrics["critic/value_terminated"], metrics["critic/value_mean"]))
+        learner.prior = ReplayBuffer(1, 1, "cpu")
+        with torch.no_grad():
+            values = learner.critic.values(learner.critic(obs0, batch["action"][:, 0]), None)
+            value = (values[..., :-1] * learner._reward_divisor() * (1 - cfg.gamma)).sum(-1)
+        metrics = learner._update_critic_batch(batch)
+        torch.testing.assert_close(metrics["critic/value_mean"], value[:3].mean())
+        torch.testing.assert_close(metrics["critic/prior_value_mean"], value[3:].mean())
 
     def test_log_proportional_entropy_strategy(self):
         for alpha_init, expected_sign in ((1e-3, -1.), (1e-3, 1.)):
