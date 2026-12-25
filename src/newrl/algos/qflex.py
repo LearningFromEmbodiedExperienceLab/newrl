@@ -49,6 +49,7 @@ from newrl.algos.common.policy_evaluation import (
 )
 from newrl.core.learners import CollectionStats
 from newrl.algos.rollout import EpisodeStats, collect_rollout
+from newrl.algos.common.prior import load_prior
 from newrl.algos.common.replay import ReplayBuffer, ReplaySymmetry, compact_observations, replay_value_means, sample_replay_mix
 from newrl.algos.common.support import ValueSupport
 from newrl.utils.config import cs
@@ -471,7 +472,7 @@ class Qflex(nn.Module):
             )
             if self.cfg.prior_data is not None:
                 # The archive carries its own layout, compact fields included.
-                self.prior = ReplayBuffer.from_rollout(self.cfg.prior_data)
+                self.prior = load_prior(self.cfg.prior_data, env)
                 data = self.prior.storage
                 if data["action"].shape[-1] != self.action_dim:
                     raise ValueError("Prior action dimensions do not match the environment")

@@ -10,7 +10,8 @@ from typing import override
 import torch
 from tensordict import TensorDict
 
-from newrl.algos.common.replay import ARCHIVE_VERSION
+from newrl.algos.common.prior import record_reward_fields
+from newrl.algos.common.replay import ARCHIVE_VERSION, rollout_row
 from newrl.algos.qflex import Qflex, QflexConfig
 from tests.helpers import assert_capture_matches_eager
 from newrl.algos.sac import SAC, SACConfig
@@ -314,7 +315,15 @@ class QflexEnvironmentTests(unittest.TestCase):
         env = StatefulEnvironment(replace(AS2WLocoFlat(), num_envs=2, substeps=3, graph_capture=True))
         agent = cfg.build(env)
         carry, stats = agent.warmup(env, env.reset())
-        batch = agent.replay.storage[:agent.replay.filled].transpose(0, 1)
+        record_reward_fields(env)
+        rows = []
+        for _ in range(cfg.warmup_steps):
+            memory = env.mdp_state
+            decision = agent.act(carry.clone())
+            successor = env.step_(decision)["next"]
+            rows.append(rollout_row(carry, decision, successor, mdp_state=memory).clone())
+            carry = successor.select(*carry.keys())
+        batch = torch.stack(rows, 1)
         metrics = agent.train_op()
         self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in metrics.values()))
         self.assertTrue({"actor/entropy", "critic/value_mean", "reward/scale", "flow/loss",
@@ -326,6 +335,7 @@ class QflexEnvironmentTests(unittest.TestCase):
             torch.save({"version": ARCHIVE_VERSION, "transitions": batch.to_dict()}, path)
             mixed = replace(cfg, prior_data=str(path)).build(env)
             carry, _ = mixed.warmup(env, carry)
+            torch.testing.assert_close(mixed.prior.storage["next", "reward"], batch["next", "reward"].transpose(0, 1))
             metrics = mixed.train_op()
             self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in metrics.values()))
             self.assertIn("prior/online_advantage", metrics)

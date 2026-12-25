@@ -142,16 +142,39 @@ class MDP:
             tuple(undeclared),
         )
 
-    @property
-    def physical_fields(self) -> frozenset[tuple[str, str]] | None:
-        """Fields required by bound terms. None means an undeclared term needs a full snapshot."""
+    def _union_physical_fields(self, terms) -> frozenset[tuple[str, str]] | None:
+        """Union declared ``physical_fields``. None means an undeclared term needs a full snapshot."""
         fields = set()
-        for _, term in self._physical_terms():
+        for term in terms:
             required = getattr(term, "physical_fields", None)
             if required is None:
                 return None
             fields.update(required)
         return frozenset(fields)
+
+    @property
+    def physical_fields(self) -> frozenset[tuple[str, str]] | None:
+        """Fields required by bound terms. None means an undeclared term needs a full snapshot."""
+        return self._union_physical_fields(term for _, term in self._physical_terms())
+
+    @property
+    def observation_fields(self) -> frozenset[tuple[str, str]] | None:
+        """Physical fields read by observation terms. None if any term is undeclared."""
+        return self._union_physical_fields(
+            term for group in self.observations.values() for _, term in group.terms
+        )
+
+    @property
+    def reward_fields(self) -> frozenset[tuple[str, str]] | None:
+        """Physical fields read by reward terms. None if any term is undeclared."""
+        return self._union_physical_fields(
+            term for group in self.rewards.values() for _, term in group.terms
+        )
+
+    @property
+    def termination_fields(self) -> frozenset[tuple[str, str]] | None:
+        """Physical fields read by termination and truncation terms. None if any term is undeclared."""
+        return self._union_physical_fields((*self.terminations.values(), *self.truncations.values()))
 
     def playback_settings(self) -> dict[str, PlaybackChoice]:
         """Expose independent choices for interactive playback only."""

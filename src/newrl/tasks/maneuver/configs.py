@@ -13,6 +13,7 @@ from newrl.mdp.episode_ends import HeightTermination, TiltTermination, Timeout
 from newrl.mdp.observations import BodyAngularVelocity, BodyHeight, BodyLinearVelocity, ContactObservation, ProjectedGravity, previous_action
 from newrl.mdp.observations import JointPosition as JointPositionObservation
 from newrl.mdp.observations import JointVelocity as JointVelocityObservation
+from newrl.mdp.rewards import ActionRate, JointAcc2, JointEnergy1, JointVel2, Survival
 from newrl.sensors import ContactSensorConfig
 from newrl.solver_adapters import MujocoSimConfig
 from newrl.tasks.maneuver.mdp import ManeuverComponent, ManeuverGoal, ManeuverMDP, ManeuverObservation, ManeuverReward
@@ -39,7 +40,21 @@ def _maneuver_task(name, *, robot, root, feet, scale, goal, history):
                                             'feet_loaded': ContactObservation('feet_ground')}),
             'command': ObservationGroup({'maneuver': ManeuverObservation(goal, body=root)}),
         },
-        rewards={'task': RewardGroup({'success': ManeuverReward(goal, body=root)})},
+        rewards={
+            'task': RewardGroup({'success': ManeuverReward(goal, body=root)}),
+            # Small penalties at the locomotion weights, minus the body
+            # velocity terms a jump or flip must violate. Survival is far
+            # below locomotion's 1.0: success pays 10 once per episode, so a
+            # large per-step bonus would swamp it, while 0.01 still makes a
+            # fall termination cost the remaining survival stream.
+            'regularization': RewardGroup({
+                'action_rate': ActionRate(weight=0.01),
+                'joint_energy1': JointEnergy1(weight=0.0002),
+                'joint_vel2': JointVel2(weight=2.0e-4),
+                'joint_acc2': JointAcc2(weight=1.0e-7),
+                'survival': Survival(weight=0.01),
+            }),
+        },
         metrics={'success': ManeuverReward(replace(goal, success_reward=1.), body=root)},
         terminations={'horizon': Timeout(goal.horizon)},
     )
@@ -98,8 +113,19 @@ def G1Maneuver(*, history: int = 1, goal: ManeuverGoal | None = None) -> Environ
     return _g1_task('G1Maneuver', goal or ManeuverGoal(horizon=92), history)
 
 
+def _g1_jump_turn(name: str, goal: ManeuverGoal, history: int) -> EnvironmentConfig:
+    # Horizon 193 is the prior length plus one second (50 steps at 50 Hz) of
+    # recovery. Fallen worlds end early instead of idling until the horizon.
+    cfg = _g1_task(name, goal, history)
+    cfg.mdp.terminations.update({
+        "fall_height": HeightTermination(BodyHeight("robot", cfg.mdp.root_body), min_height=.4),
+        "fall_tilt": TiltTermination("robot", cfg.mdp.root_body),
+    })
+    return cfg
+
+
 def G1JumpTurn(*, history: int = 1) -> EnvironmentConfig:
-    cfg = _g1_task('G1JumpTurn', ManeuverGoal(horizon=93, rotation_axis=(0., 0., 1.), rotation=pi), history)
+    cfg = _g1_jump_turn('G1JumpTurn', ManeuverGoal(horizon=193, rotation_axis=(0., 0., 1.), rotation=pi), history)
     cfg.mdp.rotation_range = (pi / 2, pi)
     cfg.output_mdp_fields = ('maneuver_touchdown_rotation',)
     return cfg
@@ -110,22 +136,18 @@ def G1JumpTurnFull(*, history: int = 1) -> EnvironmentConfig:
     # At 50 Hz the last 100 steps require two seconds of stable recovery.
     goal = ManeuverGoal(horizon=193, stable_steps=100, rotation_axis=(0., 0., 1.),
                         rotation=pi, touchdown_heading=True)
-    cfg = _g1_task('G1JumpTurnFull', goal, history)
+    cfg = _g1_jump_turn('G1JumpTurnFull', goal, history)
     cfg.output_mdp_fields = ('maneuver_touchdown_rotation',)
-    cfg.mdp.terminations.update({
-        "fall_height": HeightTermination(BodyHeight("robot", cfg.mdp.root_body), min_height=.4),
-        "fall_tilt": TiltTermination("robot", cfg.mdp.root_body),
-    })
     cfg.mdp.rotation_range = (0., 2 * pi)
     return cfg
 
 
 def G1JumpTurn90(*, history: int = 1) -> EnvironmentConfig:
-    return _g1_task('G1JumpTurn90', ManeuverGoal(horizon=93, rotation_axis=(0., 0., 1.), rotation=pi / 2), history)
+    return _g1_jump_turn('G1JumpTurn90', ManeuverGoal(horizon=193, rotation_axis=(0., 0., 1.), rotation=pi / 2), history)
 
 
 def G1JumpTurn270(*, history: int = 1) -> EnvironmentConfig:
-    return _g1_task('G1JumpTurn270', ManeuverGoal(horizon=93, rotation_axis=(0., 0., 1.), rotation=3 * pi / 2), history)
+    return _g1_jump_turn('G1JumpTurn270', ManeuverGoal(horizon=193, rotation_axis=(0., 0., 1.), rotation=3 * pi / 2), history)
 
 
 def G1FrontFlip(*, history: int = 1) -> EnvironmentConfig:

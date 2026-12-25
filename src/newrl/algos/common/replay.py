@@ -27,21 +27,22 @@ ARCHIVE_VERSION = 3
 
 
 def rollout_row(
-    carry: TensorDict, decision: TensorDict, successor: TensorDict
+    carry: TensorDict, decision: TensorDict, successor: TensorDict, *, mdp_state: TensorDict | None = None,
 ) -> TensorDict:
     """One real transition in the rollout archive's schema.
 
     ``carry`` is the decision-time output, ``decision`` what the policy
     produced from it, and ``successor`` the ``next`` entry the step returned.
     Collection scripts share this so an archive's schema is defined once,
-    beside the code that validates and loads it.
+    beside the code that validates and loads it. Supply decision-time memory
+    unless it is already stored in the reset checkpoints.
     """
     return TensorDict({
         "observation": carry["observation"],
-        "mdp_state": carry["mdp_state"].select("episode_step"),
+        "mdp_state": carry["mdp_state"].select("episode_step") if mdp_state is None else mdp_state,
         "action": decision["action"],
         "next": successor.select(
-            "observation", "reward", "terminated", "truncated", "done"
+            "observation", "reward", "terminated", "truncated", "done", "physical_state", strict=False,
         ),
     }, batch_size=carry.batch_size)
 

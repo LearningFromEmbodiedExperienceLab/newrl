@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import torch
 
+from newrl.algos.common.prior import record_reward_fields
 from newrl.algos.common.replay import ReplayBuffer, compact_observations, rollout_row
 from newrl.algos.rollout import learner_reset
 from newrl.commands.playback import PlaybackConfig, build_playback
@@ -28,13 +29,17 @@ def rollout(cfg: RolloutConfig) -> None:
     if policy is None or cfg.checkpoint is None:
         raise ValueError("Prior collection requires a trained policy checkpoint")
 
+    record_reward_fields(env)
     carry = learner_reset(policy, env.reset())
     replay = None
     with torch.no_grad():
         for _ in range(cfg.steps):
             decision = policy.act(carry.clone(), deterministic=cfg.deterministic)
+            memory = env.mdp_state
+            if "command" in decision:
+                memory = env._write_command(decision["command"], memory)
             successor = env.step_(decision)["next"]
-            row = rollout_row(carry, decision, successor)
+            row = rollout_row(carry, decision, successor, mdp_state=memory)
             if replay is None:
                 replay = ReplayBuffer(
                     cfg.steps, env.num_envs, "cpu", compact=compact_observations(env)
