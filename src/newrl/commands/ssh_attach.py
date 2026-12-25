@@ -25,7 +25,8 @@ def serve():
     target = args["target"]
     if re.fullmatch(r"[\w-]+", target):
         root = Path(args["workspace"]).expanduser() / "outputs_train"
-        matches = [p for p in root.glob("*/checkpoints/" + target) if p.is_dir()]
+        matches = [p for p in root.glob("*/checkpoints/*")
+                   if p.is_dir() and (p.name == target or p.name.endswith("-" + target))]
         if len(matches) != 1:
             raise ValueError(f"Found {len(matches)} runs named {target} under {root}. Supply a full directory.")
         directory = matches[0]

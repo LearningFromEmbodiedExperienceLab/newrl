@@ -115,6 +115,19 @@ class MonitorTests(unittest.TestCase):
             finally:
                 remote.close()
 
+    def test_remote_timestamped_run_lookup(self):
+        from newrl.commands.ssh_attach import _HELPER
+        import json
+
+        directory = self.directory / "outputs_train/task/checkpoints/20261226-102030Z-12345678"
+        directory.mkdir(parents=True)
+        proc = subprocess.run(
+            [sys.executable, "-c", _HELPER],
+            input=json.dumps({"target": "12345678", "workspace": str(self.directory)}) + "\n",
+            text=True, capture_output=True, check=True,
+        )
+        self.assertEqual(json.loads(proc.stdout)["run"], directory.name)
+
     def test_run_id_resolution(self):
         with patch("newrl.utils.checkpoints.TRAIN_OUTPUT_DIR", self.directory):
             path = self.directory / "a/checkpoints/12345678"

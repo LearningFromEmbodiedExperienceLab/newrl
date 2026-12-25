@@ -249,12 +249,12 @@ refresh a single preview every 25 iterations, use
 newrl train task=AnymalLocoFlat algo=ppo checkpoint_interval=500 preview_interval=25
 ```
 
-Use the run ID from the same working directory or pass the run directory
-directly. Replace the example ID with your own.
+Use the short run ID or timestamped directory name from any working directory,
+or pass the run directory directly. Replace the example ID with your own.
 
 ```sh
 newrl play-attach c674cbfe
-CUDA_VISIBLE_DEVICES=1 newrl play-attach outputs_train/AnymalLocoFlat/checkpoints/c674cbfe num_envs=8 auto_refresh=false
+CUDA_VISIBLE_DEVICES=1 newrl play-attach ~/workspace/newrl/outputs_train/AnymalLocoFlat/checkpoints/20261226-102030Z-c674cbfe num_envs=8 auto_refresh=false
 ```
 
 The playback process needs access to the run directory and the task and

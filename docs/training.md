@@ -141,7 +141,9 @@ detailed stage timing and memory samples as individual scalar series under
 `profile/` and `memory/`.
 
 The trainer saves a local checkpoint every 250 completed updates under
-`outputs_train/<task>/checkpoints/<run-id>/`. Set `checkpoint_interval=<updates>`
+`<newrl-root>/outputs_train/<task>/checkpoints/<UTC-start>-<run-id>/`, regardless
+of the working directory. The UTC timestamp uses `YYYYMMDD-HHMMSSZ`, so run
+folders sort by start time. Set `checkpoint_interval=<updates>`
 to change the cadence or `checkpoint_interval=0` to disable saves.
 
 ### NaN guard
@@ -617,7 +619,7 @@ three iterations after the first two warmup iterations. Set
 buffer inventories, PyTorch rollout and update peaks, and total GPU memory
 at phase boundaries. Total GPU readings include other processes on the device.
 When sampling ends, training writes a chart to
-`outputs_train/<task>/profiles/<run-id>/gpu_memory.svg`.
+`<newrl-root>/outputs_train/<task>/profiles/<UTC-start>-<run-id>/gpu_memory.svg`.
 
 Use `ppo_symaug`, `ppo_shared` or `genpo` for left–right augmentation.
 Each requires reflection rules for all actor and critic observations and actions.

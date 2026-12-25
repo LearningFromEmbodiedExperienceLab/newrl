@@ -5,7 +5,7 @@ import re
 
 from newrl.utils.config import ConfigError
 
-TRAIN_OUTPUT_DIR = Path("outputs_train")
+TRAIN_OUTPUT_DIR = Path(__file__).resolve().parents[3] / "outputs_train"
 
 
 def run_directory(target: str) -> Path:
@@ -13,7 +13,8 @@ def run_directory(target: str) -> Path:
     if path.is_dir():
         return path
     if re.fullmatch(r"[\w-]+", target):
-        matches = [p for p in TRAIN_OUTPUT_DIR.glob(f"*/checkpoints/{target}") if p.is_dir()]
+        matches = [p for p in TRAIN_OUTPUT_DIR.glob("*/checkpoints/*")
+                   if p.is_dir() and (p.name == target or p.name.endswith(f"-{target}"))]
         if len(matches) == 1:
             return matches[0]
         if matches:

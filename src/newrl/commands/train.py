@@ -155,6 +155,7 @@ def _train(cfg: TrainConfig) -> None:
     title = f"{cfg.task.name}-{cfg.algo.name}-ETA:"
     setproctitle(f"{title}--:--:--")
     run_id = token_hex(4)
+    run_name = f"{datetime.now(UTC):%Y%m%d-%H%M%SZ}-{run_id}"
     # Persist task-dependent learner defaults in logs and checkpoints.
     for_task = getattr(cfg.algo, "for_task", None)
     if for_task is not None:
@@ -166,7 +167,7 @@ def _train(cfg: TrainConfig) -> None:
     if cfg.rollout_profile_interval is None:
         cfg = replace(cfg, rollout_profile_interval=500 if cfg.task.graph_capture else 0)
     checkpoint_dir = (
-        _task_output_dir(cfg.task.name) / "checkpoints" / run_id
+        _task_output_dir(cfg.task.name) / "checkpoints" / run_name
         if cfg.checkpoint_interval or cfg.preview_interval
         else None
     )
@@ -348,7 +349,7 @@ def _train(cfg: TrainConfig) -> None:
             if memory_samples and completed == memory_profile_end:
                 chart_path = (
                     _task_output_dir(cfg.task.name)
-                    / "profiles" / run_id / "gpu_memory.svg"
+                    / "profiles" / run_name / "gpu_memory.svg"
                 )
                 write_memory_chart(chart_path, memory_samples)
                 message = f"Saved GPU memory chart to {chart_path}"

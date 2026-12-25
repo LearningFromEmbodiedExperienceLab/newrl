@@ -52,6 +52,8 @@ uv run newrl play-timeline checkpoint=path/to/policy.pt deterministic=false
 
 Namespaced tasks and algorithms automatically select their installed project
 environment. Relative paths stay anchored in the directory you launched from.
+Training checkpoints and profiles are stored under `newrl/outputs_train` in
+UTC timestamped run directories, regardless of the launch directory.
 See the [project guide](docs/projects.md#run-project-presets) for checkpoint
 playback and combining projects.
 
