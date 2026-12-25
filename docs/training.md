@@ -274,6 +274,8 @@ evaluate their true successors before reset or optimization.
 
 ### Spatial observations in PPO
 
+For A2 and Spot, see [gait commands and training](gaits.md).
+
 For the AS2 obstacle curriculum and a tested PPO command, see [AS2 parkour](parkour.md).
 
 PPO and PPO SymAug route vector groups (`algo.policy_obs_keys`,

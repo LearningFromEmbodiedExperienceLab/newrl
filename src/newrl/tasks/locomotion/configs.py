@@ -93,6 +93,7 @@ from newrl.tasks.locomotion.arm import (
     TrackBodyHeight,
     TrackBodyPitch,
 )
+from newrl.tasks.locomotion.gaits import GaitClock, GaitMDP, GaitTracking
 from newrl.tasks.locomotion.mdp import LocomotionMDP, VelocityMDP
 from newrl.tasks.locomotion.office import (
     Arrival,
@@ -996,7 +997,46 @@ def M20SLocoRough(*, history: int = 1, contact_observation: bool = False) -> Env
     return task
 
 
+def _gait_task(name, robot, history):
+    spot = robot is assetx_spot
+    task = _locomotion_task(
+        name, robot, history=history, mdp_type=GaitMDP, base="base_link", feet=".*_foot",
+        calves=r"(fl|fr|hl|hr)_lleg" if spot else r"(FL|FR|RL|RR)_calf",
+        actions={"position": JointPosition(scale=.5, alpha=.9) if spot else JointPosition(scale=.4)},
+        contact_observation=False, foot_slip_weight=.1,
+    )
+    mdp = task.mdp
+    gait = dict(mdp.rewards["gait"].terms)
+    if spot:
+        _spot_terms(task)
+        mdp.cadence_scale = .85
+        legs = ("fl", "fr", "hl", "hr")
+    else:
+        legs = ("FL", "FR", "RL", "RR")
+        for sensor, bodies in (("base_ground", "base_link"), ("hips_ground", r"(FL|FR|RL|RR)_hip"),
+                               ("thighs_ground", r"(FL|FR|RL|RR)_thigh")):
+            task.sensors[sensor] = ContactSensorConfig("robot", bodies)
+            mdp.terminations[sensor] = IllegalContact(sensor)
+    mdp.observations["command"] = ObservationGroup((*mdp.observations["command"].terms, ("clock", GaitClock())))
+    gait["phase_tracking"] = GaitTracking(tuple(f"{leg}_foot" for leg in legs))
+    mdp.rewards["gait"] = RewardGroup(gait)
+    terms = dict(mdp.rewards["regularization"].terms)
+    for key, weight in (("root_linvel_z", .4), ("root_angvel_xy", .01)):
+        terms[key] = replace(terms[key], weight=weight)
+    mdp.rewards["regularization"] = RewardGroup(terms)
+    return task
+
+
+def A2LocoGait(*, history: int = 1):
+    return _gait_task("A2LocoGait", assetx_a2, history)
+
+
+def SpotLocoGait(*, history: int = 1):
+    return _gait_task("SpotLocoGait", assetx_spot, history)
+
+
 for factory in (
+    A2LocoGait, SpotLocoGait,
     AnymalLocoFlat, AnymalLocoRough, SpotLocoFlat, SpotLocoRough, SpotLocoIndoor, SpotNavigateIndoor, SpotLocoOffice, SpotArmLoco,
     A2LocoFlat, A2LocoRough, AS2LocoFlat, AS2LocoRough, G1LocoFlat, G1LocoRough,
     A2LocoParkour, AS2LocoParkour, SpotLocoParkour, AS2WLocoParkour,
