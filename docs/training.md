@@ -166,6 +166,63 @@ any group named by an optional `extra_obs_keys` on the learner config. A
 learner with an auxiliary module, such as a supervised state estimator, lists
 that module's inputs and targets there so they survive the pruning.
 
+### PPO backbones
+
+The default `algo.backbone.kind=mlp` preserves the dense MLP. Select
+`residual` for two projections with the configured activation, or `swiglu`
+for a packed SiLU gate and value projection followed by a down projection.
+Both use `algo.backbone.inner` for the intermediate width. The residual
+stream starts with a linear input projection. Each repeated hidden width
+adds a block. A change in width adds a dense projection with LayerNorm and
+activation. The block input and final residual output use
+`algo.backbone.norm=layer`, `rms` or `none`.
+
+For `ppo_shared` these choices affect only the shared trunk. For `ppo`
+and `ppo_symaug` they apply independently to both networks. Each residual
+network needs at least two adjacent equal widths.
+
+```sh
+uv run newrl train task=G1LocoFlat algo=ppo_shared task.num_envs=4096 \
+  algo.backbone.kind=swiglu algo.backbone.inner=176 algo.backbone.norm=rms
+```
+
+### PPO gradient signal-to-noise ratio
+
+With `algo.gradient_snr=true` (default), the final epoch of each update
+reports `diagnostics/actor/grad_snr` and `diagnostics/critic/grad_snr`.
+Shared networks also report `diagnostics/trunk/grad_snr`. Each includes
+its own spatial encoders. The trunk measures the combined loss gradient.
+
+For N equal-sized minibatches let g be the mean of their gradients.
+The reported ratio is the L2 norm of g divided by the square root of the
+sum of the per-coordinate sample variances, with a denominator floor of
+1e-8. One minibatch gives no variance estimate and omits the metric.
+The diagnostic uses synchronized gradients before clipping and needs no
+extra backward pass or gradient collective. Set `algo.gradient_snr=false`
+to skip the extra vector sums and reductions.
+
+Parameters move between minibatches, so the measured noise includes optimizer
+drift. Compare trends with matching minibatch sizes, epoch counts and worker
+counts. Interpret a drop alongside return, entropy, gradient norm and KL.
+SNR alone cannot establish that a network has lost plasticity.
+
+### Vector observation normalization
+
+PPO, PPO SymAug, Shared PPO and GenPO use exponentially weighted vector
+moments by default (`algo.observation_decay=0.9999`). The first rollout uses raw inputs.
+Actor and critic keep the same statistics from collection through the last
+optimization epoch. Each then incorporates the real decision observations
+once, excluding mirrored copies and bootstrap states. Workers pool sums,
+squared sums and counts at this boundary. No vector statistics need to
+synchronize at individual environment steps.
+
+The change of input scale still occurs outside PPO clipping and the reported
+optimizer KL. Each rollout retains `observation_decay ** update_every` of
+prior statistics. With 32 steps per rollout the default gives a half-life
+of about 217 updates, allowing scaling to adapt as a curriculum advances.
+Set `algo.observation_decay=1.0` for cumulative moments that weight every
+sample equally. Spatial encoders and return normalization have separate statistics.
+
 ### Shared PPO
 
 Select `algo=ppo_shared` for a memoryless actor and critic sharing spatial

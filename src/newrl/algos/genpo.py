@@ -37,6 +37,7 @@ from .common.policy_evaluation import clip_bounds, generalized_advantage
 from newrl.utils.config import cs
 from newrl.utils.profiling import StageProfiler
 from newrl.algos.rollout import EpisodeStats, collect_rollout
+from newrl.algos.common.gradient_snr import GradientSNR
 from newrl.utils.distributed import average_gradients, average_metrics, reduce_sum, world_size
 from newrl.utils.symmetry import SymmetryTransform
 
@@ -62,6 +63,8 @@ class GenPOConfig:
     name: str = "genpo"
     # Environment steps per world collected before each update.
     update_every: int = 32
+    observation_decay: float = 0.9999
+    gradient_snr: bool = True
     # Passes over the rollout per update.
     num_epochs: int = 4
     # Minibatches per epoch.
@@ -118,6 +121,8 @@ class GenPOConfig:
     symmetry_coef: float = 0.1
 
     def __post_init__(self) -> None:
+        if not 0 < self.observation_decay <= 1:
+            raise ValueError("observation_decay must be in (0, 1]")
         if self.update_every < 1 or self.num_epochs < 1 or self.num_minibatches < 1:
             raise ValueError(
                 "update_every, num_epochs, and num_minibatches must be positive"
@@ -282,24 +287,24 @@ class GenPO(nn.Module):
             + cfg.flow_steps * action_dim * log(abs(cfg.sigma))
         )
         self.critic = Value(critic_dim, cfg.critic_hidden, activation)
-        self.policy_norm = EmpiricalNormalization(policy_dim)
-        self.critic_norm = EmpiricalNormalization(critic_dim)
+        decay = cfg.observation_decay**cfg.update_every
+        self.policy_norm = EmpiricalNormalization(policy_dim, decay=decay)
+        self.critic_norm = EmpiricalNormalization(critic_dim, decay=decay)
         self.return_norm = ReturnNormalization(cfg.gamma)
-        self._rollout_moments: tuple[torch.Tensor, ...] | None = None
         self.optimizer = build_optimizer(
             self.actor, self.critic, lr=cfg.lr,
             kind="muon" if cfg.muon else "adamw",
             weight_decay=cfg.weight_decay, muon_weight_decay=cfg.weight_decay,
         )
+        self.gradient_snr = GradientSNR(
+            cfg.num_minibatches if cfg.gradient_snr else 0,
+            actor=(self.actor,),
+            critic=(self.critic,),
+        )
 
     @property
     def device(self) -> torch.device:
         return self.policy_norm.sum.device
-
-    def begin_rollout(self) -> None:
-        if world_size() > 1:
-            norm = self.policy_norm
-            self._rollout_moments = tuple(v.clone() for v in (norm.sum, norm.sum_sq, norm.count))
 
     def training_state_dict(self) -> dict:
         """Return model, normalizer, and optimizer state for a checkpoint."""
@@ -315,12 +320,12 @@ class GenPO(nn.Module):
     def act(self, tensordict: TensorDict, *, deterministic: bool = False) -> TensorDict:
         """Read observation groups and write the action and the stored features.
 
-        Observation statistics update here. ``train_op`` freezes them.
+        Vector statistics stay fixed until the end of training on this rollout.
         """
         observation = tensordict["observation"]
         policy_observation = stack_groups(observation, self.cfg.policy_obs_keys)
         critic_observation = stack_groups(observation, self.cfg.critic_obs_keys)
-        normalized = self.policy_norm(policy_observation.to(self.device))
+        normalized = self.policy_norm.normalize(policy_observation.to(self.device))
         action, history, log_prob = self.actor.sample(
             normalized, deterministic=deterministic
         )
@@ -329,13 +334,14 @@ class GenPO(nn.Module):
             self.observation_mirror(policy_observation.to(self.device))
         )
         tensordict[CRITIC_OBSERVATION] = critic_observation
+        if self.cfg.policy_obs_keys != self.cfg.critic_obs_keys:
+            tensordict["raw_policy"] = policy_observation
         tensordict[ACTION] = action
         tensordict[FLOW_HIST] = history
         tensordict[ACTION_LOG_PROB] = log_prob
         return tensordict
 
     def collect(self, env: "StatefulEnvironment", carry: TensorDict) -> tuple[TensorDict, CollectionStats]:
-        self.begin_rollout()
         if self.rollout is None:
             self.rollout = ReplayBuffer(self.cfg.update_every, env.num_envs, self.device)
         self.rollout.ptr = self.rollout.filled = 0
@@ -371,11 +377,6 @@ class GenPO(nn.Module):
         if batch[FLOW_HIST].shape != batch[ACTION].shape:
             raise ValueError("flow_hist must match the action shape")
         batch = batch.to(self.device)
-        if world_size() > 1:
-            if self._rollout_moments is None:
-                raise RuntimeError("Call begin_rollout before distributed collection")
-            self.policy_norm.merge(self._rollout_moments, batch.batch_size[1])
-            self._rollout_moments = None
         profiler = StageProfiler(self.device) if self.cfg.profile else None
         raw_reward = aggregate_reward(batch)
         reward = raw_reward.clamp_min(0.0) if self.cfg.clamp_reward else raw_reward
@@ -383,7 +384,6 @@ class GenPO(nn.Module):
             self.return_norm.update(reward, batch[DONE], distributed=True)
             reward = reward / self.return_norm.scale()
         reward = reward * (1.0 - self.cfg.gamma)
-        self.critic_norm.update(batch[CRITIC_OBSERVATION], distributed=True)
         with self.critic_norm.freeze():
             with torch.no_grad():
                 value = batch[VALUE]
@@ -417,6 +417,7 @@ class GenPO(nn.Module):
             last_epoch: list[dict[str, torch.Tensor]] = []
             training["mirrored_policy_observation"] = batch["mirrored_policy_observation"]
             for _ in range(self.cfg.num_epochs):
+                self.gradient_snr.reset()
                 last_epoch = [
                     self._update(minibatch, profiler=profiler)
                     for minibatch in minibatches(training, self.cfg.num_minibatches)
@@ -431,6 +432,10 @@ class GenPO(nn.Module):
             1.0 - torch.stack([info["critic/value_loss"] for info in last_epoch]).mean()
             / returns.var().clamp_min(1e-7)
         )
+        raw = batch[CRITIC_OBSERVATION] if self.cfg.policy_obs_keys == self.cfg.critic_obs_keys else batch["raw_policy"]
+        self.policy_norm.update(raw, distributed=True)
+        self.critic_norm.update(batch[CRITIC_OBSERVATION], distributed=True)
+        rollout_metrics.update(self.gradient_snr.metrics())
         metrics = average_metrics(collect_metrics(last_epoch, rollout_metrics), self.device)
         metrics["actor/lr"] = self.optimizer.param_groups[0]["lr"]
         metrics["actor/entropy"] = self.augmented_entropy
@@ -478,6 +483,7 @@ class GenPO(nn.Module):
             loss.backward()
         with stage("gradient_sync"):
             average_gradients(self.parameters())
+            self.gradient_snr.record()
         with stage("grad_clip"):
             actor_grad = torch.nn.utils.clip_grad_norm_(
                 self.actor.parameters(), self.cfg.max_grad_norm

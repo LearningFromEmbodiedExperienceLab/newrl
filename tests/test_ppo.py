@@ -238,6 +238,38 @@ class PPOTests(unittest.TestCase):
         with torch.no_grad():
             actual = policy.actor.log_prob(batch["policy_observation"], batch["action"])
         torch.testing.assert_close(actual, batch["action_log_prob"])
+        self.assertNotIn("raw_policy", batch.keys())
+        self.assertEqual(policy.policy_norm.count.item(), 0)
+        self.assertEqual(policy.critic_norm.count.item(), 0)
+
+    def test_asymmetric_statistics_update_once_after_all_epochs(self):
+        for decay in (1., .99):
+            cfg = PPOConfig(
+                policy_obs_keys=("state",), critic_obs_keys=("privileged",),
+                actor_hidden=(8,), critic_hidden=(8,), update_every=4,
+                num_minibatches=2, num_epochs=2, observation_decay=decay,
+            )
+            policy = PPO(cfg, policy_dim=2, critic_dim=3, action_dim=2)
+            actor = torch.randn(4, 4, 2) + 1
+            critic = torch.randn(4, 4, 3) - 1
+            batch = _random_batch(4, 4, 3, 2)
+            batch["observation"] = TensorDict({"state": actor, "privileged": critic}, [4, 4])
+            policy.policy_norm.update(torch.ones(2, 2))
+            policy.critic_norm.update(torch.zeros(2, 3))
+            policy.act(batch)
+            torch.testing.assert_close(batch["raw_policy"], actor)
+            counts = []
+            hook = policy.critic.register_forward_pre_hook(
+                lambda *_: counts.append((policy.policy_norm.count.item(), policy.critic_norm.count.item()))
+            )
+            policy._train_batch(batch.exclude("observation"))
+            hook.remove()
+            self.assertEqual(counts, [(2., 2.)] * 4)
+            for norm, raw, prior in ((policy.policy_norm, actor, 1.), (policy.critic_norm, critic, 0.)):
+                history = 2 * decay**cfg.update_every
+                torch.testing.assert_close(norm.count.item(), history + 16)
+                torch.testing.assert_close(norm.sum, raw.sum((0, 1)) + prior * history)
+                torch.testing.assert_close(norm.sum_sq, raw.square().sum((0, 1)) + prior * history)
 
     def test_cached_values_follow_resets_and_rollout_boundaries(self):
         cfg = PPOConfig(policy_obs_keys=("state",), critic_obs_keys=("state",),
@@ -378,7 +410,7 @@ class PPOTests(unittest.TestCase):
         ) as gae:
             metrics = policy._train_batch(batch)
         torch.testing.assert_close(gae.call_args.args[0], expected.clamp_min(0) * 0.5)
-        self.assertTrue(torch.equal(policy.policy_norm.count, before))
+        self.assertTrue(torch.equal(policy.policy_norm.count, before + 16))
         self.assertGreater(float(policy.critic_norm.count), 0.0)
         self.assertFalse(torch.equal(policy.actor.mean.weight, actor_before))
         self.assertTrue(

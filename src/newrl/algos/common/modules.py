@@ -7,6 +7,7 @@ mean are marked ``_non_muon`` so a later Muon optimizer can leave them on AdamW.
 import math
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import override, Literal
 
 import torch
@@ -175,6 +176,65 @@ def _bounded_std_raw(min_std: float, max_std: float) -> float:
     return math.log(unit / (1.0 - unit))
 
 
+class _PPOBlock(nn.Module):
+    """Pre-normalized residual update with a single packed gate/value projection."""
+
+    def __init__(self, width: int, cfg: "PPOBackbone", activation: type[nn.Module]):
+        super().__init__()
+        self.norm = nn.Identity() if cfg.norm is None else _norm(cfg.norm, width)
+        self.gated = cfg.kind == "swiglu"
+        self.up = nn.Linear(width, cfg.inner * (2 if self.gated else 1))
+        self.activation = nn.SiLU() if self.gated else activation()
+        self.down = nn.Linear(cfg.inner, width)
+
+    @override
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.up(self.norm(x))
+        if self.gated:
+            gate, value = h.chunk(2, dim=-1)
+            h = self.activation(gate) * value
+        else:
+            h = self.activation(h)
+        return x + self.down(h)
+
+
+@dataclass
+class PPOBackbone:
+    """Equal consecutive widths form residual blocks. Width changes use dense projections."""
+
+    kind: Literal["mlp", "residual", "swiglu"] = "mlp"
+    inner: int = 256
+    norm: ResidualNorm | None = "layer"
+
+    def build(self, input_dim: int, hidden: tuple[int, ...], activation: type[nn.Module]) -> nn.Module:
+        if self.kind == "mlp":
+            return MLP((input_dim, *hidden), activation, first_non_muon=True).orth()
+        if self.kind not in ("residual", "swiglu") or self.inner < 1:
+            raise ValueError("Expected residual or swiglu with positive inner width")
+        if not any(a == b for a, b in zip(hidden, hidden[1:])):
+            raise ValueError("Residual backbones require at least two consecutive equal widths")
+        layers = []
+        for i, width in enumerate(hidden):
+            if i and width == input_dim:
+                layers.append(_PPOBlock(width, self, activation))
+            else:
+                projection = nn.Linear(input_dim, width)
+                if not i:
+                    projection.weight._non_muon = True
+                layers.append(projection)
+                if i:
+                    layers.extend([nn.LayerNorm(width), activation()])
+            input_dim = width
+        if hidden[-1] == hidden[-2] and self.norm is not None:
+            layers.append(_norm(self.norm, hidden[-1]))
+        model = nn.Sequential(*layers)
+        for module in model.modules():
+            if isinstance(module, nn.Linear):
+                nn.init.orthogonal_(module.weight)
+                nn.init.zeros_(module.bias)
+        return model
+
+
 class NormalActor(nn.Module):
     """Diagonal Gaussian policy with a state-independent bounded std."""
 
@@ -185,6 +245,7 @@ class NormalActor(nn.Module):
         hidden: tuple[int, ...] = (256, 256, 256),
         activation: type[nn.Module] = nn.Mish,
         *,
+        backbone: PPOBackbone | None = None,
         min_std: float = 1e-2,
         max_std: float = 1.0,
     ) -> None:
@@ -195,12 +256,7 @@ class NormalActor(nn.Module):
             raise ValueError("std bounds must satisfy 0 < min_std < max_std")
         self.min_std = min_std
         self.max_std = max_std
-        self.backbone = MLP(
-            (input_dim, *hidden),
-            activation=activation,
-            layer_norm="pre",
-            first_non_muon=True,
-        ).orth()
+        self.backbone = (backbone or PPOBackbone()).build(input_dim, hidden, activation)
         self.mean = nn.Linear(hidden[-1], action_dim)
         self.mean.weight._non_muon = True
         nn.init.orthogonal_(self.mean.weight, 0.01)
@@ -234,14 +290,11 @@ class Value(nn.Module):
         input_dim: int,
         hidden: tuple[int, ...] = (512, 256, 256),
         activation: type[nn.Module] = nn.Mish,
+        *,
+        backbone: PPOBackbone | None = None,
     ) -> None:
         super().__init__()
-        self.backbone = MLP(
-            (input_dim, *hidden),
-            activation=activation,
-            layer_norm="pre",
-            first_non_muon=True,
-        ).orth()
+        self.backbone = (backbone or PPOBackbone()).build(input_dim, hidden, activation)
         self.head = nn.Linear(hidden[-1], 1)
         self.head.weight._non_muon = True
         nn.init.orthogonal_(self.head.weight, 1.0)

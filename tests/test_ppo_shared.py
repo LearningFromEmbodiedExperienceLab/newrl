@@ -56,6 +56,23 @@ class SharedTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "common"):
             PPOSharedConfig(policy_obs_keys=("policy",), critic_obs_keys=("secret",)).build(environment())
 
+    def test_vector_normalization_history(self):
+        for kwargs in ({}, {"observation_decay": 1.0}, {"observation_decay": 0.999}):
+            cfg = config(**kwargs)
+            model = cfg.build(environment())
+            retention = kwargs.get("observation_decay", 0.9999) ** cfg.update_every
+            for norm in (model.policy_norm, model.critic_norm):
+                zero = torch.zeros_like(norm.sum).expand(12, -1)
+                norm.update(zero)
+                norm.update(torch.ones_like(zero))
+                mean, _ = norm.mean_std()
+                torch.testing.assert_close(mean, torch.full_like(mean, 1 / (1 + retention)))
+                self.assertAlmostEqual(norm.count.item(), 12 * (1 + retention), places=5)
+            self.assertEqual(load(dump(cfg)), cfg)
+        for invalid in (0, -1, 1.1, float("nan")):
+            with self.assertRaisesRegex(ValueError, "observation_decay"):
+                config(observation_decay=invalid)
+
     def test_private_vectors_and_images(self):
         small = ConvEncoderConfig((4,), 8)
         model = config(policy_encoders={"extero": small}, critic_encoders={"depth": small}).build(environment())

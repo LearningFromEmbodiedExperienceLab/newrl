@@ -34,13 +34,14 @@ from .common.batch import (
 )
 from .common.capture import CapturedUpdate
 from .common.encoders import ExteroEncoder, default_encoders, spatial_shapes
-from .common.modules import MLP, NormalActor, Value
+from .common.modules import NormalActor, PPOBackbone, Value
 from .common.normalization import EmpiricalNormalization, ReturnNormalization
 from .common.optimizer import build_optimizer
 from .common.policy_evaluation import clip_bounds, generalized_advantage
 from newrl.utils.config import cs  # noqa: E402
 from newrl.utils.profiling import StageProfiler
 from newrl.algos.rollout import EpisodeStats, collect_rollout
+from newrl.algos.common.gradient_snr import GradientSNR
 from newrl.utils.distributed import average_gradients, average_metrics
 
 if TYPE_CHECKING:
@@ -68,6 +69,9 @@ class PPOSharedConfig:
     num_minibatches: int = 8
     # Learning rate for the actor and critic optimizer.
     lr: float = 5e-4
+    # Per-step retention for vector observation moments. 1 gives cumulative statistics.
+    observation_decay: float = 0.9999
+    gradient_snr: bool = True
     # Optimizer weight decay.
     weight_decay: float = 0.01
     # Use Muon for eligible matrices and AdamW for the remaining parameters.
@@ -90,6 +94,7 @@ class PPOSharedConfig:
     clamp_reward: bool = False
     # Scale rewards by the RMS of real discounted returns.
     normalize_reward: bool = False
+    backbone: PPOBackbone = field(default_factory=PPOBackbone)
     shared_hidden: tuple[int, ...] = (512, 512)
     actor_hidden: tuple[int, ...] = (256,)
     critic_hidden: tuple[int, ...] = (256,)
@@ -129,6 +134,8 @@ class PPOSharedConfig:
             raise ValueError(
                 f"Unknown activation {self.activation!r}; expected one of {tuple(_ACTIVATIONS)}"
             )
+        if not 0 < self.observation_decay <= 1:
+            raise ValueError("observation_decay must be in (0, 1]")
         clip_bounds(self.clip_eps)
         if not isfinite(self.symmetry_coef) or self.symmetry_coef < 0:
             raise ValueError("symmetry_coef must be finite and nonnegative")
@@ -169,8 +176,8 @@ class PPOShared(nn.Module):
         self.common_dim = group_width(env.mdp, common)
         policy_dim = group_width(env.mdp, self.policy_keys)
         critic_dim = group_width(env.mdp, self.critic_keys)
-        self.policy_norm = EmpiricalNormalization(policy_dim, decay=0.999**cfg.update_every)
-        self.critic_norm = EmpiricalNormalization(critic_dim, decay=0.999**cfg.update_every) if (
+        self.policy_norm = EmpiricalNormalization(policy_dim, decay=cfg.observation_decay**cfg.update_every)
+        self.critic_norm = EmpiricalNormalization(critic_dim, decay=cfg.observation_decay**cfg.update_every) if (
             critic_dim > self.common_dim or cfg.critic_encoders
         ) else None
         self.return_norm = ReturnNormalization(cfg.gamma)
@@ -186,10 +193,9 @@ class PPOShared(nn.Module):
         self._extero_names = tuple(dict.fromkeys((
             *self.shared_extero.names, *self.policy_extero.names, *self.critic_extero.names,
         )))
-        self.trunk = MLP(
-            (self.common_dim + self.shared_extero.width, *cfg.shared_hidden),
-            activation, first_non_muon=True,
-        ).orth()
+        self.trunk = cfg.backbone.build(
+            self.common_dim + self.shared_extero.width, cfg.shared_hidden, activation,
+        )
         width = cfg.shared_hidden[-1]
         self.actor = NormalActor(
             width + policy_dim - self.common_dim + self.policy_extero.width, env.action_dim,
@@ -211,6 +217,12 @@ class PPOShared(nn.Module):
             kind="muon" if cfg.muon else "adamw",
             weight_decay=cfg.weight_decay, muon_weight_decay=cfg.weight_decay,
             capturable=capture,
+        )
+        self.gradient_snr = GradientSNR(
+            cfg.num_minibatches if cfg.gradient_snr else 0,
+            actor=(self.actor, self.policy_extero),
+            critic=(self.critic, self.critic_extero),
+            trunk=(self.trunk, self.shared_extero),
         )
         self._update = CapturedUpdate(
             self._update_batch, self, self.optimizer, capture, label="Shared PPO minibatch",
@@ -366,6 +378,7 @@ class PPOShared(nn.Module):
         training["mirrored_policy_observation"] = batch["mirrored_policy_observation"]
         stage = nullcontext if profiler is None else profiler.stage
         for _ in range(self.cfg.num_epochs):
+            self.gradient_snr.reset()
             last_epoch = []
             for minibatch in minibatches(training, self.cfg.num_minibatches):
                 with stage("update"):
@@ -388,6 +401,7 @@ class PPOShared(nn.Module):
         for encoder in (self.shared_extero, self.policy_extero, self.critic_extero):
             if encoder.names:
                 encoder.update(batch[EXTERO], distributed=True)
+        rollout_metrics.update(self.gradient_snr.metrics())
         metrics = average_metrics(collect_metrics(last_epoch, rollout_metrics), self.device)
         metrics["actor/lr"] = self.optimizer.param_groups[0]["lr"]
         if profiler is not None:
@@ -428,6 +442,7 @@ class PPOShared(nn.Module):
         self.optimizer.zero_grad(set_to_none=True)
         loss.backward()
         average_gradients(self.parameters())
+        self.gradient_snr.record()
         grad_norm = torch.nn.utils.clip_grad_norm_(self.parameters(), self.cfg.max_grad_norm)
         self.optimizer.step()
         detached_ratio = ratio.detach()

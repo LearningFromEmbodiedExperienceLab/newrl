@@ -151,7 +151,7 @@ class SymmetryTests(unittest.TestCase):
                 self.assertEqual(calls, [16] * (cfg.flow_steps if config_type is GenPOConfig else 1))
                 self.assertGreater(metrics["actor/symmetry_loss"], 0.0)
                 self.assertAlmostEqual(metrics["actor/approx_kl"], expected_kl, places=6)
-                torch.testing.assert_close(policy.policy_norm.count, norm_count)
+                torch.testing.assert_close(policy.policy_norm.count, norm_count + 8)
                 restored = cfg.build(env)
                 restored.load_training_state_dict(policy.training_state_dict())
                 torch.testing.assert_close(restored.state_dict(), policy.state_dict())

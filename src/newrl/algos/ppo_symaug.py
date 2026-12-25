@@ -36,14 +36,15 @@ from .common.batch import (
 )
 from .common.capture import CapturedUpdate
 from .common.encoders import ExteroEncoder, default_encoders, spatial_shapes
-from .common.modules import NormalActor, Value
+from .common.modules import NormalActor, PPOBackbone, Value
 from .common.normalization import EmpiricalNormalization, ReturnNormalization
 from .common.optimizer import build_optimizer
 from .common.policy_evaluation import clip_bounds, generalized_advantage
 from newrl.utils.config import cs  # noqa: E402
 from newrl.utils.profiling import StageProfiler
 from newrl.algos.rollout import EpisodeStats, collect_rollout
-from newrl.utils.distributed import average_gradients, average_metrics, world_size
+from newrl.algos.common.gradient_snr import GradientSNR
+from newrl.utils.distributed import average_gradients, average_metrics
 from newrl.utils.symmetry import SymmetryTransform
 
 if TYPE_CHECKING:
@@ -65,6 +66,8 @@ class PPOSymAugConfig:
     name: str = "ppo_symaug"
     # Environment steps per world collected before each update.
     update_every: int = 32
+    observation_decay: float = 0.9999
+    gradient_snr: bool = True
     # Passes over the rollout per update.
     num_epochs: int = 2
     # Minibatches per epoch.
@@ -93,6 +96,7 @@ class PPOSymAugConfig:
     clamp_reward: bool = False
     # Scale rewards by the RMS of real discounted returns.
     normalize_reward: bool = False
+    backbone: PPOBackbone = field(default_factory=PPOBackbone)
     # Hidden layer widths of the actor.
     actor_hidden: tuple[int, ...] = (512, 512, 256)
     # Hidden layer widths of the critic.
@@ -121,6 +125,8 @@ class PPOSymAugConfig:
     symmetry_coef: float = 0.1
 
     def __post_init__(self) -> None:
+        if not 0 < self.observation_decay <= 1:
+            raise ValueError("observation_decay must be in (0, 1]")
         if self.update_every < 1 or self.num_epochs < 1 or self.num_minibatches < 1:
             raise ValueError(
                 "update_every, num_epochs, and num_minibatches must be positive"
@@ -200,20 +206,22 @@ class PPOSymAug(nn.Module):
             action_dim,
             cfg.actor_hidden,
             activation,
+            backbone=cfg.backbone,
             min_std=cfg.min_std,
             max_std=cfg.max_std,
         )
-        self.critic = Value(critic_dim + self.critic_extero.width, cfg.critic_hidden, activation)
+        self.critic = Value(critic_dim + self.critic_extero.width, cfg.critic_hidden, activation,
+                            backbone=cfg.backbone)
         mirrors = dict(extero_mirrors or {})
         if set(mirrors) != set(policy_extero) | set(critic_extero):
             raise ValueError("PPO SymAug needs a width reflection for every spatial group")
         self.extero_mirrors = nn.ModuleDict(mirrors)
         # Raw spatial groups stored once per transition for both encoders.
         self._extero_names = tuple(dict.fromkeys((*self.policy_extero.names, *self.critic_extero.names)))
-        self.policy_norm = EmpiricalNormalization(policy_dim)
-        self.critic_norm = EmpiricalNormalization(critic_dim)
+        decay = cfg.observation_decay**cfg.update_every
+        self.policy_norm = EmpiricalNormalization(policy_dim, decay=decay)
+        self.critic_norm = EmpiricalNormalization(critic_dim, decay=decay)
         self.return_norm = ReturnNormalization(cfg.gamma)
-        self._rollout_moments: tuple[torch.Tensor, ...] | None = None
         self.to(device)
         capture = cfg.capture_update and self.device.type == "cuda"
         self.optimizer = build_optimizer(
@@ -223,6 +231,11 @@ class PPOSymAug(nn.Module):
             weight_decay=cfg.weight_decay, muon_weight_decay=cfg.weight_decay,
             capturable=capture,
         )
+        self.gradient_snr = GradientSNR(
+            cfg.num_minibatches if cfg.gradient_snr else 0,
+            actor=(self.actor, self.policy_extero),
+            critic=(self.critic, self.critic_extero),
+        )
         self._update = CapturedUpdate(
             self._update_batch, self, self.optimizer, capture, label="PPO SymAug minibatch",
         )
@@ -230,11 +243,6 @@ class PPOSymAug(nn.Module):
     @property
     def device(self) -> torch.device:
         return self.policy_norm.sum.device
-
-    def begin_rollout(self) -> None:
-        if world_size() > 1:
-            norm = self.policy_norm
-            self._rollout_moments = tuple(v.clone() for v in (norm.sum, norm.sum_sq, norm.count))
 
     def training_state_dict(self) -> dict:
         """Return model, normalizer, and optimizer state for a checkpoint."""
@@ -251,12 +259,12 @@ class PPOSymAug(nn.Module):
     def act(self, tensordict: TensorDict, *, deterministic: bool = False) -> TensorDict:
         """Read observation groups and write the action and the stored features.
 
-        Observation statistics update here. ``train_op`` freezes them.
+        Vector statistics stay fixed until the end of training on this rollout.
         """
         observation = tensordict["observation"]
         policy_observation = stack_groups(observation, self.cfg.policy_obs_keys)
         critic_observation = stack_groups(observation, self.cfg.critic_obs_keys)
-        normalized = self.policy_norm(policy_observation.to(self.device))
+        normalized = self.policy_norm.normalize(policy_observation.to(self.device))
         # Spatial statistics stay frozen while acting; train_op refreshes them after the update.
         distribution = self.actor.distribution(self.policy_extero.fuse(normalized, observation))
         action = distribution.mean if deterministic else distribution.rsample()
@@ -265,6 +273,8 @@ class PPOSymAug(nn.Module):
             self.observation_mirror(policy_observation.to(self.device))
         )
         tensordict[CRITIC_OBSERVATION] = critic_observation
+        if self.cfg.policy_obs_keys != self.cfg.critic_obs_keys:
+            tensordict["raw_policy"] = policy_observation
         for name in self._extero_names:
             tensordict[EXTERO, name] = observation[name]
         tensordict[ACTION] = action
@@ -274,7 +284,6 @@ class PPOSymAug(nn.Module):
         return tensordict
 
     def collect(self, env: "StatefulEnvironment", carry: TensorDict) -> tuple[TensorDict, CollectionStats]:
-        self.begin_rollout()
         if self.rollout is None:
             self.rollout = ReplayBuffer(self.cfg.update_every, env.num_envs, self.device)
         self.rollout.ptr = self.rollout.filled = 0
@@ -308,11 +317,6 @@ class PPOSymAug(nn.Module):
                     f"Expected {key!r} shape {scalar_shape}, got {tuple(batch[key].shape)}"
                 )
         batch = batch.to(self.device)
-        if world_size() > 1:
-            if self._rollout_moments is None:
-                raise RuntimeError("Call begin_rollout before distributed collection")
-            self.policy_norm.merge(self._rollout_moments, batch.batch_size[1])
-            self._rollout_moments = None
         profiler = StageProfiler(self.device) if self.cfg.profile else None
         raw_reward = aggregate_reward(batch)
         reward = raw_reward.clamp_min(0.0) if self.cfg.clamp_reward else raw_reward
@@ -320,7 +324,6 @@ class PPOSymAug(nn.Module):
             self.return_norm.update(reward, batch[DONE], distributed=True)
             reward = reward / self.return_norm.scale()
         reward = reward * (1.0 - self.cfg.gamma)
-        self.critic_norm.update(batch[CRITIC_OBSERVATION], distributed=True)
         if self.critic_extero.names:
             self.critic_extero.update(batch[EXTERO], distributed=True)
         with self.critic_norm.freeze():
@@ -358,6 +361,7 @@ class PPOSymAug(nn.Module):
             training["mirrored_policy_observation"] = batch["mirrored_policy_observation"]
             stage = nullcontext if profiler is None else profiler.stage
             for _ in range(self.cfg.num_epochs):
+                self.gradient_snr.reset()
                 last_epoch = []
                 for minibatch in minibatches(training, self.cfg.num_minibatches):
                     with stage("update"):
@@ -376,6 +380,10 @@ class PPOSymAug(nn.Module):
         # of this batch used the same ones and the first PPO ratio is exactly one.
         if self.policy_extero.names:
             self.policy_extero.update(batch[EXTERO], distributed=True)
+        raw = batch[CRITIC_OBSERVATION] if self.cfg.policy_obs_keys == self.cfg.critic_obs_keys else batch["raw_policy"]
+        self.policy_norm.update(raw, distributed=True)
+        self.critic_norm.update(batch[CRITIC_OBSERVATION], distributed=True)
+        rollout_metrics.update(self.gradient_snr.metrics())
         metrics = average_metrics(collect_metrics(last_epoch, rollout_metrics), self.device)
         metrics["actor/lr"] = self.optimizer.param_groups[0]["lr"]
         if profiler is not None:
@@ -421,6 +429,7 @@ class PPOSymAug(nn.Module):
         self.optimizer.zero_grad(set_to_none=True)
         loss.backward()
         average_gradients(self.parameters())
+        self.gradient_snr.record()
         actor_grad = torch.nn.utils.clip_grad_norm_(
             [*self.actor.parameters(), *self.policy_extero.parameters()], self.cfg.max_grad_norm
         )
