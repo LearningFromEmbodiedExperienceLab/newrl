@@ -51,7 +51,7 @@ from newrl.core.learners import CollectionStats
 from newrl.algos.rollout import EpisodeStats, collect_rollout
 from newrl.algos.common.prior import load_prior, prior_advantages
 from newrl.algos.common.replay import ReplayBuffer, ReplaySymmetry, compact_observations, replay_value_means, sample_replay_mix
-from newrl.algos.common.support import ValueSupport
+from newrl.algos.common.support import ValueSupport, clipped_mass
 from newrl.algos.sac import critic_head_weight_norms
 from newrl.utils.config import cs
 from newrl.utils.distributed import average_gradients
@@ -199,7 +199,7 @@ class QflexConfig:
         return Qflex(
             self, group_width(env.mdp, self.policy_obs_keys),
             group_width(env.mdp, self.critic_obs_keys), env.action_dim, groups,
-            env.num_envs, tuple(env.mdp.rewards[name].range for name in groups),
+            env.num_envs, tuple(env.mdp.rewards[name].discounted_bounds(self.gamma) for name in groups),
             device=env.device,
         )
 
@@ -292,12 +292,12 @@ class Critic(nn.Module):
     def target(
         self, predictions: torch.Tensor, reward: torch.Tensor, discount: torch.Tensor,
         support: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return the loss target and the scalar Bellman target ``[batch, heads]``."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Return the loss target, the scalar Bellman target ``[batch, heads]`` and its ``clipped_mass``."""
         values = self.values(predictions, support)
         scalar = reward + discount * aggregate_critics(values, self.target_aggregation)
         if self.kind == "scalar":
-            return scalar, scalar
+            return scalar, scalar, None
         low, high = support[:, :1], support[:, -1:]
         spacing = support[:, 1:2] - low
         if self.kind == "classification":
@@ -306,7 +306,9 @@ class Critic(nn.Module):
             upper = torch.erf((support + spacing / 2 - center) / sigma)
             lower = torch.erf((support - spacing / 2 - center) / sigma)
             probs = (upper - lower).clamp_min(0)
-            return probs / probs.sum(-1, keepdim=True).clamp_min(1e-8), scalar
+            return probs / probs.sum(-1, keepdim=True).clamp_min(1e-8), scalar, clipped_mass(
+                scalar.unsqueeze(-1), torch.ones_like(scalar).unsqueeze(-1), support,
+            )
 
         if self.target_aggregation == "min":
             # Project the distribution of the critic with the smallest mean.
@@ -317,15 +319,15 @@ class Critic(nn.Module):
         else:
             # The equal-weight mixture has the ensemble's mean value.
             selected = predictions.softmax(-1).mean(-3)
-        locations = ((reward.unsqueeze(-1) + discount.unsqueeze(-1) * support).clamp(low, high)
-                     - low) / spacing
+        moved = reward.unsqueeze(-1) + discount.unsqueeze(-1) * support
+        locations = (moved.clamp(low, high) - low) / spacing
         lower = locations.floor().long().clamp(0, self.atoms - 1)
         upper = (lower + 1).clamp(max=self.atoms - 1)
         fraction = locations - lower
         target = torch.zeros_like(selected)
         target.scatter_add_(-1, lower, selected * (1 - fraction))
         target.scatter_add_(-1, upper, selected * fraction)
-        return target, scalar
+        return target, scalar, clipped_mass(moved, selected, support)
 
     def loss(self, predictions: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         if self.kind == "scalar":
@@ -336,7 +338,7 @@ class Critic(nn.Module):
 class Qflex(nn.Module):
     def __init__(self, cfg: QflexConfig, policy_dim: int, critic_dim: int, action_dim: int,
                  reward_groups: tuple[str, ...], num_envs: int,
-                 reward_ranges: tuple[tuple[float, float], ...] | None = None,
+                 return_bounds: tuple[tuple[float, float], ...] | None = None,
                  device: torch.device | str = "cpu") -> None:
         super().__init__()
         self.cfg, self.reward_groups, self.num_envs = cfg, reward_groups, num_envs
@@ -354,24 +356,27 @@ class Qflex(nn.Module):
         self.critic_target = copy.deepcopy(self.critic).requires_grad_(False)
         self.policy_norm = EmpiricalNormalization(policy_dim)
         self.critic_norm = EmpiricalNormalization(critic_dim)
-        # Per-step bounds of each summed reward group; without an MDP, rewards are at most one.
-        ranges = reward_ranges if reward_ranges is not None else ((-math.inf, 1.0),) * len(reward_groups)
-        if len(ranges) != len(reward_groups):
-            raise ValueError("Reward ranges must match reward groups")
-        if not all(math.isfinite(high) for _, high in ranges):
-            raise ValueError("Qflex requires finite reward upper bounds")
+        # Bounds of each group's discounted raw return, zero (termination) included.
+        # Without an MDP, rewards are at most one per step.
+        horizon = 1 / (1 - cfg.gamma)
+        if return_bounds is None:
+            return_bounds = ((-math.inf, horizon),) * len(reward_groups)
+        if len(return_bounds) != len(reward_groups):
+            raise ValueError("Return bounds must match reward groups")
+        if not all(low <= 0 <= high < math.inf for low, high in return_bounds):
+            raise ValueError("Qflex requires return bounds that contain zero and have a finite upper end")
         # One vectorized normalizer with a column per reward group.
         self.return_norm = RewardNormalization(
-            cfg.gamma, tuple(max(high, 0.0) or 1.0 for _, high in ranges),
+            cfg.gamma, tuple(high or horizon for _, high in return_bounds),
         ) if cfg.normalize_reward else None
         # One column for the summed reward of all groups, so groups keep their true weights.
         self.value_norm = RewardNormalization(
-            cfg.gamma, sum(max(high, 0.0) for _, high in ranges) or 1.0,
+            cfg.gamma, sum(high for _, high in return_bounds) or horizon,
         ) if cfg.normalize_policy_value else None
-        # Values of discounted rewards lie between the smallest and largest of zero
-        # (termination) and the per-step bounds. The entropy head adapts at both ends.
+        # Critic units divide returns by the effective horizon (see _reward_divisor).
+        # The entropy head adapts at both ends.
         self.value_support = None if cfg.critic == "scalar" else ValueSupport(
-            [(min(low, 0.0), max(high, 0.0)) for low, high in ranges] + [(-math.inf, math.inf)],
+            [(low / horizon, high / horizon) for low, high in return_bounds] + [(-math.inf, math.inf)],
             cfg.num_atoms, margin=cfg.support_margin, quantile=cfg.support_quantile,
             expand_rate=cfg.support_expand_rate, shrink_rate=cfg.support_shrink_rate,
             initial_span=cfg.support_initial_span,
@@ -578,8 +583,8 @@ class Qflex(nn.Module):
         """Per-group divisor D mapping raw rewards to critic units: r_critic = r_raw / D.
 
         By default D = 1 / (1 - gamma), the effective-horizon scaling: values are
-        discounted averages of raw reward per step and lie within the reward
-        group's per-step bounds, where categorical supports anchor. With
+        discounted averages of raw reward per step. Categorical supports anchor at
+        the reward group's declared return bounds in the same units. With
         normalize_reward (scalar critics only), D is the running std of
         discounted real returns. The actor converts every task head back with
         Q * D * (1 - gamma), as do the logged values.
@@ -651,7 +656,7 @@ class Qflex(nn.Module):
             bonus = torch.cat((torch.zeros_like(reward[..., :-1]), entropy), -1)
             noise = batch["target_smoothing_noise"][:, 0].clamp(-3, 3) * cfg.target_action_noise
             predictions = self.critic_target(critic_next, action_next + noise)
-            target, scalar_target = self.critic_target.target(
+            target, scalar_target, clipped = self.critic_target.target(
                 predictions, reward + discount * bonus, discount, support,
             )
         predictions = self.critic(obs, batch["action"][:, 0])
@@ -683,13 +688,11 @@ class Qflex(nn.Module):
             "reward/scale": divisor.mean(),
         }
         if self.value_support is not None:
-            # Fraction of scalar targets outside the support that built them, then the updated ends.
             # Windows ending in termination do not bootstrap; the support covers all of them.
-            metrics["critic/support_clip"] = self.value_support.update(scalar_target, discount == 0)
-            edges = self.value_support.edges()
-            for index, name in enumerate((*self.reward_groups, "entropy")):
-                metrics[f"critic/support_low/{name}"] = edges[index, 0]
-                metrics[f"critic/support_high/{name}"] = edges[index, 1]
+            self.value_support.update(scalar_target, discount == 0)
+            metrics.update(self.value_support.metrics(
+                (*self.reward_groups, "entropy"), clipped.mean(0), predictions.detach(),
+            ))
         return TensorDict(metrics, batch_size=[])
 
     def _improve_actions(self, critic_obs: torch.Tensor, initial: torch.Tensor) -> torch.Tensor:

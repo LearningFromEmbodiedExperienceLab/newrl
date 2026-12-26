@@ -8,10 +8,11 @@ from typing import Self, TYPE_CHECKING
 import torch
 from tensordict import TensorDict
 
+from newrl.core.mdp import RewardBounds
 from newrl.utils.config import runtime_field
 
 from ..observations import BodyLinearVelocity
-from .common import weighted_range
+from .common import weighted_bounds
 
 if TYPE_CHECKING:
     from newrl.core.scene import Scene
@@ -26,8 +27,8 @@ class FootSlip:
     _velocity: BodyLinearVelocity | None = runtime_field()
 
     @property
-    def range(self) -> tuple[float, float]:
-        return weighted_range(-self.weight)
+    def bounds(self) -> RewardBounds:
+        return weighted_bounds(-self.weight)
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
@@ -71,9 +72,9 @@ class StanceFootTilt:
             raise ValueError("StanceFootTilt tolerance_deg must be between 0 and 90")
 
     @property
-    def range(self) -> tuple[float, float]:
+    def bounds(self) -> RewardBounds:
         maximum = 1.0 + cos(radians(self.tolerance_deg))
-        return weighted_range(-self.weight, inf if self._indices is None else len(self._indices) * maximum)
+        return weighted_bounds(-self.weight, inf if self._indices is None else len(self._indices) * maximum)
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
@@ -103,8 +104,8 @@ class UndesiredContact:
     _num_bodies: int | None = runtime_field()
 
     @property
-    def range(self) -> tuple[float, float]:
-        return weighted_range(-self.weight, inf if self._num_bodies is None else self._num_bodies)
+    def bounds(self) -> RewardBounds:
+        return weighted_bounds(-self.weight, inf if self._num_bodies is None else self._num_bodies)
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
@@ -141,8 +142,8 @@ class SoftLandingForce:
             raise ValueError("SoftLandingForce threshold must be finite and nonnegative")
 
     @property
-    def range(self) -> tuple[float, float]:
-        return weighted_range(-self.weight)
+    def bounds(self) -> RewardBounds:
+        return weighted_bounds(-self.weight)
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
@@ -196,8 +197,8 @@ class SoftLandingSpeed:
             raise ValueError("SoftLandingSpeed threshold must be finite and nonnegative")
 
     @property
-    def range(self) -> tuple[float, float]:
-        return weighted_range(-self.weight)
+    def bounds(self) -> RewardBounds:
+        return weighted_bounds(-self.weight)
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:

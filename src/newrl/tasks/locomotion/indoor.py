@@ -8,7 +8,7 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 import torch
 
-from newrl.core.mdp import PlaybackChoice
+from newrl.core.mdp import PlaybackChoice, RewardBounds
 from newrl.core.markers import Marker
 from newrl.utils.math import quat_from_yaw, quat_mul
 from .mdp import LocomotionMDP
@@ -184,7 +184,7 @@ class Arrival:
 @dataclass(frozen=True)
 class Travel:
     physical_fields: ClassVar = frozenset({("robot", "body_pose_w"), ("robot", "body_twist_w")})
-    range: ClassVar = (-1.8, 2.8)
+    bounds: ClassVar = RewardBounds(-1.8, 2.8)
     base: int = 0
 
     def _initialize(self, scene):

@@ -8,7 +8,7 @@ import torch
 import warp as wp
 from tensordict import TensorDict
 
-from newrl.core.mdp import MDP
+from newrl.core.mdp import MDP, RewardBounds
 from newrl.sensors.height_map import HeightMap
 from newrl.terrains.hiking import HikingTrack
 from newrl.utils.math import quat_from_yaw, quat_mul, quat_rotate_inverse, yaw_quat
@@ -63,8 +63,8 @@ class HikingProgress:
         return frozenset({(self.entity, "body_pose_w")})
 
     @property
-    def range(self) -> tuple[float, float]:
-        return -float("inf"), self.weight * self._max_step
+    def bounds(self) -> RewardBounds:
+        return RewardBounds(-float("inf"), self.weight * self._max_step)
 
     def _initialize(self, scene: "Scene") -> Self:
         track = _track(scene)

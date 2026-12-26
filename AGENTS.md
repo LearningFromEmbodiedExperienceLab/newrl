@@ -267,9 +267,17 @@ next/
   individual rewards, episode-end flags, and task state such as RNG counters.
   Episode-end flags are boolean. Indices and other unbatched or intermediate
   tensors follow their own API requirements.
-  Reward terms declare a weighted per-step `range`. Its upper bound must be
-  finite once bound to the scene; categorical critics anchor their supports
-  on it. Reward groups concatenate their terms into one vector per group. An
+  Reward terms declare `bounds`: a `RewardBounds` with the weighted extremes of
+  one payment, the payments allowed per episode (`max_payments`) and the fewest
+  steps between them (`min_interval`), or a `PotentialBounds` for discounted
+  potential differences. The upper bound must be finite once bound to the
+  scene. Declare a one-time or spaced payment as such: learners derive their
+  value supports from `RewardGroup.discounted_bounds(gamma)`, and a dense
+  declaration makes them up to `1 / (1 - gamma)` times too wide. The critic must
+  observe whatever decides the remaining payments. Keep large one-time rewards
+  in their own group, since group bounds add up. With the NaN guard enabled,
+  `StatefulEnvironment` raises when a term pays more, or more often, than it
+  declares. Reward groups concatenate their terms into one vector per group. An
   observation group is either all vector terms, flattened and concatenated
   into one vector, or all spatial terms (`spatial = True`, shape `[C, H, W]`,
   shared H, W and dtype) concatenated along channels; mixing them raises.

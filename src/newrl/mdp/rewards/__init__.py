@@ -1,7 +1,7 @@
 """Built-in MDP reward terms."""
 
 from .body import BodyAngularVelocity2, BodyLinearVelocity2, BodyUpright
-from .common import ActionRate, JointTerm, Survival, weighted_range
+from .common import ActionRate, JointTerm, Survival, weighted_bounds
 from .contact import FootSlip, SoftLandingForce, SoftLandingSpeed, StanceFootTilt, UndesiredContact
 from .gait import (
     FeetAirTimeInRange,
@@ -15,7 +15,6 @@ from .joints import JointAcc2, JointDeviation2, JointEnergy1, JointLimit, JointV
 
 # Tests and serializers historically used the leading-underscore name.
 _JointTerm = JointTerm
-_weighted_range = weighted_range
 
 __all__ = (
     "ActionRate",
@@ -41,5 +40,5 @@ __all__ = (
     "Survival",
     "UndesiredContact",
     "_JointTerm",
-    "_weighted_range",
+    "weighted_bounds",
 )

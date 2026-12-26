@@ -152,7 +152,7 @@ class DecomposedTest(unittest.TestCase):
                 restored, step = mdp.step(data, saved, torch.zeros(2, 1), observe=False)
                 torch.testing.assert_close(step, out)
                 torch.testing.assert_close(restored, state)
-        self.assertEqual(rows[-1]['task'][:, 0].tolist(), [mdp.rewards['task'].range[1], 0.])
+        self.assertEqual(rows[-1]['task'][:, 0].tolist(), [mdp.rewards['task'].step_bounds[1], 0.])
         self.assertEqual(rows[3]['shaped_rotation'][0].item(), 0.)
         self.assertGreater(rows[6]['shaped_rotation'][0].item(), 0.)
         for key in mdp.rewards:

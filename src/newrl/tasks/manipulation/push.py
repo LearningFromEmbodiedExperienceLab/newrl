@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING, ClassVar, Self, override
 import torch
 from tensordict import TensorDict
 
-from newrl.mdp.rewards.common import weighted_range
+from newrl.core.mdp import RewardBounds
+from newrl.mdp.rewards.common import weighted_bounds
 from newrl.utils.config import runtime_field
 from newrl.utils.math import (
     normalize,
@@ -199,8 +200,8 @@ class _CappedDistance(_PushTerm):
             raise ValueError(f"{type(self).__name__} cap must be finite and positive")
 
     @property
-    def range(self) -> tuple[float, float]:
-        return weighted_range(-self.weight, 1.0)
+    def bounds(self) -> RewardBounds:
+        return weighted_bounds(-self.weight, 1.0)
 
     def _distance(
         self, physical_state: TensorDict, mdp_state: TensorDict
@@ -279,8 +280,8 @@ class BoxSpeed(_PushTerm):
             raise ValueError("BoxSpeed cap must be finite and positive")
 
     @property
-    def range(self) -> tuple[float, float]:
-        return weighted_range(-self.weight, 1.0)
+    def bounds(self) -> RewardBounds:
+        return weighted_bounds(-self.weight, 1.0)
 
     @property
     @override

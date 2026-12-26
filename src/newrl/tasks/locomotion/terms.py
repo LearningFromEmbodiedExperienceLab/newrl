@@ -7,9 +7,9 @@ from typing import TYPE_CHECKING, ClassVar, Self
 import torch
 from tensordict import TensorDict
 
-from newrl.core.mdp import RewardGroup
+from newrl.core.mdp import RewardBounds, RewardGroup
 from newrl.mdp.observations import BodyAngularVelocity, BodyLinearVelocity
-from newrl.mdp.rewards.common import weighted_range
+from newrl.mdp.rewards.common import weighted_bounds
 from newrl.utils.symmetry import SymmetryTransform
 
 if TYPE_CHECKING:
@@ -47,8 +47,8 @@ class TrackVelocity:
             raise ValueError("TrackVelocity sigma must be finite and positive")
 
     @property
-    def range(self) -> tuple[float, float]:
-        return weighted_range(self.weight, 1.0)
+    def bounds(self) -> RewardBounds:
+        return weighted_bounds(self.weight, 1.0)
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
@@ -84,8 +84,8 @@ class VelocityCommandError:
     weight: float
 
     @property
-    def range(self) -> tuple[float, float]:
-        return weighted_range(-self.weight)
+    def bounds(self) -> RewardBounds:
+        return weighted_bounds(-self.weight)
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:

@@ -224,18 +224,18 @@ class ReturnNormalization(nn.Module):
 class RewardNormalization(ReturnNormalization):
     """Reference return-STD scaling with a maximum-return safeguard, per reward column.
 
-    ``max_step_reward`` gives one positive per-step reward bound per column (a
-    float means one column). Statistics use raw real rewards; bounds come from
-    positive reward-term bounds, without timestep scaling.
+    ``max_return`` gives one positive bound on the discounted raw return per
+    column (a float means one column), derived from the reward terms' declared
+    payments. Statistics use raw real rewards, without timestep scaling.
     """
 
-    def __init__(self, gamma: float, max_step_reward: float | Sequence[float]) -> None:
-        bounds = (max_step_reward,) if isinstance(max_step_reward, int | float) else tuple(max_step_reward)
+    def __init__(self, gamma: float, max_return: float | Sequence[float]) -> None:
+        bounds = (max_return,) if isinstance(max_return, int | float) else tuple(max_return)
         if not bounds or not all(math.isfinite(bound) and bound > 0 for bound in bounds):
-            raise ValueError("Reward normalization requires finite positive reward bounds")
+            raise ValueError("Reward normalization requires finite positive return bounds")
         super().__init__(gamma, groups=len(bounds))
         self.register_buffer(
-            "max_return_bound", torch.tensor(bounds, dtype=torch.float32) / (1 - gamma), persistent=False,
+            "max_return_bound", torch.tensor(bounds, dtype=torch.float32), persistent=False,
         )
         self.register_buffer("sum", torch.zeros(self.groups))
         self.register_buffer("max_return", torch.zeros(self.groups))
@@ -269,11 +269,3 @@ class RewardNormalization(ReturnNormalization):
         # Before two samples the variance is meaningless and sqrt(eps) would be a
         # tiny divisor, so keep raw units until statistics exist.
         return torch.where(self.count < 2.0, 1.0, scale).detach()
-
-
-def step_reward_bound(group: Any) -> float:
-    """Positive per-step upper bound for one bound reward group, or 1 if it is never positive."""
-    total = sum(max(term.range[1], 0.0) for _, term in group.terms)
-    if not math.isfinite(total):
-        raise ValueError("Reward terms need finite upper bounds")
-    return total if total > 0 else 1.0

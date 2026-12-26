@@ -5,6 +5,7 @@ from typing import ClassVar, override
 
 import torch
 
+from newrl.core.mdp import RewardBounds
 from newrl.tasks.locomotion.mdp import VelocityMDP
 from newrl.utils.config import runtime_field
 from newrl.utils.symmetry import SymmetryTransform
@@ -43,8 +44,8 @@ class GaitTracking:
     physical_fields: ClassVar = frozenset({("feet_ground", "loaded"), ("robot", "body_pose_w")})
 
     @property
-    def range(self):
-        return 0., self.weight
+    def bounds(self) -> RewardBounds:
+        return RewardBounds(0., self.weight)
 
     def _initialize(self, scene):
         slots, _ = scene.sensors["feet_ground"].find_bodies(self.feet, preserve_order=True)

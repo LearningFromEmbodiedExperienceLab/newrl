@@ -10,6 +10,8 @@ from typing import Protocol
 import torch
 from tensordict import TensorDict
 
+from .bounds import PotentialBounds, RewardBounds
+
 
 class ObservationTerm(Protocol):
     @property
@@ -32,8 +34,8 @@ TermOutput = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 
 class RewardTerm(Protocol):
     @property
-    def range(self) -> tuple[float, float]:
-        """Lower and upper per-step bounds, including the term's weight.
+    def bounds(self) -> RewardBounds | PotentialBounds:
+        """What the term pays, including its weight, and when.
 
         The upper bound must be finite once the term is bound to a scene. The
         lower bound may be -inf.

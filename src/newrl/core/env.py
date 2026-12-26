@@ -12,7 +12,7 @@ import warp as wp
 from tensordict import TensorDict
 
 from newrl.core.configs import EnvironmentConfig
-from newrl.core.mdp import MDP
+from newrl.core.mdp import MDP, PaymentGuard
 from newrl.core.scene import Scene
 from newrl.solver_adapters import MujocoSimConfig, SteelSim
 from newrl.collision import BoxCollision, MujocoCollisionConfig
@@ -524,6 +524,9 @@ class StatefulEnvironment(_EnvironmentCore):
         self._reset_graphs: dict[
             int, tuple[torch.cuda.CUDAGraph, torch.Tensor, TensorDict, TensorDict, TensorDict]
         ] = {}
+        self._payment_guard = (
+            PaymentGuard(self.mdp.rewards, self.num_envs, self.device) if nan_guard and self.mdp.rewards else None
+        )
 
     @property
     def use_reset_graph(self) -> bool:
@@ -621,6 +624,8 @@ class StatefulEnvironment(_EnvironmentCore):
             self._restore(merged_sim.to(self.device))
             self._refit_camera_bvh()
             self.mdp_state = merged_mdp.to(self.device).clone()
+            if self._payment_guard is not None:
+                self._payment_guard.forget(slice(None) if env_ids is None else env_ids.to(self.device, torch.long))
             physical = self.scene.read(self.state, self.observables)
             result = TensorDict(
                 {"observation": self.mdp.compute_observation(physical, self.mdp_state)},
@@ -638,6 +643,9 @@ class StatefulEnvironment(_EnvironmentCore):
             raise RuntimeError("Call reset() before the first step")
         with self._stream():
             self.mdp_state, result = self._step(step_inputs, self.mdp_state)
+            if self._payment_guard is not None:
+                with self._profile_stage("reward_guard"):
+                    self._payment_guard.check(result)
             if "next" in step_inputs:
                 successor = step_inputs["next"].copy()
                 successor.update(result)
@@ -666,6 +674,8 @@ class StatefulEnvironment(_EnvironmentCore):
             next_mdp_state = mdp_state.clone()
             self._restore(sim_state)
             self.mdp_state = next_mdp_state
+            if self._payment_guard is not None:
+                self._payment_guard.forget()
 
 
 class StatelessEnvironment(_EnvironmentCore):

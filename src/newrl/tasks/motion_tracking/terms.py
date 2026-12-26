@@ -9,8 +9,9 @@ import torch
 import warp as wp
 from tensordict import TensorDict
 
+from newrl.core.mdp import RewardBounds
 from newrl.mdp.observations import BodyHeight
-from newrl.mdp.rewards.common import weighted_range
+from newrl.mdp.rewards.common import weighted_bounds
 from newrl.utils.config import runtime_field
 from newrl.utils.math import quat_rotate_inverse
 
@@ -113,8 +114,8 @@ class TrackBodyMotion:
         return frozenset(fields)
 
     @property
-    def range(self) -> tuple[float, float]:
-        return weighted_range(self.weight, 1.0)
+    def bounds(self) -> RewardBounds:
+        return weighted_bounds(self.weight, 1.0)
 
     def _initialize(self, scene: "Scene") -> Self:
         robot = scene.entities[self.entity]

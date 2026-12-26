@@ -8,11 +8,12 @@ import torch
 import warp as wp
 from tensordict import TensorDict
 
+from newrl.core.mdp import RewardBounds
 from newrl.utils.config import runtime_field
 from newrl.utils.math import yaw_rotate
 
 from ..observations import BodyHeight, BodyLinearVelocity
-from .common import weighted_range
+from .common import weighted_bounds
 
 if TYPE_CHECKING:
     from newrl.core.scene import Scene
@@ -42,10 +43,10 @@ class FeetAirTimeInRange:
             raise ValueError("Air-time thresholds must satisfy 0 <= min < max")
 
     @property
-    def range(self) -> tuple[float, float]:
+    def bounds(self) -> RewardBounds:
         """Use a conservative bound until the scene supplies the foot count."""
         maximum = inf if self._num_feet is None else self._num_feet
-        return weighted_range(self.weight, maximum)
+        return weighted_bounds(self.weight, maximum)
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
@@ -83,13 +84,13 @@ class FeetAirTimeOnContact:
             raise ValueError("Air-time thresholds must satisfy 0 <= threshold < threshold_max")
 
     @property
-    def range(self) -> tuple[float, float]:
+    def bounds(self) -> RewardBounds:
         n = inf if self._num_feet is None else self._num_feet
         lo, hi = -self.threshold * n, (self.threshold_max - self.threshold) * n
         if self.weight == 0.0:
-            return 0.0, 0.0
+            return RewardBounds(0.0, 0.0)
         a, b = self.weight * lo, self.weight * hi
-        return min(a, b), max(a, b)
+        return RewardBounds(min(a, b), max(a, b))
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
@@ -133,11 +134,11 @@ class FeetDutyCycle:
             raise ValueError("cycle_time must be positive and finite")
 
     @property
-    def range(self) -> tuple[float, float]:
+    def bounds(self) -> RewardBounds:
         """The standing branch is signed, so the reward is bounded either way."""
         feet = inf if self._num_feet is None else self._num_feet
         bound = abs(self.weight) * feet * self.cycle_time / 2.0
-        return -bound, bound
+        return RewardBounds(-bound, bound)
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
@@ -189,9 +190,9 @@ class FeetTimingVariance:
             raise ValueError("cap must be positive and finite")
 
     @property
-    def range(self) -> tuple[float, float]:
+    def bounds(self) -> RewardBounds:
         """Each variance peaks at ``cap**2 / 4``, with half the feet at each end."""
-        return weighted_range(-self.weight, self.cap**2 / 2.0)
+        return weighted_bounds(-self.weight, self.cap**2 / 2.0)
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
@@ -240,8 +241,8 @@ class FootClearance:
             raise ValueError("scale must be positive and finite")
 
     @property
-    def range(self) -> tuple[float, float]:
-        return weighted_range(self.weight, 1.0)
+    def bounds(self) -> RewardBounds:
+        return weighted_bounds(self.weight, 1.0)
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
@@ -312,8 +313,8 @@ class RaibertHeuristic:
             raise ValueError("stance_time must be finite and positive")
 
     @property
-    def range(self) -> tuple[float, float]:
-        return weighted_range(-self.weight)
+    def bounds(self) -> RewardBounds:
+        return weighted_bounds(-self.weight)
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:

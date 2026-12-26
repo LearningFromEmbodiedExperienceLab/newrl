@@ -8,10 +8,11 @@ from typing import Self, TYPE_CHECKING
 import torch
 from tensordict import TensorDict
 
+from newrl.core.mdp import RewardBounds
 from newrl.utils.config import runtime_field
 
 from ..observations import BodyAngularVelocity, BodyLinearVelocity
-from .common import weighted_range
+from .common import weighted_bounds
 
 if TYPE_CHECKING:
     from newrl.core.scene import Scene
@@ -32,8 +33,8 @@ class BodyUpright:
     _indices: torch.Tensor | None = runtime_field()
 
     @property
-    def range(self) -> tuple[float, float]:
-        return weighted_range(self.weight, 1.0)
+    def bounds(self) -> RewardBounds:
+        return weighted_bounds(self.weight, 1.0)
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
@@ -74,8 +75,8 @@ class BodyAngularVelocity2:
         )
 
     @property
-    def range(self) -> tuple[float, float]:
-        return weighted_range(-self.weight if any(self.axis) else 0.0)
+    def bounds(self) -> RewardBounds:
+        return weighted_bounds(-self.weight if any(self.axis) else 0.0)
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
@@ -116,8 +117,8 @@ class BodyLinearVelocity2:
         )
 
     @property
-    def range(self) -> tuple[float, float]:
-        return weighted_range(-self.weight if any(self.axis) else 0.0)
+    def bounds(self) -> RewardBounds:
+        return weighted_bounds(-self.weight if any(self.axis) else 0.0)
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:

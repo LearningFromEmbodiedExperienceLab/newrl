@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING, ClassVar, Self, override
 import torch
 from tensordict import TensorDict
 
-from newrl.mdp.rewards.common import weighted_range
+from newrl.core.mdp import RewardBounds
+from newrl.mdp.rewards.common import weighted_bounds
 from newrl.utils.config import runtime_field
 
 from .external_command import ExternalCommandMDP
@@ -133,8 +134,8 @@ class TargetDistance(_TargetTerm):
             raise ValueError("TargetDistance cap must be finite and positive")
 
     @property
-    def range(self) -> tuple[float, float]:
-        return weighted_range(-self.weight, 1.0)
+    def bounds(self) -> RewardBounds:
+        return weighted_bounds(-self.weight, 1.0)
 
     def __call__(
         self, physical_state: TensorDict, mdp_state: TensorDict

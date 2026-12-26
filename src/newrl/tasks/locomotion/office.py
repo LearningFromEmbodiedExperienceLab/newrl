@@ -8,7 +8,7 @@ import torch
 from tensordict import TensorDict
 
 from newrl.core.markers import Marker
-from newrl.core.mdp import RewardGroup
+from newrl.core.mdp import RewardBounds, RewardGroup
 from newrl.utils.config import runtime_field
 from newrl.utils.math import quat_rotate_inverse, yaw_quat
 from newrl.utils.symmetry import SymmetryTransform
@@ -85,9 +85,9 @@ class Progress:
     _nav: _Navigation | None = runtime_field()  # noqa: RUF009
 
     @property
-    def range(self):
+    def bounds(self) -> RewardBounds:
         bound = self._nav.graph.max_distance if self._nav else 0.0
-        return -bound * self.weight, bound * self.weight
+        return RewardBounds(-bound * self.weight, bound * self.weight)
 
     def __call__(self, physical, state):
         _, _, remaining = self._nav.locate(physical, state)
@@ -106,8 +106,8 @@ class ScanHeading:
     _index: int = runtime_field()
 
     @property
-    def range(self):
-        return -float("inf"), 0.0
+    def bounds(self) -> RewardBounds:
+        return RewardBounds(-float("inf"), 0.0)
 
     def _initialize(self, scene):
         (index,), _ = scene.entities["robot"].find_bodies("base_link")
@@ -133,12 +133,14 @@ class ScanHeading:
 @dataclass(frozen=True)
 class Arrival:
     weight: float = 5.0
+    # Payments per episode; None when a new goal follows each arrival.
+    max_payments: int | None = None
     physical_fields: ClassVar = NavigationTargets.physical_fields
     _nav: _Navigation | None = runtime_field()  # noqa: RUF009
 
     @property
-    def range(self):
-        return 0.0, self.weight
+    def bounds(self) -> RewardBounds:
+        return RewardBounds(0.0, self.weight, max_payments=self.max_payments)
 
     def __call__(self, physical, state):
         ground, _, remaining = self._nav.locate(physical, state)
@@ -211,10 +213,11 @@ class OfficeNavigationMDP(LocomotionMDP):
         graph = OfficeGraph(path, bound._nominal_pose.device)
         nav = _Navigation(graph, base, self.height, tuple(bound.terminations.values()))
         bound._nav = nav
+        arrival = {"_nav": nav, "max_payments": 1 if self.terminate_on_success else None}
         bound.rewards["navigation"] = RewardGroup(
             {
-                name: replace(term, _nav=nav)
-                if isinstance(term, (Progress, Arrival))
+                name: replace(term, _nav=nav) if isinstance(term, Progress)
+                else replace(term, **arrival) if isinstance(term, Arrival)
                 else term
                 for name, term in bound.rewards["navigation"].terms
             }

@@ -250,7 +250,7 @@ class GaitRewardTests(unittest.TestCase):
         # Even feet cost nothing; the clip caps the second world's outlier, whose
         # swing variance is then 0.04 and whose stance variance is zero.
         torch.testing.assert_close(reward(physical, None), torch.tensor([[0.0], [-0.08]]))
-        self.assertEqual(reward.range, (-2.0 * 0.4**2 / 2.0, 0.0))
+        self.assertEqual(reward.bounds.step, (-2.0 * 0.4**2 / 2.0, 0.0))
 
     def test_foot_clearance_only_asks_moving_feet_to_lift(self):
         reward = FootClearance(

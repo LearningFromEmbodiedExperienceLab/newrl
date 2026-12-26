@@ -8,10 +8,11 @@ import torch
 import warp as wp
 from tensordict import TensorDict
 
+from newrl.core.mdp import RewardBounds
 from newrl.utils.config import runtime_field
 
 from ..observations import JointVelocity
-from .common import JointTerm, resolve_joint_indices, weighted_range
+from .common import JointTerm, resolve_joint_indices, weighted_bounds
 
 if TYPE_CHECKING:
     from newrl.core.scene import Scene
@@ -102,8 +103,8 @@ class JointLimit:
         return frozenset({(self.entity, "joint_pos")})
 
     @property
-    def range(self) -> tuple[float, float]:
-        return weighted_range(-self.weight)
+    def bounds(self) -> RewardBounds:
+        return weighted_bounds(-self.weight)
 
     def _initialize(self, scene: "Scene") -> Self:
         robot = scene.entities[self.entity]

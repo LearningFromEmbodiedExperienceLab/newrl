@@ -280,10 +280,9 @@ class SuperMimic(nn.Module):
             nn.init.zeros_(critic.head.weight)
             nn.init.zeros_(critic.head.bias)
         self.wm = ExplicitWorldModel(representation, action_dim, config.wm_hidden, dynamics, config.amp)
-        reward_bound = sum(max(term.range[1], 0.) for group in mdp.rewards.values() for _, term in group.terms)
-        self.return_norm = RewardNormalization(
-            config.gamma, reward_bound if config.normalize_reward and reward_bound > 0 else 1.,
-        )
+        max_return = (sum(group.discounted_bounds(config.gamma)[1] for group in mdp.rewards.values())
+                      if config.normalize_reward else 0.)
+        self.return_norm = RewardNormalization(config.gamma, max_return or 1 / (1 - config.gamma))
         self.to(self.device)
         capture_wm = config.capture_wm_update and self.device.type == 'cuda'
         capture_policy = config.capture_policy_critic_update and self.device.type == 'cuda'

@@ -77,7 +77,7 @@ class HindsightTests(unittest.TestCase):
             stats = her.relabel(batch, batch['hindsight'][:, -1], batch['next', 'observation'][:, -1], yes, yes)
             torch.testing.assert_close(batch['observation'], expected['observation'])
             torch.testing.assert_close(batch['next'], expected['next'])
-            self.assertEqual(batch['next', 'reward', 'task'][:, -1, 0].tolist(), [mdp.rewards['task'].range[1], 0., 0.])
+            self.assertEqual(batch['next', 'reward', 'task'][:, -1, 0].tolist(), [mdp.rewards['task'].step_bounds[1], 0., 0.])
             self.assertAlmostEqual(stats['her/success'].item(), 1/3)
             cfg = SACConfig(her_ratio=1., prior_data_ratio=.5, batch_size=6, actor_hidden=(8,), critic_hidden=(8,))
             width = batch['observation', 'command'].size(-1)
@@ -110,7 +110,7 @@ class HindsightTests(unittest.TestCase):
         self.assertFalse(rewards['sparse_rotation'][:, 1:].any())
         self.assertEqual(rewards['sparse_recovery'][:, -1, 0].tolist(), [2., 0., 0.])
         self.assertFalse(rewards['task'][:, :-1].any())
-        self.assertEqual(rewards['task'][:, -1, 0].tolist(), [cfg.mdp.rewards['task'].range[1], 0., 0.])
+        self.assertEqual(rewards['task'][:, -1, 0].tolist(), [cfg.mdp.rewards['task'].step_bounds[1], 0., 0.])
         self.assertEqual(data['next', 'observation', 'command'][1, -1, -1].item(), 2.)
 
     def test_full_range_projection_and_reset_origins(self):

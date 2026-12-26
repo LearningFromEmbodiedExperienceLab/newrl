@@ -12,8 +12,9 @@ from typing import TYPE_CHECKING, ClassVar, Self, override
 import torch
 from tensordict import TensorDict
 
+from newrl.core.mdp import RewardBounds
 from newrl.mdp.observations import BodyHeight, ProjectedGravity
-from newrl.mdp.rewards import _weighted_range
+from newrl.mdp.rewards import weighted_bounds
 from newrl.tasks.locomotion.mdp import VelocityMDP
 from newrl.utils.config import runtime_field
 from newrl.utils.symmetry import SymmetryTransform
@@ -215,8 +216,8 @@ class TrackBodyHeight:
     sigma: float
 
     @property
-    def range(self) -> tuple[float, float]:
-        return _weighted_range(self.weight, 1.0)
+    def bounds(self) -> RewardBounds:
+        return weighted_bounds(self.weight, 1.0)
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
@@ -243,8 +244,8 @@ class TrackBodyPitch:
     sigma: float
 
     @property
-    def range(self) -> tuple[float, float]:
-        return _weighted_range(self.weight, 1.0)
+    def bounds(self) -> RewardBounds:
+        return weighted_bounds(self.weight, 1.0)
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:

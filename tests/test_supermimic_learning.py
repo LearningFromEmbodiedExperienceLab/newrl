@@ -13,7 +13,7 @@ from newrl.algos.common.replay import ReplayBuffer
 from newrl.algos.common.normalization import RewardNormalization
 from newrl.algos.supermimic.supermimic import lambda_returns
 from newrl.core.configs import EnvironmentConfig
-from newrl.core.mdp import MDP, ObservationGroup, RewardGroup
+from newrl.core.mdp import MDP, ObservationGroup, RewardBounds, RewardGroup
 from newrl.mdp.observations import JointPosition, JointTorque, JointVelocity
 from newrl.mdp.episode_ends import Timeout
 from newrl.mdp.rewards import ActionRate
@@ -26,7 +26,7 @@ class LearningTests(unittest.TestCase):
         def height(physical, memory):
             return -(physical['robot','body_pose_w'][..., 0, 2:3] - 1.25).square()
         height.physical_fields = frozenset({('robot','body_pose_w')})
-        height.range = (-float('inf'),0.)
+        height.bounds = RewardBounds(-float('inf'),0.)
         self.cfg = SuperMimicConfig(
             residual_action=False,
             wm_observations={}, optim='adamw', critic_optim='adamw', normalize_reward=False,
@@ -231,7 +231,7 @@ class LearningTests(unittest.TestCase):
             torch.testing.assert_close(first['state'],second['state'])
 
     def test_reward_normalization_matches_return_std_and_resets_boundaries(self):
-        norm = RewardNormalization(.5,2.)
+        norm = RewardNormalization(.5,4.)
         reward = torch.tensor([[[1.],[2.],[3.]],[[2.],[1.],[1.]]])
         done = torch.tensor([[[False],[True],[False]],[[False],[False],[False]]])
         norm.update(reward,done)

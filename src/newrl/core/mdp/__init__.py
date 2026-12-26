@@ -1,5 +1,6 @@
 from .actions import Action, ActionChannel, ActionConfig, ActionLayout
 from .base import MDP, PlaybackChoice
+from .bounds import PaymentGuard, PotentialBounds, RewardBounds, RewardBoundsError
 from .groups import ObservationGroup, RewardGroup
 from .history import History
 from .perturbations import Perturbation, PerturbationConfig
@@ -16,9 +17,13 @@ __all__ = [
     "MetricTerm",
     "ObservationGroup",
     "ObservationTerm",
+    "PaymentGuard",
     "PlaybackChoice",
+    "PotentialBounds",
     "Perturbation",
     "PerturbationConfig",
+    "RewardBounds",
+    "RewardBoundsError",
     "RewardGroup",
     "RewardTerm",
     "TermOutput",

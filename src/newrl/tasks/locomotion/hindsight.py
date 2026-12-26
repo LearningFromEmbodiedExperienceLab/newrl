@@ -45,13 +45,21 @@ class GoalSlots:
         return mdp_state['velocity_command'].new_zeros((*mdp_state.batch_size, 1 + self.width))
 
 
+def _union(first, second):
+    return min(first[0], second[0]), max(first[1], second[1])
+
+
 class MixedTracking(RewardGroup):
+    """Declare the relabeled target tracking alongside the native velocity terms."""
+
     @property
     @override
-    def range(self):
-        low, high = super().range
-        target_low, target_high = twist_tracking('robot', 'base').range
-        return min(low, target_low), max(high, target_high)
+    def step_bounds(self):
+        return _union(super().step_bounds, twist_tracking('robot', 'base').step_bounds)
+
+    @override
+    def discounted_bounds(self, gamma):
+        return _union(super().discounted_bounds(gamma), twist_tracking('robot', 'base').discounted_bounds(gamma))
 
 
 def bind_hindsight(mdp, scene):

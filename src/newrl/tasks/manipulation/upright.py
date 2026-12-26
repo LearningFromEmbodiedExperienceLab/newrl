@@ -9,7 +9,8 @@ import torch
 import warp as wp
 from tensordict import TensorDict
 
-from newrl.mdp.rewards.common import weighted_range
+from newrl.core.mdp import RewardBounds
+from newrl.mdp.rewards.common import weighted_bounds
 from newrl.utils.config import runtime_field
 from newrl.utils.math import (
     quat_mul,
@@ -263,8 +264,8 @@ class ObjectUprightness:
         return frozenset({(self.object_entity, "body_pose_w")})
 
     @property
-    def range(self) -> tuple[float, float]:
-        return weighted_range(-self.weight, 2.0 if self.upright == "vertical" else 1.0)
+    def bounds(self) -> RewardBounds:
+        return weighted_bounds(-self.weight, 2.0 if self.upright == "vertical" else 1.0)
 
     def _initialize(self, scene: "Scene") -> Self:
         obj = scene.entities[self.object_entity].root_body_index(scene.model)
@@ -295,8 +296,8 @@ class BodyObjectDistance(_ObjectTerm):
             raise ValueError("BodyObjectDistance cap must be finite and positive")
 
     @property
-    def range(self) -> tuple[float, float]:
-        return weighted_range(-self.weight, 1.0)
+    def bounds(self) -> RewardBounds:
+        return weighted_bounds(-self.weight, 1.0)
 
     def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
         robot, obj = self._poses(physical_state)

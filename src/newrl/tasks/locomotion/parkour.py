@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, ClassVar, Self, override
 import torch
 from tensordict import TensorDict
 
-from newrl.core.mdp import PlaybackChoice
+from newrl.core.mdp import PlaybackChoice, RewardBounds
 from newrl.mdp.observations import BodyLinearVelocity
 from newrl.terrains.parkour import FINISH
 from newrl.utils.symmetry import SymmetryTransform
@@ -182,8 +182,8 @@ class CourseTracking:
         return self.velocity.physical_fields
 
     @property
-    def range(self) -> tuple[float, float]:
-        return -self.stall_weight, self.weight
+    def bounds(self) -> RewardBounds:
+        return RewardBounds(-self.stall_weight, self.weight)
 
     def _initialize(self, scene: "Scene") -> Self:
         return replace(self, velocity=self.velocity._initialize(scene))
@@ -297,8 +297,8 @@ class DirectionTracking:
     physical_fields: ClassVar[frozenset] = frozenset({("robot", "body_pose_w"), ("robot", "body_twist_w")})
 
     @property
-    def range(self) -> tuple[float, float]:
-        return -1.7 - self.stall_weight, 2.2
+    def bounds(self) -> RewardBounds:
+        return RewardBounds(-1.7 - self.stall_weight, 2.2)
 
     def _initialize(self, scene: "Scene") -> Self:
         (base,), _ = scene.entities["robot"].find_bodies("base_link")
@@ -330,8 +330,8 @@ class PrecisionTouchdown:
     )
 
     @property
-    def range(self) -> tuple[float, float]:
-        return 0., 4 * self.weight
+    def bounds(self) -> RewardBounds:
+        return RewardBounds(0., 4 * self.weight)
 
     def _initialize(self, scene: "Scene") -> Self:
         meta = scene.terrain.meta
@@ -364,8 +364,8 @@ class StanceWidth:
     physical_fields: ClassVar = frozenset({("robot", "body_pose_w")})
 
     @property
-    def range(self) -> tuple[float, float]:
-        return -float("inf"), 0.
+    def bounds(self) -> RewardBounds:
+        return RewardBounds(-float("inf"), 0.)
 
     def _initialize(self, scene: "Scene") -> Self:
         robot = scene.entities["robot"]

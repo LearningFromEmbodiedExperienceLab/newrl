@@ -184,6 +184,39 @@ any group named by an optional `extra_obs_keys` on the learner config. A
 learner with an auxiliary module, such as a supervised state estimator, lists
 that module's inputs and targets there so they survive the pruning.
 
+### Reward payment bounds
+
+A reward's per-step maximum does not say how large its return can be. A success
+bonus of 150 paid once has a discounted return of at most 150. The same number
+paid at every step reaches 15,000 at `gamma=0.99`. A support sized for the
+second leaves the first one atom of resolution. Reward terms therefore declare
+when they pay:
+
+| declaration | meaning | largest return |
+| --- | --- | --- |
+| `RewardBounds(low, high)` | any step | `high / (1 - gamma)` |
+| `RewardBounds(low, high, max_payments=N)` | at most `N` times per episode | `high * (1 - gamma^N) / (1 - gamma)` |
+| `RewardBounds(low, high, min_interval=m)` | at least `m` steps apart | `high / (1 - gamma^m)` |
+| both | `N` payments, `m` steps apart | `high * (1 - gamma^(mN)) / (1 - gamma^m)` |
+| `PotentialBounds(low, high, gamma)` | `gamma * potential(next) - potential(now)` | `high - low` |
+
+A payment is any step with a nonzero reward. `low` and `high` include the
+weight. A learner whose `gamma` differs from a `PotentialBounds` discount raises,
+because the shaping would then change the task.
+
+Give a large one-time reward its own group. Each group has its own value head,
+and one large bound in a shared group costs the other terms their resolution.
+
+For limited or spaced payments, the critic must observe what decides the
+remaining ones, such as an already-paid flag, a count, or a cooldown. Two states
+that differ only in this have different values, and no check can detect that the
+observation is missing.
+
+With `nan_guard=true`, the stateful environment counts payments per world and
+raises `RewardBoundsError` when a term pays more, or more often, than declared.
+A world restored mid-episode counts from the restored state. Imagined and
+stateless rollouts are not checked.
+
 ### PPO backbones
 
 The default `algo.backbone.kind=mlp` preserves the dense MLP. Select
@@ -414,10 +447,11 @@ episodes, so `alpha` moves early in a run. Set
 times `1 - gamma`.
 
 Categorical critics (`c51`, `classification`) keep `algo.num_atoms` uniformly
-spaced atoms per head. Every reward term declares a per-step `range` whose upper
-bound is finite, so a reward group's value lies in
-`[min(0, low), max(0, high)]`, with zero covering termination. Task heads anchor
-the finite ends of that interval. An infinite lower bound, and both ends of the
+spaced atoms per head. Every reward term declares `bounds`: the weighted extremes
+of one payment and when it may be paid. From these a reward group's discounted
+return, zero included for termination, has bounds at the learner's `gamma`
+(`RewardGroup.discounted_bounds`). Task heads anchor the finite ends of that
+interval. See [reward payment bounds](#reward-payment-bounds). An infinite lower bound, and both ends of the
 entropy head, adapt to the scalar Bellman targets of each critic update: an end
 moves toward the `algo.support_quantile` (or `1 - support_quantile`) target at
 `algo.support_expand_rate` when that widens the support and at
@@ -431,9 +465,14 @@ critic gives states that end the episode a living value. Adaptive ends start
 `algo.support_initial_span` from the opposite end, or at zero when that is
 farther. Supports extend `algo.support_margin` core widths beyond each end.
 `critic/value_terminated` reads 0 in a batch without terminated rows.
-`critic/support_clip` logs the fraction of targets outside the support that
-built them, and `critic/support_low/<head>` and `critic/support_high/<head>` the
-current ends. Replay stores
+`critic/clip_low/<head>` and `critic/clip_high/<head>` log the target
+probability mass that projection moved onto each end, and `critic/support_clip`
+their sum for the worst head. An anchored end that clips means a wrong
+declaration; adaptive ends clip about `algo.support_quantile`.
+`critic/atoms/<head>` is the number of atoms the head's values effectively
+occupy. Near one, the support is too wide to tell states apart.
+`critic/support_low/<head>` and `critic/support_high/<head>` are the current
+ends. Replay stores
 `algo.buffer_steps` control steps per world and samples windows of
 `algo.n_steps` transitions.
 With `n_steps > 1`, the last critic update of each iteration logs the off-policy

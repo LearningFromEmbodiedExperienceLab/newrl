@@ -8,7 +8,7 @@ import torch
 from tensordict import TensorDict
 
 from newrl.core.scene import RobotEntity
-from newrl.core.mdp import MDP, ObservationGroup, RewardGroup
+from newrl.core.mdp import MDP, ObservationGroup, RewardBounds, RewardGroup
 from newrl.mdp.metrics import BodyContactCount
 from newrl.mdp.episode_ends import HeightTermination, TiltTermination, Timeout
 from newrl.mdp.observations import BodyHeight, BodyLinearVelocity, ProjectedGravity
@@ -67,7 +67,7 @@ class MDPTests(unittest.TestCase):
         penalty = -2.0 * (math.cos(math.radians(10)) - math.cos(math.radians(30)))
         expected = torch.tensor([0., 0., penalty, 2 * penalty, 0.])
         torch.testing.assert_close(term(physical, TensorDict({}, [5])), expected[:, None])
-        self.assertEqual(term.range, (-4.0 * (1.0 + math.cos(math.radians(10))), 0.0))
+        self.assertEqual(term.bounds.step, (-4.0 * (1.0 + math.cos(math.radians(10))), 0.0))
         self.assertEqual(term.physical_fields, frozenset({("robot", "projected_gravity"), ("feet", "loaded")}))
         with self.assertRaises(ValueError):
             StanceFootTilt("feet", weight=1.0, tolerance_deg=-1.0)
@@ -164,7 +164,7 @@ class MDPTests(unittest.TestCase):
         gravity = torch.tensor([[[0.0, 0.0, -1.0]], [[0.0, 0.0, 0.0]], [[0.0, 0.0, 1.0]]])
         physical = TensorDict({"robot": {"projected_gravity": gravity}}, [3])
         torch.testing.assert_close(reward(physical, state), torch.tensor([[2.0], [0.0], [0.0]]))
-        self.assertEqual(reward.range, (0.0, 2.0))
+        self.assertEqual(reward.bounds.step, (0.0, 2.0))
         self.assertEqual(reward.physical_fields, frozenset({("robot", "projected_gravity")}))
 
     def test_velocity_independent_resampling_and_replay(self):
@@ -377,7 +377,7 @@ class MDPTests(unittest.TestCase):
             def term(physical_state, mdp_state):
                 return torch.full((*mdp_state.batch_size, 1), value)
 
-            term.range = (value, value)
+            term.bounds = RewardBounds(value, value)
             return term
 
         mdp = MDP(
@@ -503,12 +503,12 @@ class RewardRangeTests(unittest.TestCase):
         self.assertEqual(
             linear.physical_fields, {("robot", "body_twist_w"), ("robot", "body_pose_w")}
         )
-        self.assertEqual(angular.range, (-float("inf"), 0.0))
+        self.assertEqual(angular.bounds.step, (-float("inf"), 0.0))
         self.assertEqual(
-            BodyLinearVelocity2("robot", "base", -1.0).range, (0.0, float("inf"))
+            BodyLinearVelocity2("robot", "base", -1.0).bounds.step, (0.0, float("inf"))
         )
         self.assertEqual(
-            BodyAngularVelocity2("robot", "base", 1.0, axis=(0.0, 0.0, 0.0)).range,
+            BodyAngularVelocity2("robot", "base", 1.0, axis=(0.0, 0.0, 0.0)).bounds.step,
             (0.0, 0.0),
         )
 
@@ -540,7 +540,7 @@ class RewardRangeTests(unittest.TestCase):
             "feet", weight=2.0, stance_time=0.5, _root=0, _indices=torch.tensor([1, 2]),
             _nominal=neutral,
         )
-        self.assertEqual(term.range, (-float("inf"), 0.0))
+        self.assertEqual(term.bounds.step, (-float("inf"), 0.0))
         # Root yaw is +90°, so a yaw-frame offset (x, y) is world (-y, x).
         half = 2 ** -0.5
         pose = torch.zeros(1, 3, 7)
@@ -650,31 +650,31 @@ class RewardRangeTests(unittest.TestCase):
 
     def test_penalty_ranges_follow_weight_sign(self):
         for penalty in (ActionRate, JointAcc2, JointEnergy1, JointVel2, JointDeviation2):
-            self.assertEqual(penalty(weight=2.0).range, (-float("inf"), 0.0))
-            self.assertEqual(penalty(weight=-2.0).range, (0.0, float("inf")))
-            self.assertEqual(penalty(weight=0.0).range, (0.0, 0.0))
-        self.assertEqual(FootSlip("feet", weight=2.0).range, (-float("inf"), 0.0))
-        self.assertEqual(SoftLandingForce("feet", weight=2.0, threshold=50.0).range, (-float("inf"), 0.0))
+            self.assertEqual(penalty(weight=2.0).bounds.step, (-float("inf"), 0.0))
+            self.assertEqual(penalty(weight=-2.0).bounds.step, (0.0, float("inf")))
+            self.assertEqual(penalty(weight=0.0).bounds.step, (0.0, 0.0))
+        self.assertEqual(FootSlip("feet", weight=2.0).bounds.step, (-float("inf"), 0.0))
+        self.assertEqual(SoftLandingForce("feet", weight=2.0, threshold=50.0).bounds.step, (-float("inf"), 0.0))
 
     def test_tracking_and_bound_air_time_ranges(self):
         velocity = BodyLinearVelocity("robot", "base")
-        self.assertEqual(TrackVelocity(velocity, slice(2), 0.5, 1.0).range, (0.0, 0.5))
-        self.assertEqual(TrackVelocity(velocity, slice(2), -0.5, 1.0).range, (-0.5, 0.0))
-        self.assertEqual(TrackVelocity(velocity, slice(2), 0.5, 1.0, auto_scale=True).range, (0.0, 0.5))
-        self.assertEqual(VelocityCommandError(velocity, slice(2), 0.5).range, (-float("inf"), 0.0))
+        self.assertEqual(TrackVelocity(velocity, slice(2), 0.5, 1.0).bounds.step, (0.0, 0.5))
+        self.assertEqual(TrackVelocity(velocity, slice(2), -0.5, 1.0).bounds.step, (-0.5, 0.0))
+        self.assertEqual(TrackVelocity(velocity, slice(2), 0.5, 1.0, auto_scale=True).bounds.step, (0.0, 0.5))
+        self.assertEqual(VelocityCommandError(velocity, slice(2), 0.5).bounds.step, (-float("inf"), 0.0))
         scene = SimpleNamespace(
             resolve_physical_fields=lambda _: None,
             sensors={"feet": SimpleNamespace(body_ids=torch.zeros(2, 4))},
         )
         air_time = FeetAirTimeInRange("feet", weight=0.5)
-        self.assertEqual(air_time.range, (0.0, float("inf")))
-        self.assertEqual(air_time._initialize(scene).range, (0.0, 2.0))
-        self.assertEqual(FeetAirTimeInRange("feet", weight=-0.5)._initialize(scene).range, (-2.0, 0.0))
+        self.assertEqual(air_time.bounds.step, (0.0, float("inf")))
+        self.assertEqual(air_time._initialize(scene).bounds.step, (0.0, 2.0))
+        self.assertEqual(FeetAirTimeInRange("feet", weight=-0.5)._initialize(scene).bounds.step, (-2.0, 0.0))
         on_contact = FeetAirTimeOnContact("feet", weight=0.5, threshold=0.5, threshold_max=1.0)
-        self.assertEqual(on_contact.range, (-float("inf"), float("inf")))
-        self.assertEqual(on_contact._initialize(scene).range, (-1.0, 1.0))
+        self.assertEqual(on_contact.bounds.step, (-float("inf"), float("inf")))
+        self.assertEqual(on_contact._initialize(scene).bounds.step, (-1.0, 1.0))
         self.assertEqual(
-            FeetAirTimeOnContact("feet", weight=-0.5, threshold=0.5, threshold_max=1.0)._initialize(scene).range,
+            FeetAirTimeOnContact("feet", weight=-0.5, threshold=0.5, threshold_max=1.0)._initialize(scene).bounds.step,
             (-1.0, 1.0),
         )
 

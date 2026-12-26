@@ -13,9 +13,9 @@ from tensordict import TensorDict
 from newrl.algos.sac import Critic, SAC, SACConfig
 from tests.helpers import assert_capture_matches_eager
 from newrl.algos.common.batch import stack_groups
-from newrl.algos.common.normalization import RewardNormalization, step_reward_bound
+from newrl.algos.common.normalization import RewardNormalization
 from newrl.algos.common.support import ValueSupport
-from newrl.core.mdp import RewardGroup
+from newrl.core.mdp import RewardBounds, RewardGroup
 from newrl.mdp.rewards import Survival
 from newrl.algos.common.policy_evaluation import n_step_return
 from newrl.algos.common.modules import hold_out_net, std_ceiling_penalty
@@ -31,11 +31,10 @@ class SACCriticTests(unittest.TestCase):
         self.assertFalse(SACConfig().normalize_reward)
         with self.assertRaisesRegex(ValueError, "scalar critic"):
             SACConfig(critic="c51", normalize_reward=True)
-        self.assertEqual(step_reward_bound(RewardGroup({"survival": Survival(1.5)})), 1.5)
         cfg = SACConfig(critic="scalar", actor_hidden=(8,), critic_hidden=(8,),
                         policy_obs_keys=("obs",), critic_obs_keys=("obs",),
                         batch_size=4, n_steps=1, num_critics=1, gamma=0.5, normalize_reward=True)
-        learner = SAC(cfg, 1, 1, 1, ("reward",), 1, reward_ranges=((-math.inf, 2.0),))
+        learner = SAC(cfg, 1, 1, 1, ("reward",), 1, return_bounds=((-math.inf, 4.0),))
         learner.return_norm.update(torch.full((2, 16, 1), 4.0), torch.zeros(2, 16, 1, dtype=torch.bool))
         scale = learner.return_norm.scale()[0]
         self.assertGreater(float(scale), 1.0)
@@ -101,7 +100,7 @@ class SACCriticTests(unittest.TestCase):
                 prediction = agent.critic(obs, action)
                 # Two reward groups plus the entropy head.
                 self.assertEqual(prediction.shape[-2], 3)
-                target, _ = agent.critic.target(
+                target, _, _ = agent.critic.target(
                     prediction.detach(), torch.randn(7, 3), torch.ones(7, 1) * 0.9, agent._support(),
                 )
                 loss = agent.critic.loss(prediction, target)
@@ -434,7 +433,7 @@ class SACCriticTests(unittest.TestCase):
                     values = critic.values(predictions, support)
                     reduced = values.min(-2).values if aggregation == "min" else values.mean(-2)
                     reward = torch.tensor([[0.2, -0.4]]).expand(7, -1)
-                    target, scalar = critic.target(predictions, reward, torch.full((7, 1), 0.5), support)
+                    target, scalar, _ = critic.target(predictions, reward, torch.full((7, 1), 0.5), support)
                     expected = reward + 0.5 * reduced
                     torch.testing.assert_close(scalar, expected)
                     if kind != "scalar":
@@ -475,7 +474,7 @@ class SACCriticTests(unittest.TestCase):
                 obs, action = torch.randn(7, 3), torch.randn(7, 2)
                 predictions = critic(obs, action)
                 reward = torch.tensor([[0.2, -0.4]]).expand(7, -1)
-                target, _ = critic.target(predictions, reward, torch.zeros(7, 1), support)
+                target, _, _ = critic.target(predictions, reward, torch.zeros(7, 1), support)
                 if kind == "scalar":
                     torch.testing.assert_close(target, reward)
                 else:
@@ -494,7 +493,7 @@ class SACCriticTests(unittest.TestCase):
         cfg = SACConfig(critic="scalar", actor_hidden=(8,), critic_hidden=(8,), num_critics=1,
                         policy_obs_keys=("obs",), critic_obs_keys=("obs",), batch_size=4,
                         n_steps=1, normalize_reward=True, normalize_policy_value=False, gamma=0.5)
-        learner = SAC(cfg, 1, 1, 2, ("a", "b"), 1, reward_ranges=((0.0, 1.0), (-math.inf, 0.0)))
+        learner = SAC(cfg, 1, 1, 2, ("a", "b"), 1, return_bounds=((0.0, 2.0), (-math.inf, 0.0)))
         reward = torch.cat((torch.full((2, 16, 1), 4.0), torch.full((2, 16, 1), -0.1)), -1)
         learner.return_norm.update(reward * torch.rand_like(reward), torch.zeros(2, 16, 1, dtype=torch.bool))
         divisor = learner._reward_divisor()
@@ -543,7 +542,7 @@ class SACCriticTests(unittest.TestCase):
                 make(**overrides)
 
     def test_reward_normalization_keeps_raw_units_until_two_samples(self):
-        norm = RewardNormalization(0.9, 2.0)
+        norm = RewardNormalization(0.9, 20.0)
         torch.testing.assert_close(norm.scale(), torch.ones(1))
         norm.update(torch.full((1, 1, 1), 3.0), torch.zeros(1, 1, 1, dtype=torch.bool))
         torch.testing.assert_close(norm.scale(), torch.ones(1))
@@ -556,7 +555,7 @@ class SACCriticTests(unittest.TestCase):
         cfg = SACConfig(critic="scalar", actor_hidden=(8,), critic_hidden=(8,), num_critics=1,
                         policy_obs_keys=("obs",), critic_obs_keys=("obs",), batch_size=4,
                         n_steps=1, normalize_reward=True, gamma=0.5)
-        ranges = ((0.0, 1.0), (-math.inf, 0.0))
+        bounds = ((0.0, 2.0), (-math.inf, 0.0))
         reward = torch.rand(2, 16, 2) * torch.tensor([4.0, -0.1])
         done = torch.zeros(2, 16, 1, dtype=torch.bool)
         batch = TensorDict({"observation": {"obs": torch.randn(4, 1)},
@@ -564,13 +563,13 @@ class SACCriticTests(unittest.TestCase):
         losses = []
         for factor in (1.0, 1000.0):
             torch.manual_seed(0)
-            learner = SAC(cfg, 1, 1, 2, ("a", "b"), 1, reward_ranges=ranges)
+            learner = SAC(cfg, 1, 1, 2, ("a", "b"), 1, return_bounds=bounds)
             for step in range(16):
                 learner.return_norm.update(factor * reward[:, step:step + 1], done[:, step:step + 1])
                 learner.value_norm.update(factor * reward[:, step:step + 1].sum(-1, keepdim=True),
                                           done[:, step:step + 1])
             # Task heads convert with D_g / S, where S is the total discounted-return std.
-            total = RewardNormalization(0.5, 1.0)
+            total = RewardNormalization(0.5, 2.0)
             total.update(factor * reward.sum(-1, keepdim=True), done)
             expected = learner._reward_divisor() / total.scale()
             torch.testing.assert_close(learner._value_scale(), torch.cat((expected, torch.ones(1))))
@@ -591,8 +590,7 @@ class SACCriticTests(unittest.TestCase):
         # Targets far below every head; one outlier above is outside the quantile.
         targets = torch.linspace(-5, -4, 21).unsqueeze(-1).repeat(1, 3)
         targets[-1] = 100.0
-        clipped = support.update(targets, torch.zeros(21, dtype=torch.bool))
-        torch.testing.assert_close(clipped, torch.tensor(1.0))
+        support.update(targets, torch.zeros(21, dtype=torch.bool))
         # The 0.1 and 0.9 quantiles of 21 sorted targets are entries 2 and 18.
         low, high = -4.9, -4.1
         torch.testing.assert_close(support.core[0], torch.tensor([0., 2.]))
@@ -672,7 +670,7 @@ class SACCriticTests(unittest.TestCase):
                         n_steps=1, num_critics=1)
         # Unbounded penalties below, as in locomotion reward groups.
         learner = SAC(cfg, 1, 1, 2, ("tracking", "regularization"), 1,
-                      reward_ranges=((-math.inf, 3.7), (-math.inf, 1.0)))
+                      return_bounds=((-math.inf, 370.0), (-math.inf, 100.0)))
         # Living-value targets, with a terminating row in every other batch: far
         # rarer than the quantile, as in the G1 runs whose supports drifted.
         terminal_reward = torch.tensor([0.01, -0.08, 0.0])
@@ -685,18 +683,19 @@ class SACCriticTests(unittest.TestCase):
         support = learner._support()
         reward = terminal_reward.expand(4, 3)
         predictions = learner.critic(torch.zeros(4, 1), torch.zeros(4, 2)).float()
-        probabilities, scalar = learner.critic.target(predictions, reward, torch.zeros(4, 1), support)
+        probabilities, scalar, _ = learner.critic.target(predictions, reward, torch.zeros(4, 1), support)
         torch.testing.assert_close(scalar, reward)
         # The projection keeps the target's mean, so the critic can learn it.
         torch.testing.assert_close((probabilities * support).sum(-1), reward, atol=1e-5, rtol=0)
 
-    def test_categorical_supports_anchor_reward_ranges(self):
+    def test_categorical_supports_anchor_return_bounds(self):
         cfg = SACConfig(critic="c51", num_atoms=11, actor_hidden=(8,), critic_hidden=(8,),
                         policy_obs_keys=("obs",), critic_obs_keys=("obs",), batch_size=4,
                         n_steps=1, support_margin=0.1, gamma=0.5)
-        ranges = ((0.0, 2.5), (1.0, 1.0), (-math.inf, 0.4))
-        learner = SAC(cfg, 1, 1, 2, ("tracking", "survival", "penalty"), 1, reward_ranges=ranges)
-        # Values span zero (termination) and the per-step bounds; only infinite ends adapt.
+        # Raw returns at gamma = 0.5 are twice the per-step critic units.
+        bounds = ((0.0, 5.0), (0.0, 2.0), (-math.inf, 0.8))
+        learner = SAC(cfg, 1, 1, 2, ("tracking", "survival", "penalty"), 1, return_bounds=bounds)
+        # Only infinite ends adapt.
         torch.testing.assert_close(learner.value_support.core[:3],
                                    torch.tensor([[0.0, 2.5], [0.0, 1.0], [-0.6, 0.4]]))
         obs = torch.zeros(4, 1, 1)
@@ -713,17 +712,22 @@ class SACCriticTests(unittest.TestCase):
             "target_smoothing_noise": torch.zeros(4, 1, 2),
         }, batch_size=[4, 1])
         metrics = learner._update_critic_batch(batch)
-        self.assertGreater(float(metrics["critic/support_clip"]), 0.0)
+        # The penalty's whole target lies below its adaptive end; tracking never clips.
+        torch.testing.assert_close(metrics["critic/clip_low/penalty"], torch.tensor(1.0))
+        torch.testing.assert_close(metrics["critic/support_clip"], torch.tensor(1.0))
+        for end in ("low", "high"):
+            self.assertEqual(float(metrics[f"critic/clip_{end}/tracking"]), 0.0)
+        self.assertGreater(float(metrics["critic/atoms/tracking"]), 1.0)
         self.assertLess(float(metrics["critic/support_low/penalty"]), -0.6 - 0.1)
         torch.testing.assert_close(metrics["critic/support_high/tracking"], torch.tensor(2.75))
         torch.testing.assert_close(metrics["critic/support_low/survival"], torch.tensor(-0.1))
         self.assertIn("critic/support_high/entropy", metrics.keys())
-        with self.assertRaisesRegex(ValueError, "finite reward upper"):
-            SAC(cfg, 1, 1, 2, ("a",), 1, reward_ranges=((0.0, math.inf),))
+        with self.assertRaisesRegex(ValueError, "finite upper end"):
+            SAC(cfg, 1, 1, 2, ("a",), 1, return_bounds=((0.0, math.inf),))
 
     def test_reward_group_requires_finite_upper_bounds(self):
         class Unbounded:
-            range = (0.0, math.inf)
+            bounds = RewardBounds(0.0, math.inf)
 
             def __call__(self, physical_state, mdp_state):
                 raise AssertionError
@@ -731,7 +735,7 @@ class SACCriticTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "finite upper bound"):
             RewardGroup({"bonus": Unbounded()})._initialize(None)
         group = RewardGroup({"survival": Survival(1.5), "other": Survival(-0.5)})._initialize(None)
-        self.assertEqual(group.range, (1.0, 1.0))
+        self.assertEqual(group.step_bounds, (1.0, 1.0))
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")

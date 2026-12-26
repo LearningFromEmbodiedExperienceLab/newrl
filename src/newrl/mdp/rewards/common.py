@@ -8,18 +8,19 @@ from typing import ClassVar, Self, TYPE_CHECKING, override
 import torch
 from tensordict import TensorDict
 
+from newrl.core.mdp import RewardBounds
 from newrl.utils.config import runtime_field
 
 if TYPE_CHECKING:
     from newrl.core.scene import Entity, Scene
 
 
-def weighted_range(weight: float, maximum: float = inf) -> tuple[float, float]:
-    """Bounds for a weighted quantity between zero and maximum."""
+def weighted_bounds(weight: float, maximum: float = inf) -> RewardBounds:
+    """Bounds for a weighted quantity between zero and maximum, paid at any step."""
     if weight == 0:
-        return 0.0, 0.0
+        return RewardBounds(0.0, 0.0)
     endpoint = weight * maximum
-    return min(0.0, endpoint), max(0.0, endpoint)
+    return RewardBounds(min(0.0, endpoint), max(0.0, endpoint))
 
 
 def resolve_joint_indices(
@@ -44,8 +45,8 @@ class JointTerm:
     _indices: torch.Tensor | None = runtime_field()
 
     @property
-    def range(self) -> tuple[float, float]:
-        return weighted_range(-self.weight)
+    def bounds(self) -> RewardBounds:
+        return weighted_bounds(-self.weight)
 
     @property
     def physical_fields(self) -> frozenset[tuple[str, str]]:
@@ -73,8 +74,8 @@ class Survival:
     physical_fields: ClassVar[frozenset] = frozenset()
 
     @property
-    def range(self) -> tuple[float, float]:
-        return self.weight, self.weight
+    def bounds(self) -> RewardBounds:
+        return RewardBounds(self.weight, self.weight)
 
     def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
         return torch.full_like(mdp_state["episode_step"], self.weight, dtype=torch.float32)
@@ -101,8 +102,8 @@ class ActionRate:
         return self.order
 
     @property
-    def range(self) -> tuple[float, float]:
-        return weighted_range(-self.weight)
+    def bounds(self) -> RewardBounds:
+        return weighted_bounds(-self.weight)
 
     def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
         history = mdp_state["action_history"]

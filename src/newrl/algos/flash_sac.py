@@ -63,7 +63,7 @@ class FlashSACConfig(SACConfig):
         return FlashSAC(
             self, group_width(env.mdp, self.policy_obs_keys),
             group_width(env.mdp, self.critic_obs_keys), env.action_dim, groups,
-            env.num_envs, tuple(env.mdp.rewards[name].range for name in groups),
+            env.num_envs, tuple(env.mdp.rewards[name].discounted_bounds(self.gamma) for name in groups),
             device=env.device,
         )
 

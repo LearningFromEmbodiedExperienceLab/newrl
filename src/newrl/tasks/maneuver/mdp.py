@@ -11,7 +11,7 @@ import torch
 from tensordict import TensorDict
 
 from newrl.core.hindsight import Hindsight
-from newrl.core.mdp import TermOutput
+from newrl.core.mdp import PotentialBounds, RewardBounds, TermOutput
 from newrl.tasks.locomotion.mdp import LocomotionMDP
 from newrl.utils.math import quat_conjugate, quat_mul
 
@@ -175,8 +175,9 @@ class ManeuverReward:
         return frozenset({(self.entity, 'body_pose_w'), (self.sensor, 'loaded')})
 
     @property
-    def range(self):
-        return (0.0, self.weight)
+    def bounds(self) -> RewardBounds:
+        # Paid at the horizon, which ends the episode.
+        return RewardBounds(0.0, self.weight, max_payments=1)
 
     def _initialize(self, scene: 'Scene') -> Self:
         indices, _ = scene.entities[self.entity].find_bodies(self.body)
@@ -206,8 +207,11 @@ class ManeuverComponent(ManeuverReward):
 
     @property
     @override
-    def range(self):
-        return (0. if self.discount is None else -self.weight, self.weight)
+    def bounds(self) -> RewardBounds | PotentialBounds:
+        if self.discount is None:
+            # At the horizon, or once at the first touchdown with touchdown_heading.
+            return RewardBounds(0., self.weight, max_payments=1)
+        return PotentialBounds(0., self.weight, self.discount)
 
     def _score(self, state):
         goal = self.goal

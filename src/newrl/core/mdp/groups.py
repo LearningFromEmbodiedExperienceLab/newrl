@@ -11,6 +11,7 @@ from tensordict import TensorDict
 
 from newrl.utils.symmetry import SymmetryTransform
 
+from .bounds import RewardBounds
 from .terms import ObservationTerm, RewardTerm, TermOutput
 
 if TYPE_CHECKING:
@@ -209,11 +210,8 @@ class RewardGroup:
             self, terms=tuple((name, _bind(term, scene)) for name, term in self.terms)
         )
         for name, term in bound.terms:
-            low, high = term.range
-            if not math.isfinite(high) or math.isnan(low) or low > high:
-                raise ValueError(
-                    f"Reward term {name!r} needs a finite upper bound and low <= high, got {(low, high)}"
-                )
+            if not math.isfinite(term.bounds.step[1]):
+                raise ValueError(f"Reward term {name!r} needs a finite upper bound, got {term.bounds}")
         return bound
 
     @cached_property
@@ -221,12 +219,20 @@ class RewardGroup:
         return tuple(name for name, _ in self.terms)
 
     @property
-    def range(self) -> tuple[float, float]:
-        """Per-step bounds of the summed group reward. The lower bound may be -inf."""
-        return (
-            sum(term.range[0] for _, term in self.terms),
-            sum(term.range[1] for _, term in self.terms),
-        )
+    def step_bounds(self) -> tuple[float, float]:
+        """Bounds of the summed group reward at any single step. The lower bound may be -inf."""
+        lows, highs = zip(*(term.bounds.step for _, term in self.terms), strict=True)
+        return sum(lows), sum(highs)
+
+    def discounted_bounds(self, gamma: float) -> tuple[float, float]:
+        """Bounds of the group's discounted return from any state, zero included."""
+        declared = [term.bounds for _, term in self.terms]
+        # Terms paid at every step occur together, so their sum is bounded before
+        # zero is included: a survival bonus offsets a penalty.
+        steady = [bounds.step for bounds in declared if bounds.every_step]
+        total = RewardBounds(sum(low for low, _ in steady), sum(high for _, high in steady))
+        parts = [bounds.discounted(gamma) for bounds in (total, *declared) if bounds is total or not bounds.every_step]
+        return sum(low for low, _ in parts), sum(high for _, high in parts)
 
     def contributions(
         self,

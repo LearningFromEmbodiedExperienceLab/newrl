@@ -1096,10 +1096,10 @@ class EnvironmentTests(unittest.TestCase):
             StatefulEnvironment(cfg)
 
     def test_undeclared_custom_term_keeps_complete_snapshot(self):
-        from newrl.core.mdp import MDP, RewardGroup
+        from newrl.core.mdp import MDP, RewardBounds, RewardGroup
 
         class Custom:
-            range = (0.0, 0.0)
+            bounds = RewardBounds(0.0, 0.0)
 
             def __call__(self, physical_state, mdp_state):
                 return physical_state["robot", "body_twist_w"][:, 0, :1] * 0

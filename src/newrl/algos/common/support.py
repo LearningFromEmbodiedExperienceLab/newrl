@@ -12,6 +12,17 @@ import torch.distributed as dist
 from newrl.utils.distributed import reduce_sum, world_size
 
 
+def clipped_mass(locations: torch.Tensor, probabilities: torch.Tensor, support: torch.Tensor) -> torch.Tensor:
+    """Target probability that projection onto the support moves to each end.
+
+    ``locations`` and ``probabilities`` are ``[batch, heads, points]`` before
+    clamping. Returns ``[batch, heads, 2]``, the mass below and above. A scalar
+    target is one point of probability one.
+    """
+    outside = torch.stack((locations < support[:, :1], locations > support[:, -1:]), dim=-2)
+    return (outside * probabilities.unsqueeze(-2)).sum(-1)
+
+
 class ValueSupport(nn.Module):
     """One uniform support per value head, with anchored or adaptive ends.
 
@@ -24,8 +35,7 @@ class ValueSupport(nn.Module):
     The support extends ``margin`` core widths beyond each end, so targets on
     an anchored end keep their HL-Gauss tails.
 
-    With ``adaptive=False``, the initial grid stays fixed. Updates measure
-    clipping, including terminal targets, without sorting or moving the grid.
+    With ``adaptive=False``, the initial grid stays fixed and updates do nothing.
 
     In adaptive mode terminal targets are never outliers. Every core contains zero, the value
     after termination: bounds must contain it, and adaptive ends never cross
@@ -91,21 +101,18 @@ class ValueSupport(nn.Module):
         return torch.lerp(edges[:, :1], edges[:, 1:], self.unit)
 
     @torch.no_grad()
-    def update(self, targets: torch.Tensor, terminal: torch.Tensor) -> torch.Tensor:
+    def update(self, targets: torch.Tensor, terminal: torch.Tensor) -> None:
         """Track adaptive ends from scalar targets ``[batch, heads]``.
 
         ``terminal`` ``[batch]`` marks targets that do not bootstrap. Adaptive
         ends widen at once to cover all of them; the rest only move the quantiles.
-        Returns the fraction of targets outside the support used to build them.
         """
         targets = targets.detach().float()
         terminal = terminal.reshape(-1, 1).bool()
         if terminal.shape[0] != targets.shape[0]:
             raise ValueError("terminal must mark each target row")
-        edges = self.edges()
-        clipped = ((targets < edges[:, 0]) | (targets > edges[:, 1])).float().mean()
         if not self.adaptive:
-            return clipped
+            return
         ordered = targets.sort(dim=0).values
         index = round(self.quantile * (targets.shape[0] - 1))
         observed = torch.stack((ordered[index], ordered[-1 - index]), dim=-1)
@@ -134,4 +141,28 @@ class ValueSupport(nn.Module):
         )
         high = torch.maximum(moved[:, 1], low + self.min_width)
         self.core.copy_(torch.stack((low, high), dim=-1))
-        return clipped
+
+    @torch.no_grad()
+    def metrics(
+        self, names: Sequence[str], clipped: torch.Tensor, predictions: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        """Per-head support ends, clipped target mass and resolution.
+
+        ``clipped`` ``[heads, 2]`` is the batch-mean ``clipped_mass``.
+        ``predictions`` are critic logits ``[..., heads, atoms]``.
+        ``critic/atoms/<head>`` is the perplexity of the batch-mean predicted
+        distribution, the number of atoms the head's values effectively occupy.
+        Near one, the support is too wide to resolve them.
+        """
+        edges = self.edges()
+        mean = predictions.float().softmax(-1).flatten(0, -3).mean(0)
+        atoms = torch.special.entr(mean).sum(-1).exp()
+        # The headline is the head that loses the most mass.
+        result = {"critic/support_clip": clipped.sum(-1).amax()}
+        for index, name in enumerate(names):
+            result[f"critic/support_low/{name}"] = edges[index, 0]
+            result[f"critic/support_high/{name}"] = edges[index, 1]
+            result[f"critic/clip_low/{name}"] = clipped[index, 0]
+            result[f"critic/clip_high/{name}"] = clipped[index, 1]
+            result[f"critic/atoms/{name}"] = atoms[index]
+        return result
