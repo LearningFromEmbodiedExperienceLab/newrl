@@ -281,24 +281,26 @@ class MDP:
 
     def step(
         self, physical_state: TensorDict, mdp_state: TensorDict, action: torch.Tensor,
-        *, observe: bool = True,
+        commanded_action: torch.Tensor | None = None, *, observe: bool = True,
     ) -> tuple[TensorDict, TensorDict]:
         """Advance task memory using successor physics, without resetting.
 
         Rewards see decision-time goals, counters and history, plus the executed
-        action. Endings and observations see successor task state. Inputs are
+        action and, as ``commanded_action``, the policy's action before the action
+        components clamped it. It defaults to the executed action. Endings and observations see successor task state. Inputs are
         never mutated; tensor operations retain gradients for imagination.
         With ``observe=False`` the transition omits the observation, for callers
         that only score rewards and endings.
         """
         state = mdp_state.clone()
         state["action"] = action
+        state["commanded_action"] = action if commanded_action is None else commanded_action
         reward_masks, metric_masks = {}, {}
         reward = self.compute_reward(physical_state, state, masks=reward_masks if observe else None)
         # Metrics see exactly what rewards see, so a reward term reused as a
         # metric reports the number the reward scored.
         metrics = self.compute_metrics(physical_state, state, masks=metric_masks) if observe else None
-        del state["action"]
+        del state["action"], state["commanded_action"]
         state["episode_step"] += 1
         # Oldest first: drop the oldest action, append the one just applied.
         state["action_history"] = torch.cat((state["action_history"][..., 1:, :], action.unsqueeze(-2)), -2)

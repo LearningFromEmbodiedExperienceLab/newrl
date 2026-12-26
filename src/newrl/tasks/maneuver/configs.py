@@ -13,7 +13,7 @@ from newrl.mdp.episode_ends import HeightTermination, TiltTermination, Timeout
 from newrl.mdp.observations import BodyAngularVelocity, BodyHeight, BodyLinearVelocity, ContactObservation, ProjectedGravity, previous_action
 from newrl.mdp.observations import JointPosition as JointPositionObservation
 from newrl.mdp.observations import JointVelocity as JointVelocityObservation
-from newrl.mdp.rewards import ActionRate, JointAcc2, JointEnergy1, JointVel2, Survival
+from newrl.mdp.rewards import ActionClip, ActionRate, JointAcc2, JointEnergy1, JointVel2, Survival
 from newrl.sensors import ContactSensorConfig
 from newrl.solver_adapters import MujocoSimConfig
 from newrl.tasks.maneuver.mdp import ManeuverComponent, ManeuverGoal, ManeuverMDP, ManeuverObservation, ManeuverReward
@@ -49,6 +49,9 @@ def _maneuver_task(name, *, robot, root, feet, scale, goal, history, clamp=None)
                 'joint_vel2': JointVel2(weight=2.0e-4),
                 'joint_acc2': JointAcc2(weight=1.0e-7),
                 'survival': Survival(weight=1.0),
+                # The heaviest clipping seen in trained policies discards 2.7 channels' worth
+                # of action, which costs less than survival pays, so ending early never helps.
+                **({} if clamp is None else {'action_clip': ActionClip(weight=0.3)}),
             }),
         },
         metrics={'success': ManeuverReward(goal, body=root, weight=1.)},

@@ -71,7 +71,7 @@ def load_prior(path: str | Path, env: "StatefulEnvironment") -> ReplayBuffer:
             memory[name] = value
             for row, (_, state) in enumerate(prior.checkpoint_rows):
                 state[name] = value[row]
-        memory["action"] = data["action"]
+        memory["action"] = memory["commanded_action"] = data["action"]
         rewards = []
         for state, successor in zip(memory.flatten(0, 1).split(8192),
                                     physical.flatten(0, 1).split(8192), strict=True):

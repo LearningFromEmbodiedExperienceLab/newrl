@@ -245,6 +245,11 @@ next/
   `("next", "metrics")` out of their storage, and the collector averages each
   one per frame into `train/metrics/<name>`. `MDP.step(observe=False)` omits
   them, so sampling planners do not pay for them.
+- Action components clamp the policy action. Rewards read the executed action at
+  `mdp_state["action"]`, which also enters the action history, and the policy's
+  own at `mdp_state["commanded_action"]`. Replay stores the policy's own action:
+  the clamp is part of the environment. Penalize clipping with `ActionClip`,
+  whose cost per channel stays below its weight for any action.
 - Evaluate rewards against the command used to choose the action. Apply
   command changes after scoring and before building the next observation.
   The scene supplies projected gravity when requested by the physical read plan.

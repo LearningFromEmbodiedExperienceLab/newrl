@@ -2,7 +2,8 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Hashable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from math import inf
 from typing import TYPE_CHECKING, Literal
 
 import newton
@@ -22,6 +23,8 @@ RobotTemplates = Mapping[str, tuple[newton.ModelBuilder, list[int]]]
 @dataclass(frozen=True)
 class ActionChannel:
     name: str
+    # Largest magnitude of the policy action the component executes; larger values are clipped.
+    limit: float = field(default=inf, kw_only=True)
 
 
 @dataclass(frozen=True)

@@ -320,9 +320,9 @@ class _EnvironmentCore:
     def _step(self, sim_inputs: TensorDict, mdp_state: TensorDict) -> tuple[TensorDict, TensorDict]:
         if "command" in sim_inputs.keys():
             mdp_state = self._write_command(sim_inputs["command"], mdp_state)
-        action, physical_state = self._physics_step(sim_inputs, mdp_state)
+        commanded, action, physical_state = self._physics_step(sim_inputs, mdp_state)
         with self._profile_stage("mdp"):
-            next_mdp_state, result = self._mdp_transition(physical_state, mdp_state, action)
+            next_mdp_state, result = self._mdp_transition(physical_state, mdp_state, action, commanded)
             transition = self._transition(physical_state, next_mdp_state, result)
         if self.nan_guard:
             with self._profile_stage("step_guard"):
@@ -355,8 +355,11 @@ class _EnvironmentCore:
 
     def _physics_step(
         self, sim_inputs: TensorDict, mdp_state: TensorDict
-    ) -> tuple[torch.Tensor, TensorDict]:
-        """Apply the action, advance physics one control step and read the successor physical state."""
+    ) -> tuple[torch.Tensor, torch.Tensor, TensorDict]:
+        """Apply the action, advance physics one control step and read the successor physical state.
+
+        Returns the action as commanded, the action as executed after clamping, and the state.
+        """
         action = sim_inputs["action"]
         if action.shape != (self.num_envs, self.action_dim):
             raise ValueError(
@@ -367,7 +370,9 @@ class _EnvironmentCore:
         if self.perturbations and self.config.substeps * self.config.sim_dt != self.control_dt:
             raise ValueError("Changing control_dt with perturbations requires rebuilding the environment")
         with self._profile_stage("action"):
-            action = action.to(device=self.device, dtype=torch.float32).clone()
+            commanded = action.to(device=self.device, dtype=torch.float32)
+            # Components clamp their slice in place.
+            action = commanded.clone()
             self.scene.actions.process_actions(action)
             self.scene.actions.process_commands(mdp_state)
             self.scene.actions.update_control(self.state)
@@ -381,7 +386,7 @@ class _EnvironmentCore:
         self._sample_cameras()
         with self._profile_stage("state_read"):
             physical_state = self.scene.read(self.state, self.observables)
-        return action, physical_state
+        return commanded, action, physical_state
 
     def _check_capacity(self) -> None:
         """Reject a physics step in which the solver dropped constraints for lack of capacity."""
@@ -842,11 +847,11 @@ class StatelessEnvironment(_EnvironmentCore):
             reward = None
             mdp_step = self._compiled_mdp_step() if compile_mdp else partial(self.mdp.step, observe=False)
             for step in range(steps):
-                action, physical_state = self._physics_step(
+                commanded, action, physical_state = self._physics_step(
                     TensorDict({"action": actions[:, step]}, [self.num_envs]), current_mdp
                 )
                 with self._profile_stage("mdp"):
-                    current_mdp, result = mdp_step(physical_state, current_mdp, action)
+                    current_mdp, result = mdp_step(physical_state, current_mdp, action, commanded)
                 if self.nan_guard:
                     self._check_step(action, result)
                 if reward is None:

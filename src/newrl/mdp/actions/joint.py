@@ -64,11 +64,11 @@ class _JointConfig(ActionConfig):
                   _resolve_values(self.clamp, selected_labels, "action clamps"))
         return selected, tuple(selected_labels), scales, clamps
 
-    def channels(self, labels, scales, target) -> tuple[JointActionChannel, ...]:
+    def channels(self, labels, scales, clamps, target) -> tuple[JointActionChannel, ...]:
         return tuple(
             JointActionChannel(f"{self.entity}/{label}:{target}", self.entity,
-                               label.rsplit("/", 1)[-1], target, scale)
-            for label, scale in zip(labels, scales, strict=True)
+                               label.rsplit("/", 1)[-1], target, scale, limit=clamp)
+            for label, scale, clamp in zip(labels, scales, clamps, strict=True)
         )
 
 
@@ -91,7 +91,7 @@ class JointPosition(_FilteredJointConfig):
     def build(self, robots: RobotTemplates, sim_dt: float) -> Action:
         joints, labels, scales, clamps = self.resolve_joints(robots)
         return _JointPosition(
-            self.entity, joints, self.channels(labels, scales, "position"), self.alpha, clamps,
+            self.entity, joints, self.channels(labels, scales, clamps, "position"), self.alpha, clamps,
         )
 
 
@@ -103,7 +103,7 @@ class JointVelocity(_FilteredJointConfig):
     def build(self, robots: RobotTemplates, sim_dt: float) -> Action:
         joints, labels, scales, clamps = self.resolve_joints(robots)
         return _JointVelocity(
-            self.entity, joints, self.channels(labels, scales, "velocity"), self.alpha, clamps,
+            self.entity, joints, self.channels(labels, scales, clamps, "velocity"), self.alpha, clamps,
         )
 
 
@@ -119,7 +119,7 @@ class JointPositionDelta(_FilteredJointConfig):
     def build(self, robots: RobotTemplates, sim_dt: float) -> Action:
         joints, labels, scales, clamps = self.resolve_joints(robots)
         return _JointPositionDelta(
-            self.entity, joints, self.channels(labels, scales, "position_delta"), self.alpha, clamps,
+            self.entity, joints, self.channels(labels, scales, clamps, "position_delta"), self.alpha, clamps,
         )
 
 
@@ -150,7 +150,7 @@ class JointReferenceModel(_JointConfig):
         if not 0 < sim_dt < max_dt:
             raise ValueError(f"Joint reference model requires sim_dt below {max_dt:g} s")
         return _ReferenceJointAction(
-            self.entity, joints, self.channels(labels, scales, "reference"), omega, zeta, clamps,
+            self.entity, joints, self.channels(labels, scales, clamps, "reference"), omega, zeta, clamps,
         )
 
 

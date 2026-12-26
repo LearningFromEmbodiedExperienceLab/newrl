@@ -6,6 +6,7 @@ from math import inf
 from typing import ClassVar, Self, TYPE_CHECKING, override
 
 import torch
+import warp as wp
 from tensordict import TensorDict
 
 from newrl.core.mdp import RewardBounds
@@ -111,3 +112,41 @@ class ActionRate:
         if self.order == 2:
             delta = delta - (history[..., -1, :] - history[..., -2, :])
         return -self.weight * delta.square().sum(dim=-1, keepdim=True)
+
+
+@dataclass(frozen=True)
+class ActionClip:
+    """Penalize the share of each policy action that its clamp discards.
+
+    The environment executes ``a`` clipped to ``[-c, c]``, so the transition is
+    the same for every action beyond the limit and nothing else pulls the policy
+    back. Each channel costs ``max(0, 1 - c / |a|)``, summed over channels. It is
+    zero up to the limit and rises with the excess, yet stays below one however
+    extreme the action, so the penalty is bounded by the weight per channel.
+    Channels without a limit cost nothing.
+    """
+
+    weight: float
+    physical_fields: ClassVar[frozenset] = frozenset()
+    _channels: torch.Tensor | None = runtime_field(None)
+    _limits: torch.Tensor | None = runtime_field(None)
+
+    @property
+    def bounds(self) -> RewardBounds:
+        return weighted_bounds(-self.weight, inf if self._limits is None else self._limits.numel())
+
+    def _initialize(self, scene: "Scene") -> Self:
+        limited = [(index, channel.limit) for index, channel in enumerate(scene.actions.channels)
+                   if channel.limit < inf]
+        if not limited:
+            raise ValueError("ActionClip needs an action component with a clamp")
+        indices, limits = zip(*limited, strict=True)
+        device = wp.device_to_torch(scene.model.device)
+        return replace(self, _channels=torch.tensor(indices, device=device),
+                       _limits=torch.tensor(limits, dtype=torch.float32, device=device))
+
+    def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> torch.Tensor:
+        magnitude = mdp_state["commanded_action"].index_select(-1, self._channels).abs()
+        # Flooring at the limit makes the share exactly zero inside it.
+        discarded = 1 - self._limits / magnitude.maximum(self._limits)
+        return -self.weight * discarded.sum(-1, keepdim=True)
