@@ -45,6 +45,8 @@ def rollout(cfg: RolloutConfig) -> None:
                     cfg.steps, env.num_envs, "cpu", compact=compact_observations(env)
                 )
                 replay.build(row)
+            sim, checkpoint_memory = env.snapshot()
+            replay.add_checkpoint(sim, checkpoint_memory)
             replay.add(row)
             # Carry the learner's successor fields too, and zero those it does not reset.
             carry = successor.select(*carry.keys())
@@ -57,6 +59,11 @@ def rollout(cfg: RolloutConfig) -> None:
                         initial[key] = torch.zeros_like(value)
                 carry[finished] = initial[finished]
 
+    if not bool(replay.storage["next", "done"].any()):
+        raise ValueError(
+            "Prior collection recorded no episode endings. Collect through the task horizon "
+            "so returns are complete and online advantages can be computed."
+        )
     metadata = replay.save(cfg.output)
     print(f"Saved {metadata['worlds']} worlds and {metadata['steps']} steps to {cfg.output}")
 

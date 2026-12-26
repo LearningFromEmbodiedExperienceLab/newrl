@@ -338,7 +338,8 @@ class QflexEnvironmentTests(unittest.TestCase):
             torch.testing.assert_close(mixed.prior.storage["next", "reward"], batch["next", "reward"].transpose(0, 1))
             metrics = mixed.train_op()
             self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in metrics.values()))
-            self.assertIn("prior/online_advantage", metrics)
+            self.assertIn("prior/action_advantage", metrics)
+            self.assertIn("prior/bootstrapped_advantage", metrics)
         restored = cfg.build(env)
         restored.load_training_state_dict(agent.training_state_dict())
         torch.testing.assert_close(agent.eval().act(carry.clone(), deterministic=True)["action"],

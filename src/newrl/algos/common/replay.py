@@ -453,11 +453,16 @@ class ReplayBuffer:
         done = self.storage["next", "done"]
         episode_step = self.storage["mdp_state", "episode_step"]
         returns, complete = torch.empty_like(reward), torch.empty_like(done)
+        # Index the true last successor without duplicating large observations.
+        endpoints = torch.empty_like(episode_step, dtype=torch.long)
+        world = torch.arange(self.num_envs, device=done.device).unsqueeze(-1)
         running = torch.zeros_like(reward[0])
         reaches_end = torch.zeros_like(done[0])
         for step in reversed(range(self.filled)):
+            endpoints[step] = step * self.num_envs + world
             if step + 1 < self.filled:
                 contiguous = episode_step[step + 1] == episode_step[step] + 1
+                endpoints[step] = torch.where(contiguous & ~done[step], endpoints[step+1], endpoints[step])
                 running = torch.where(contiguous, running, 0)
                 reaches_end = reaches_end & contiguous
             running = reward[step] + gamma * running * ~done[step]
@@ -465,6 +470,7 @@ class ReplayBuffer:
             returns[step], complete[step] = running, reaches_end
         self.storage["return_to_go"] = returns
         self.storage["return_complete"] = complete
+        self.storage["return_end"] = endpoints
 
     def to(self, device: torch.device | str) -> "ReplayBuffer":
         self.device = device
@@ -724,6 +730,8 @@ def sample_replay_batches(
     for online_chunk, prior_chunk in zip(online_chunks, prior_chunks, strict=True):
         online_chunk["return_to_go"] = zero_return
         online_chunk["return_complete"] = zero_complete
+        if "return_end" in prior_chunk:
+            online_chunk["return_end"] = torch.zeros_like(zero_complete, dtype=torch.long)
         batches.append(torch.cat((online_chunk, prior_chunk.select(*online_chunk.keys(True, True))), dim=0))
     return tuple(batches), online_count
 

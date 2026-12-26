@@ -344,7 +344,13 @@ after a prior reset still count as online. Both means average over critics
 and valid positions, and each appears only when its source is sampled.
 The difference between these means includes differences in visited states.
 `prior/online_advantage` compares policy actions on prior states with
-recorded returns and requires complete returns.
+recorded returns and is omitted when the sampled batch has no complete
+prior returns. Check `prior/return_complete_fraction` for coverage.
+`prior/action_advantage` subtracts the critic estimate of the recorded
+action at the same state. `prior/bootstrapped_advantage` compares against
+recorded returns extended at incomplete boundaries with a discounted
+target-critic estimate using a sample from the target actor. Positive
+values favor the policy. Both alternatives can inherit critic error.
 
 Both means, `critic/value_terminated`, prior advantages, `nstep_bias`
 and the `explore/*` gains cover task heads only. The entropy head is logged as

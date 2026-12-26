@@ -89,3 +89,54 @@ def load_prior(path: str | Path, env: "StatefulEnvironment") -> ReplayBuffer:
     data["next"].pop("physical_state", None)
     data["mdp_state"] = data["mdp_state"].select("episode_step")
     return prior
+
+
+@torch.no_grad()
+def prior_advantages(learner, batch: TensorDict, action: torch.Tensor) -> dict[str, torch.Tensor]:
+    """Compare policy and recorded actions on prior states in discounted average reward units."""
+    from newrl.algos.common.batch import stack_groups
+    from newrl.algos.common.policy_evaluation import aggregate_critics
+
+    cfg, prior = learner.cfg, learner.prior
+    support = learner._support()
+    scale = learner._reward_divisor() * (1 - cfg.gamma)
+
+    def values(critic, obs, act, aggregation):
+        prediction = critic.values(critic(obs, act), support)
+        return aggregate_critics(prediction, aggregation)[..., :-1] * scale
+
+    obs = learner.critic_norm.normalize(stack_groups(batch["observation"], cfg.critic_obs_keys))
+    policy = values(learner.critic, obs, action, cfg.policy_q_aggregation)
+    recorded = values(learner.critic, obs, batch["action"], cfg.policy_q_aggregation)
+    complete = batch["return_complete"].squeeze(-1)
+    metrics = {"prior/return_complete_fraction": complete.float().mean()}
+
+    def log(name, advantage):
+        metrics[f"prior/{name}"] = advantage.sum(-1).mean()
+        for i, group in enumerate(learner.reward_groups):
+            metrics[f"prior/{name}/{group}"] = advantage[:, i].mean()
+
+    log("action_advantage", policy - recorded)
+    gap = policy - batch["return_to_go"] * (1 - cfg.gamma)
+    if complete.any():
+        log("online_advantage", gap[complete])
+    if not complete.all():
+        # A single target-policy draw per recorded boundary. Reuse actor noise
+        # to keep diagnostics from changing the training RNG stream.
+        index = batch["return_end"].squeeze(-1)
+        rows, worlds = index // prior.num_envs, index % prior.num_envs
+        end = prior.storage[rows, worlds]
+        if prior.compact:
+            prior._resolve(end, rows, worlds)
+        if learner.replay.symmetry is not None:
+            end = learner.replay.symmetry.pair(end[::2])
+        successor = end["next", "observation"]
+        inputs = learner.policy_norm.normalize(stack_groups(successor, cfg.policy_obs_keys))
+        mean, std = learner.actor_target(inputs)
+        target_action = mean + std * batch["policy_noise"]
+        target_obs = learner.critic_norm.normalize(stack_groups(successor, cfg.critic_obs_keys))
+        target = values(learner.critic_target, target_obs, target_action, cfg.target_q_aggregation)
+        length = end["mdp_state", "episode_step"] - batch["mdp_state", "episode_step"] + 1
+        gap = gap - torch.where(complete[:, None], 0., cfg.gamma ** length * target)
+    log("bootstrapped_advantage", gap)
+    return metrics

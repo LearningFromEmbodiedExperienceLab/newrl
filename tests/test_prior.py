@@ -59,3 +59,38 @@ class PriorTests(unittest.TestCase):
         self.data["mdp_state"]["episode_step"][0, 0] = 3
         with self.assertRaisesRegex(ValueError, "action_history.*rollout.py"):
             self.load(rate=ActionRate(1.))
+
+    def test_partial_advantages_use_true_successor(self):
+        from newrl.algos.common.prior import prior_advantages
+
+        self.data["observation"] = {"obs": torch.zeros(1, 3, 1)}
+        self.data["next"]["observation"] = {"obs": torch.tensor([[[1.], [4.], [8.]]])}
+        self.data["next"]["done"].zero_()
+        self.data["next"]["terminated"].zero_()
+        prior = self.load(alive=Survival(1.))
+        prior.compute_return(.5, lambda r: r["current"])
+        batch = prior.storage[:, 0]
+        batch["policy_noise"] = torch.zeros_like(batch["action"])
+
+        class Critic:
+            def __call__(self, obs, action):
+                return torch.cat([obs + action, obs*0], -1).unsqueeze(1)
+
+            def values(self, prediction, support):
+                return prediction
+
+        norm = SimpleNamespace(normalize=lambda x: x)
+        cfg = SimpleNamespace(gamma=.5, policy_obs_keys=("obs",), critic_obs_keys=("obs",),
+                              policy_q_aggregation="mean", target_q_aggregation="min")
+        agent = SimpleNamespace(cfg=cfg, prior=prior, replay=prior, actor_target=lambda x: (x*0, x*0),
+                                critic=Critic(), critic_target=Critic(), policy_norm=norm, critic_norm=norm,
+                                reward_groups=("current",), _support=lambda: None, _reward_divisor=lambda: 2.)
+        metrics = prior_advantages(agent, batch, batch["action"]+1)
+        self.assertNotIn("prior/online_advantage", metrics)
+        self.assertEqual(metrics["prior/action_advantage"], 1.)
+        # The first segment ends on the reset discontinuity, the second at the archive boundary.
+        expected = torch.tensor([3-.75-.25*4, 6-.5-.5*4, 2-.5-.5*8])
+        torch.testing.assert_close(metrics["prior/bootstrapped_advantage"], expected.mean())
+        batch["return_complete"][1] = True
+        metrics = prior_advantages(agent, batch, batch["action"]+1)
+        self.assertEqual(metrics["prior/online_advantage"], 5.5)
