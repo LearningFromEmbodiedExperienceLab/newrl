@@ -49,9 +49,10 @@ from newrl.algos.common.policy_evaluation import (
 )
 from newrl.core.learners import CollectionStats
 from newrl.algos.rollout import EpisodeStats, collect_rollout
-from newrl.algos.common.prior import load_prior
+from newrl.algos.common.prior import load_prior, prior_advantages
 from newrl.algos.common.replay import ReplayBuffer, ReplaySymmetry, compact_observations, replay_value_means, sample_replay_mix
 from newrl.algos.common.support import ValueSupport
+from newrl.algos.sac import critic_head_weight_norms
 from newrl.utils.config import cs
 from newrl.utils.distributed import average_gradients
 
@@ -661,6 +662,7 @@ class Qflex(nn.Module):
         critic_grad = nn.utils.clip_grad_norm_(self.critic.parameters(), cfg.max_grad_norm)
         self.critic_optimizer.step()
         with torch.no_grad():
+            weight_metrics = critic_head_weight_norms(self.critic, (*self.reward_groups, "entropy"))
             for source, target_param in zip(self.critic.parameters(), self.critic_target.parameters(), strict=True):
                 target_param.lerp_(source, cfg.tau_critic)
             values = self.critic.values(predictions, support)
@@ -677,6 +679,7 @@ class Qflex(nn.Module):
             "critic/value_terminated": value_terminated,
             "critic/entropy_value_mean": entropy_value.mean(),
             "critic/grad_norm": critic_grad,
+            **weight_metrics,
             "reward/scale": divisor.mean(),
         }
         if self.value_support is not None:
@@ -719,22 +722,9 @@ class Qflex(nn.Module):
         result = self._actor_update(batch)
         metrics = {key: value for key, value in result.items() if key != "executed_action"}
         if diagnostics and self.prior is not None and online_count < batch.shape[0]:
-            with torch.no_grad():
-                critic_obs = self.critic_norm.normalize(stack_groups(batch["observation"], cfg.critic_obs_keys))
-                # Evaluate the executed policy: the flow transport of the Gaussian sample.
-                action = result["executed_action"]
-                group_q = self._policy_value(critic_obs[online_count:], action[online_count:])
-                # Raw reward units times 1 - gamma, like the critic value logs.
-                returns = batch["return_to_go"][online_count:] * (1 - cfg.gamma)
-                complete = batch["return_complete"][online_count:].float()
-                advantage = group_q[..., :-1] * self._reward_divisor() * (1 - cfg.gamma) - returns
-                denominator = complete.sum().clamp_min(1)
-                metrics["prior/return_complete_fraction"] = complete.mean()
-                metrics["prior/online_advantage"] = (advantage.sum(-1, keepdim=True) * complete).sum() / denominator
-                for index, name in enumerate(self.reward_groups):
-                    metrics[f"prior/online_advantage/{name}"] = (
-                        advantage[:, index:index + 1] * complete
-                    ).sum() / denominator
+            metrics.update(prior_advantages(
+                self, batch[online_count:], result["executed_action"][online_count:],
+            ))
         return metrics
 
     def _update_actor_batch(self, batch: TensorDict) -> TensorDict:

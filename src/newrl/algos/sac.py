@@ -24,7 +24,7 @@ from newrl.algos.common.policy_evaluation import (
 from newrl.core.hindsight import Hindsight
 from newrl.core.learners import CollectionStats
 from newrl.algos.rollout import EpisodeStats, collect_rollout
-from newrl.algos.common.prior import load_prior
+from newrl.algos.common.prior import load_prior, prior_advantages
 from newrl.algos.common.replay import (
     ReplayBuffer, ReplaySymmetry, compact_observations, make_hindsight, replay_value_means, sample_replay_batches,
 )
@@ -284,6 +284,25 @@ class Critic(nn.Module):
         return -(target.unsqueeze(-3) * predictions.log_softmax(-1)).sum((-1, -2, -3)).mean()
 
 
+def critic_head_weight_norms(
+    critic: Critic, head_names: tuple[str, ...], *, prefix: str = "critic/weight_norm",
+) -> dict[str, torch.Tensor]:
+    """Return global and per-head output weight norms for an off-policy critic."""
+    total = torch.zeros((), device=next(critic.parameters()).device)
+    head_norms = []
+    for parameter in critic.parameters():
+        total = total + parameter.square().sum()
+    for net in critic.nets:
+        projection = net[-1]
+        weight = projection.weight.reshape(len(head_names), critic.atoms, -1)
+        bias = projection.bias.reshape(len(head_names), critic.atoms)
+        head_norms.append(torch.sqrt(weight.square().sum(-1).sum(-1) + bias.square().sum(-1)))
+    metrics = {prefix: total.sqrt()}
+    for name, norm in zip(head_names, torch.stack(head_norms).mean(0), strict=True):
+        metrics[f"{prefix}/{name}"] = norm
+    return metrics
+
+
 class SAC(nn.Module):
     def __init__(self, cfg: SACConfig, policy_dim: int, critic_dim: int, action_dim: int,
                  reward_groups: tuple[str, ...], num_envs: int,
@@ -358,6 +377,12 @@ class SAC(nn.Module):
             [optimizer for optimizer in (self.actor_optimizer, self.alpha_optimizer) if optimizer is not None],
             capture, label="SAC actor/temperature",
         )
+
+    def _post_critic_update(self) -> None:
+        """Hook for SAC variants that constrain critic parameters after stepping."""
+
+    def _post_actor_update(self) -> None:
+        """Hook for SAC variants that constrain actor parameters after stepping."""
 
     @property
     def device(self) -> torch.device:
@@ -641,9 +666,31 @@ class SAC(nn.Module):
         self.critic_optimizer.zero_grad(set_to_none=True)
         loss_q.backward()
         average_gradients(self.critic.parameters())
+        # Keep the global norm for optimizer diagnostics, and also expose the
+        # contribution of each output head.  The critic body is shared, so the
+        # final projection is the cheapest stable per-head proxy for identifying
+        # which reward objective is driving clipping.
+        head_grad_norms: dict[str, torch.Tensor] = {}
+        head_names = (*self.reward_groups, "entropy")
+        head_norms = []
+        for net in self.critic.nets:
+            projection = net[-1]
+            if projection.weight.grad is None:
+                continue
+            weight_grad = projection.weight.grad.reshape(len(head_names), self.critic.atoms, -1)
+            bias_grad = projection.bias.grad.reshape(len(head_names), self.critic.atoms)
+            head_norms.append(torch.sqrt(
+                weight_grad.square().sum(-1).sum(-1) + bias_grad.square().sum(-1)
+            ))
+        if head_norms:
+            for name, norm in zip(head_names, torch.stack(head_norms).mean(0), strict=True):
+                head_grad_norms[f"critic/grad_norm/{name}"] = norm
         critic_grad = nn.utils.clip_grad_norm_(self.critic.parameters(), cfg.max_grad_norm)
         self.critic_optimizer.step()
+        self._post_critic_update()
         with torch.no_grad():
+            head_names = (*self.reward_groups, "entropy")
+            head_weight_norms = critic_head_weight_norms(self.critic, head_names)
             for source, target_param in zip(self.critic.parameters(), self.critic_target.parameters(), strict=True):
                 target_param.lerp_(source, cfg.tau_critic)
             values = self.critic.values(predictions, support)
@@ -660,6 +707,8 @@ class SAC(nn.Module):
             "critic/value_terminated": value_terminated,
             "critic/entropy_value_mean": entropy_value.mean(),
             "critic/grad_norm": critic_grad,
+            **head_grad_norms,
+            **head_weight_norms,
             "reward/scale": divisor.mean(),
         }
         if self.value_support is not None:
@@ -683,24 +732,9 @@ class SAC(nn.Module):
             # S, the raw discounted-return std dividing the actor's task values.
             metrics["actor/value_scale"] = self.value_norm.scale()[0]
         if diagnostics and self.prior is not None and online_count < batch.shape[0]:
-            with torch.no_grad():
-                critic_obs = self.critic_norm.normalize(stack_groups(batch["observation"], cfg.critic_obs_keys))
-                action = result["action"]
-                group_q = aggregate_critics(
-                    self.critic.values(self.critic(critic_obs[online_count:], action[online_count:]), self._support()),
-                    cfg.policy_q_aggregation,
-                )
-                # Raw reward units times 1 - gamma, like the critic value logs.
-                returns = batch["return_to_go"][online_count:] * (1 - cfg.gamma)
-                complete = batch["return_complete"][online_count:].float()
-                advantage = group_q[..., :-1] * self._reward_divisor() * (1 - cfg.gamma) - returns
-                denominator = complete.sum().clamp_min(1)
-                metrics["prior/return_complete_fraction"] = complete.mean()
-                metrics["prior/online_advantage"] = (advantage.sum(-1, keepdim=True) * complete).sum() / denominator
-                for index, name in enumerate(self.reward_groups):
-                    metrics[f"prior/online_advantage/{name}"] = (
-                        advantage[:, index:index + 1] * complete
-                    ).sum() / denominator
+            metrics.update(prior_advantages(
+                self, batch[online_count:], result["action"][online_count:],
+            ))
         return metrics
 
     def _actor_loss(
@@ -743,6 +777,7 @@ class SAC(nn.Module):
             average_gradients(self.actor.parameters())
             actor_grad = nn.utils.clip_grad_norm_(self.actor.parameters(), cfg.max_grad_norm)
             self.actor_optimizer.step()
+            self._post_actor_update()
         # Per-dimension gap between the exact Gaussian entropy and its target.
         entropy_gap = (entropy - self.target_entropy) / self.action_dim
         if cfg.entropy_strategy == "adam":
