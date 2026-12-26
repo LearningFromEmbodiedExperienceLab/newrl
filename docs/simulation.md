@@ -448,6 +448,13 @@ damping for the fields in use. A velocity-only channel requires zero stiffness.
 Each joint target field can have one writer. Unselected fields keep their
 reset targets of nominal position and zero velocity.
 
+Joint actions may also set `clamp` to a scalar or regex-keyed mapping. The
+bound is symmetric and applies to the policy action before `scale`, for
+example `JointPosition(scale=0.5, clamp={".*_knee_joint": 4.0})`. This is a
+numerical safety bound for outlier commands, not a replacement for the
+robot's physical joint limits. Keep it generous when low-gain PD control may
+need position-target overshoot.
+
 The `ActionLayout` constructor calls `ActionConfig.build()` to resolve channels
 and set actuator modes on the robot templates before replication. After
 replication, the layout calls `Action._initialize(scene, outputs)` and supplies

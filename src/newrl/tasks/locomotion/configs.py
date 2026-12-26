@@ -15,7 +15,7 @@ from newrl.assets.robots import (
     assetx_spot_arm,
     newton_anymal_c,
 )
-from newrl.assets.robots.g1 import g1_action_scales
+from newrl.assets.robots.g1 import g1_action_clamps, g1_action_scales
 from newrl.collision import BoxBVHCollisionConfig, MujocoCollisionConfig, NewrlCollisionConfig
 from newrl.core.configs import EnvironmentConfig
 from newrl.core.mdp import (
@@ -917,7 +917,7 @@ def _g1_terms(task: EnvironmentConfig, *, foot_tilt_deg: float) -> None:
 
 def G1LocoFlat(*, history: int = 1, contact_observation: bool = False, foot_slip_weight: float = 0.1) -> EnvironmentConfig:
     task = _locomotion_task(
-        "G1LocoFlat", assetx_g1, actions={"position": JointPosition(scale=g1_action_scales())}, base="pelvis",
+        "G1LocoFlat", assetx_g1, actions={"position": JointPosition(scale=g1_action_scales(), clamp=g1_action_clamps())}, base="pelvis",
         feet=r"(left|right)_ankle_roll_link", calves=None,
         history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight,
     )
@@ -927,7 +927,7 @@ def G1LocoFlat(*, history: int = 1, contact_observation: bool = False, foot_slip
 
 def G1LocoRough(*, history: int = 1, contact_observation: bool = False, foot_slip_weight: float = 0.1) -> EnvironmentConfig:
     task = _locomotion_task(
-        "G1LocoRough", assetx_g1, actions={"position": JointPosition(scale=g1_action_scales())}, base="pelvis",
+        "G1LocoRough", assetx_g1, actions={"position": JointPosition(scale=g1_action_scales(), clamp=g1_action_clamps())}, base="pelvis",
         feet=r"(left|right)_ankle_roll_link", calves=None,
         rough=True, history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight,
     )

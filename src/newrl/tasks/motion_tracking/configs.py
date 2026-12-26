@@ -4,7 +4,7 @@ from dataclasses import replace
 
 from newrl.assets.robots import assetx_g1
 from newrl.core.robots import legged_foot_contact
-from newrl.assets.robots.g1 import g1_action_scales
+from newrl.assets.robots.g1 import g1_action_clamps, g1_action_scales
 from newrl.collision import MujocoCollisionConfig
 from newrl.core.configs import EnvironmentConfig
 from newrl.core.mdp import History, ObservationGroup, RewardGroup
@@ -50,7 +50,7 @@ def G1LAFAN1Tracking(*, history: int = 1) -> EnvironmentConfig:
         "(left|right)_wrist_yaw_link",
     )
     mdp = MotionTrackingMDP(
-        actions={"position": JointPosition(scale=g1_action_scales())},
+        actions={"position": JointPosition(scale=g1_action_scales(), clamp=g1_action_clamps())},
         observations={
             "proprio": ObservationGroup(
                 {

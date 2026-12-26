@@ -37,14 +37,22 @@ class _JointConfig(ActionConfig):
     entity: str = "robot"
     joint_names: str | tuple[str, ...] = ".*"
     scale: JointValues = 1.0
+    # Symmetric bounds on the policy action, applied before ``scale``.  This
+    # is deliberately separate from physical joint limits.  A position policy
+    # may need to command beyond a nominal limit when the PD gains are low.
+    clamp: JointValues | None = None
 
     def __post_init__(self) -> None:
         if any(not isfinite(value) for value in _values(self.scale)):
             raise ValueError("Joint action scales must be finite")
+        if self.clamp is not None and any(
+            not isfinite(value) or value <= 0 for value in _values(self.clamp)
+        ):
+            raise ValueError("Joint action clamps must be finite and positive")
 
     def resolve_joints(
         self, robots: RobotTemplates,
-    ) -> tuple[tuple[int, ...], tuple[str, ...], tuple[float, ...]]:
+    ) -> tuple[tuple[int, ...], tuple[str, ...], tuple[float, ...], tuple[float, ...]]:
         if self.entity not in robots:
             raise ValueError(f"Action requires robot {self.entity!r}")
         builder, joints = robots[self.entity]
@@ -52,7 +60,9 @@ class _JointConfig(ActionConfig):
         selected = tuple(resolve_scene_names(self.joint_names, labels))
         selected_labels = [labels[index] for index in selected]
         scales = _resolve_values(self.scale, selected_labels, "action scales")
-        return selected, tuple(selected_labels), scales
+        clamps = ((float("inf"),) * len(selected_labels) if self.clamp is None else
+                  _resolve_values(self.clamp, selected_labels, "action clamps"))
+        return selected, tuple(selected_labels), scales, clamps
 
     def channels(self, labels, scales, target) -> tuple[JointActionChannel, ...]:
         return tuple(
@@ -79,9 +89,9 @@ class JointPosition(_FilteredJointConfig):
 
     @override
     def build(self, robots: RobotTemplates, sim_dt: float) -> Action:
-        joints, labels, scales = self.resolve_joints(robots)
+        joints, labels, scales, clamps = self.resolve_joints(robots)
         return _JointPosition(
-            self.entity, joints, self.channels(labels, scales, "position"), self.alpha,
+            self.entity, joints, self.channels(labels, scales, "position"), self.alpha, clamps,
         )
 
 
@@ -91,9 +101,9 @@ class JointVelocity(_FilteredJointConfig):
 
     @override
     def build(self, robots: RobotTemplates, sim_dt: float) -> Action:
-        joints, labels, scales = self.resolve_joints(robots)
+        joints, labels, scales, clamps = self.resolve_joints(robots)
         return _JointVelocity(
-            self.entity, joints, self.channels(labels, scales, "velocity"), self.alpha,
+            self.entity, joints, self.channels(labels, scales, "velocity"), self.alpha, clamps,
         )
 
 
@@ -107,9 +117,9 @@ class JointPositionDelta(_FilteredJointConfig):
 
     @override
     def build(self, robots: RobotTemplates, sim_dt: float) -> Action:
-        joints, labels, scales = self.resolve_joints(robots)
+        joints, labels, scales, clamps = self.resolve_joints(robots)
         return _JointPositionDelta(
-            self.entity, joints, self.channels(labels, scales, "position_delta"), self.alpha,
+            self.entity, joints, self.channels(labels, scales, "position_delta"), self.alpha, clamps,
         )
 
 
@@ -131,7 +141,7 @@ class JointReferenceModel(_JointConfig):
 
     @override
     def build(self, robots: RobotTemplates, sim_dt: float) -> Action:
-        joints, labels, scales = self.resolve_joints(robots)
+        joints, labels, scales, clamps = self.resolve_joints(robots)
         omega = _resolve_values(self.omega, labels, "omega")
         zeta = _resolve_values(self.zeta, labels, "zeta")
         # Stability bound for semi-implicit Euler.
@@ -140,7 +150,7 @@ class JointReferenceModel(_JointConfig):
         if not 0 < sim_dt < max_dt:
             raise ValueError(f"Joint reference model requires sim_dt below {max_dt:g} s")
         return _ReferenceJointAction(
-            self.entity, joints, self.channels(labels, scales, "reference"), omega, zeta,
+            self.entity, joints, self.channels(labels, scales, "reference"), omega, zeta, clamps,
         )
 
 
@@ -219,8 +229,10 @@ def _resolve_values(spec: JointValues, labels, field: str) -> tuple[float, ...]:
 class _JointAction(Action):
     def __init__(
         self, entity: str, joints: tuple[int, ...], channels: tuple[JointActionChannel, ...],
+        clamps: tuple[float, ...],
     ) -> None:
         self.entity, self.joints, self.channels = entity, joints, channels
+        self.clamp_values = clamps
         self.target = channels[0].target
         self._symmetry_parameters = ((),) * len(joints)
 
@@ -231,6 +243,7 @@ class _JointAction(Action):
         self._reset_indices = self.robot.joint_q_indices[:, self.joints]
         self.nominal = self.robot.default_position[:, self.joints]
         self.scale = self.nominal.new_tensor([channel.scale for channel in self.channels])
+        self.clamp = self.nominal.new_tensor(self.clamp_values)
 
     def _reset_position(self, state: newton.State) -> torch.Tensor:
         return wp.to_torch(state.joint_q)[self._reset_indices]
@@ -277,10 +290,11 @@ class _FilteredJointTarget(_JointAction):
     @override
     def __init__(
         self, entity: str, joints: tuple[int, ...], channels: tuple[JointActionChannel, ...],
-        alpha: float,
+        alpha: float, clamps: tuple[float, ...],
     ) -> None:
-        super().__init__(entity, joints, channels)
+        super().__init__(entity, joints, channels, clamps)
         self.alpha = alpha
+        self.clamps = clamps
         self.joint_outputs = (JointOutput(entity, joints, self.target_field),)
         self.every_substep = alpha < 1
         if self.every_substep:
@@ -329,6 +343,7 @@ class _JointPosition(_FilteredJointTarget):
 
     @override
     def process_action(self, action: torch.Tensor) -> None:
+        torch.clamp(action, min=-self.clamp, max=self.clamp, out=action)
         torch.addcmul(self.nominal, self.scale, action, out=self.command)
 
     @override
@@ -351,6 +366,7 @@ class _JointVelocity(_FilteredJointTarget):
 
     @override
     def process_action(self, action: torch.Tensor) -> None:
+        torch.clamp(action, min=-self.clamp, max=self.clamp, out=action)
         torch.mul(self.scale, action, out=self.command)
 
     @override
@@ -376,9 +392,9 @@ class _JointPositionDelta(_JointAction):
     @override
     def __init__(
         self, entity: str, joints: tuple[int, ...], channels: tuple[JointActionChannel, ...],
-        alpha: float,
+        alpha: float, clamps: tuple[float, ...],
     ) -> None:
-        super().__init__(entity, joints, channels)
+        super().__init__(entity, joints, channels, clamps)
         self.alpha = alpha
         self.joint_outputs = (JointOutput(entity, joints, "position"),)
         self._symmetry_parameters = ((alpha,),) * len(joints)
@@ -396,6 +412,7 @@ class _JointPositionDelta(_JointAction):
 
     @override
     def process_action(self, action: torch.Tensor) -> None:
+        torch.clamp(action, min=-self.clamp, max=self.clamp, out=action)
         torch.mul(self.scale, action, out=self.command)
 
     @override
@@ -438,9 +455,9 @@ class _ReferenceJointAction(_JointAction):
     @override
     def __init__(
         self, entity: str, joints: tuple[int, ...], channels: tuple[JointActionChannel, ...],
-        omega: tuple[float, ...], zeta: tuple[float, ...],
+        omega: tuple[float, ...], zeta: tuple[float, ...], clamps: tuple[float, ...],
     ) -> None:
-        super().__init__(entity, joints, channels)
+        super().__init__(entity, joints, channels, clamps)
         self.joint_outputs = (
             JointOutput(entity, joints, "position"),
             JointOutput(entity, joints, "velocity"),
@@ -463,6 +480,7 @@ class _ReferenceJointAction(_JointAction):
 
     @override
     def process_action(self, action: torch.Tensor) -> None:
+        torch.clamp(action, min=-self.clamp, max=self.clamp, out=action)
         torch.addcmul(self.nominal, self.scale, action, out=self.command)
 
     @override

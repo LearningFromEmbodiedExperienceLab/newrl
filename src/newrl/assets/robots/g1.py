@@ -129,6 +129,28 @@ def g1_action_scales(factor: float = 0.25) -> dict[str, float]:
     }
 
 
+def g1_action_clamps() -> dict[str, float]:
+    """Generous symmetric policy-action bounds for every G1 joint.
+
+    Values are applied before :func:`g1_action_scales`, so they limit numerical
+    outliers while still allowing position targets well beyond the nominal pose.
+    Wrists receive a wider bound because their small torque-derived scale makes
+    the corresponding position offset much smaller than the other joints.
+    """
+    return {
+        ".*_elbow_joint": 4.0,
+        ".*_shoulder_(pitch|roll|yaw)_joint": 4.0,
+        ".*_wrist_roll_joint": 4.0,
+        ".*_hip_(pitch|yaw)_joint": 4.0,
+        "waist_yaw_joint": 4.0,
+        ".*_hip_roll_joint": 4.0,
+        ".*_knee_joint": 4.0,
+        ".*_wrist_(pitch|yaw)_joint": 8.0,
+        "waist_(pitch|roll)_joint": 4.0,
+        ".*_ankle_(pitch|roll)_joint": 4.0,
+    }
+
+
 def assetx_g1() -> RobotConfig:
     """mjlab's 29-DoF G1 with its bent-knee pose and implicit motor gains."""
     bundle = cooked_robot("g1", robot_model_dir())

@@ -3,7 +3,7 @@
 from newrl.assets.objects import BoxConfig, CylinderConfig, SphereConfig, TableConfig
 from newrl.core.objects import ObjectVariants
 from newrl.assets.robots import assetx_g1
-from newrl.assets.robots.g1 import g1_action_scales
+from newrl.assets.robots.g1 import g1_action_clamps, g1_action_scales
 from newrl.collision import NewtonCollisionConfig
 from newrl.core.configs import EnvironmentConfig
 from newrl.core.mdp import MDP, History, ObservationGroup, RewardGroup
@@ -43,7 +43,7 @@ def G1Tabletop(*, history: int = 1) -> EnvironmentConfig:
             )),
         },
         mdp=MDP(
-            actions={"position": JointPosition(scale=g1_action_scales())},
+            actions={"position": JointPosition(scale=g1_action_scales(), clamp=g1_action_clamps())},
             observations={
                 "proprio": ObservationGroup({"joint_pos": position}),
                 "privileged": ObservationGroup({"object_pose": BodyPose("object")}),
