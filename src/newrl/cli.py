@@ -65,8 +65,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command != "history":
-        record_command(sys.argv[1:] if argv is None else argv)
+    # Callers that pass argv, such as tests, are not commands the user ran.
+    if argv is None and args.command != "history":
+        record_command(sys.argv[1:])
 
     if hasattr(args, "config_command"):
         from newrl.projects import project_environment, run_in_project
