@@ -395,6 +395,39 @@ function freeCameraMovement(camera, orbit, canvas) {
   };
 }
 
+// A selection restarts the viewer on another option. Wait for its scene and
+// reload. The stream cannot signal this while the first scene is still loading.
+function setupSelection({options, value}) {
+  const control = document.querySelector("#selection-control");
+  const select = control.querySelector("select");
+  control.hidden = false;
+  for (const option of options) select.add(new Option(option, option));
+  select.value = value;
+  select.addEventListener("change", async () => {
+    select.disabled = true;
+    status.textContent = "Switching…";
+    try {
+      const response = await fetch("/playback/selection", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({value: select.value}),
+      });
+      if (!response.ok) throw new Error((await response.json()).error);
+    } catch (error) {
+      status.textContent = "Could not switch. " + error.message;
+      select.value = value;
+      select.disabled = false;
+      return;
+    }
+    while (true) {
+      await delay(300);
+      // Requests fail while the viewer restarts.
+      const next = await latest("/scene.json", {cache: "no-cache"}).catch(() => null);
+      if (next?.selection?.value === select.value) break;
+    }
+    location.reload();
+  });
+}
+
 async function main() {
   createIcons({icons: {Axis3d, Camera, Layers3}});
   let receivedBytes = performance.getEntriesByType("navigation")[0]?.transferSize ?? 0;
@@ -469,10 +502,11 @@ async function main() {
   while (!(manifest = await latest("/scene.json", {cache: "no-cache"}, headers => {
     sceneTag = headers.get("ETag");
   }))) await delay(150);
-  if (manifest.protocol !== 18) {
+  if (manifest.protocol !== 19) {
     throw new Error("Viewer protocol mismatch. Rebuild the viewer on the simulation host and reload.");
   }
   if (manifest.training) setupTraining();
+  if (manifest.selection) setupSelection(manifest.selection);
   recordingActive = setupRecording(renderer.domElement, resize);
   const geometries = new Map();
   const textures = new Map();

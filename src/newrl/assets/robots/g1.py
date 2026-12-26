@@ -136,10 +136,13 @@ def g1_action_clamps() -> dict[str, float]:
     outliers while still allowing position targets well beyond the nominal pose.
     Wrists receive a wider bound because their small torque-derived scale makes
     the corresponding position offset much smaller than the other joints.
+    Shoulder pitch and elbows allow 5, the range the jump-turn action seeds use
+    to swing the arms and build spin at takeoff.
     """
     return {
-        ".*_elbow_joint": 4.0,
-        ".*_shoulder_(pitch|roll|yaw)_joint": 4.0,
+        ".*_elbow_joint": 5.0,
+        ".*_shoulder_pitch_joint": 5.0,
+        ".*_shoulder_(roll|yaw)_joint": 4.0,
         ".*_wrist_roll_joint": 4.0,
         ".*_hip_(pitch|yaw)_joint": 4.0,
         "waist_yaw_joint": 4.0,

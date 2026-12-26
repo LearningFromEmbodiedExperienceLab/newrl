@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
 
-PROTOCOL = 18
+PROTOCOL = 19
 FRAME_MAGIC = b"NRF2"
 # Unacknowledged live-frame bytes and frames per client. Over a slow link or a
 # busy browser these bound the stale data queued in TCP and SSH buffers; the
@@ -254,6 +254,41 @@ class ViewportRecordings:
             self.active.clear()
 
 
+class _ViewerServer(ThreadingHTTPServer):
+    """Drop open connections on close.
+
+    Handler threads outlive ``shutdown`` while a browser keeps its connection
+    alive, and would answer for the closed viewer after another takes the port.
+    """
+
+    def __init__(self, address, handler) -> None:
+        self._connections = set()
+        self._connections_lock = Lock()
+        super().__init__(address, handler)
+
+    @override
+    def process_request(self, request, client_address):
+        with self._connections_lock:
+            self._connections.add(request)
+        super().process_request(request, client_address)
+
+    @override
+    def shutdown_request(self, request):
+        with self._connections_lock:
+            self._connections.discard(request)
+        super().shutdown_request(request)
+
+    @override
+    def server_close(self):
+        super().server_close()
+        with self._connections_lock:
+            for connection in self._connections:
+                try:
+                    connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+
 class BrowserViewer(newton.viewer.ViewerNull):
     """Publish the latest pose snapshot and serve local viewer assets."""
 
@@ -289,6 +324,8 @@ class BrowserViewer(newton.viewer.ViewerNull):
         self._deterministic = None
         self._task_settings = {}
         self._pending_settings = None
+        self._selection = None
+        self._pending_selection = None
         self._deadline = 0.0
         self._last_frame_time = None
         self._paused = Event()
@@ -419,6 +456,9 @@ class BrowserViewer(newton.viewer.ViewerNull):
                         result = {"deterministic": viewer.deterministic}
                     elif parts == ["playback", "settings"]:
                         viewer.request_settings(self._json_body())
+                        result = {"queued": True}
+                    elif parts == ["playback", "selection"]:
+                        viewer.request_selection(self._json_body())
                         result = {"queued": True}
                     elif parts == ["playback", "reset"]:
                         result = viewer._apply_reset_request(self._json_body())
@@ -722,7 +762,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
                 pass
 
         try:
-            self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+            self.server = _ViewerServer(("127.0.0.1", port), Handler)
         except OSError:
             if port == 0:
                 raise
@@ -730,7 +770,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
                 f"Viewer port {port} is unavailable. Requesting an available port.",
                 flush=True,
             )
-            self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            self.server = _ViewerServer(("127.0.0.1", 0), Handler)
         self.thread = Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self._stats_thread = None
@@ -1216,6 +1256,7 @@ class BrowserViewer(newton.viewer.ViewerNull):
                     for marker in self._markers.values()
                 ],
                 "timeline": self.timeline is not None,
+                "selection": self._selection,
                 "training": self.monitor is not None,
                 "numWorlds": self.num_worlds,
                 "targets": [
@@ -1256,6 +1297,28 @@ class BrowserViewer(newton.viewer.ViewerNull):
         with self._frame_condition:
             self._task_settings = {key: asdict(choice) for key, choice in choices.items()}
             self._frame_condition.notify_all()
+
+    def set_selection(self, options, value):
+        """Offer a dropdown whose choice asks the caller to restart the viewer on another option."""
+        options = list(options)
+        if not options or len(set(options)) != len(options) or value not in options:
+            raise ValueError("Selection needs unique options and a selected option")
+        with self._frame_condition:
+            self._selection = {"options": options, "value": value}
+            self._frame_condition.notify_all()
+
+    def request_selection(self, body):
+        value = body.get("value")
+        with self._reset_lock:
+            if self._selection is None or value not in self._selection["options"]:
+                raise ValueError("Invalid selection")
+            self._pending_selection = value
+
+    def take_selection(self):
+        """Return and clear the option the browser asked for, or None."""
+        with self._reset_lock:
+            value, self._pending_selection = self._pending_selection, None
+            return value
 
     def request_settings(self, values):
         with self._reset_lock:

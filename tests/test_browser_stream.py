@@ -93,5 +93,66 @@ class WebSocketTests(unittest.TestCase):
         self.assertIsNone(_websocket_receive(io.BytesIO(b"")))
 
 
+class ServerTests(unittest.TestCase):
+    def test_close_drops_kept_alive_connections(self):
+        from http.client import HTTPConnection
+        from http.server import BaseHTTPRequestHandler
+        from threading import Thread
+
+        from newrl.visualizations.browser import _ViewerServer
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = _ViewerServer(("127.0.0.1", 0), Handler)
+        Thread(target=server.serve_forever, daemon=True).start()
+        client = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        self.addCleanup(client.close)
+        client.request("GET", "/")
+        client.getresponse().read()
+        self.assertIsNotNone(client.sock)
+        server.shutdown()
+        server.server_close()
+        self.assertEqual(client.sock.recv(1), b"")
+
+
+class SelectionTests(unittest.TestCase):
+    def make(self):
+        from threading import Condition, Lock
+        from types import SimpleNamespace
+
+        from newrl.visualizations.browser import BrowserViewer
+
+        # The selection methods touch only these fields, so a stub stands in for a viewer.
+        stub = SimpleNamespace(_frame_condition=Condition(), _reset_lock=Lock(),
+                               _selection=None, _pending_selection=None)
+        return stub, BrowserViewer
+
+    def test_request_is_taken_once_and_only_for_offered_options(self):
+        stub, viewer = self.make()
+        viewer.set_selection(stub, ["a.pt", "b.pt"], "a.pt")
+        with self.assertRaises(ValueError):
+            viewer.request_selection(stub, {"value": "c.pt"})
+        viewer.request_selection(stub, {"value": "b.pt"})
+        self.assertEqual(viewer.take_selection(stub), "b.pt")
+        self.assertIsNone(viewer.take_selection(stub))
+
+    def test_offer_needs_unique_options_and_a_selected_one(self):
+        stub, viewer = self.make()
+        with self.assertRaises(ValueError):
+            viewer.set_selection(stub, ["a.pt", "a.pt"], "a.pt")
+        with self.assertRaises(ValueError):
+            viewer.set_selection(stub, ["a.pt"], "b.pt")
+        with self.assertRaises(ValueError):
+            viewer.request_selection(stub, {"value": "a.pt"})
+
 if __name__ == "__main__":
     unittest.main()
