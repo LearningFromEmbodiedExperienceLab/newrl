@@ -1,5 +1,6 @@
 """Optional Trackio logging for a training run."""
 
+import os
 from dataclasses import dataclass
 
 from newrl.utils.config import config_for_logging
@@ -39,6 +40,11 @@ class RunLogger:
         self.project = cfg.project
         if not cfg.enabled:
             return
+        # Trackio looks up the Hugging Face username even for local runs. Where
+        # the site is unreachable, that blocks startup until the connection
+        # times out after more than two minutes. Hugging Face reads this once,
+        # at import.
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
         import trackio
 
         name = f"{run_id}-{cfg.name}" if run_id and cfg.name else cfg.name or run_id
