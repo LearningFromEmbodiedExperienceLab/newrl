@@ -4,7 +4,7 @@ from functools import partial
 from math import pi
 
 from newrl.assets.robots import assetx_as2, assetx_g1
-from newrl.assets.robots.g1 import g1_action_scales
+from newrl.assets.robots.g1 import g1_action_clamps, g1_action_scales
 from newrl.collision import MujocoCollisionConfig
 from newrl.core.configs import EnvironmentConfig
 from newrl.core.mdp import History, ObservationGroup, RewardGroup
@@ -21,7 +21,7 @@ from newrl.terrains import PlaneTerrainConfig
 from newrl.utils.config import cs
 
 
-def _maneuver_task(name, *, robot, root, feet, scale, goal, history):
+def _maneuver_task(name, *, robot, root, feet, scale, goal, history, clamp=None):
     if type(history) is not int or history < 1:
         raise ValueError('history must be a positive integer')
     position, velocity = JointPositionObservation('robot'), JointVelocityObservation('robot')
@@ -30,7 +30,7 @@ def _maneuver_task(name, *, robot, root, feet, scale, goal, history):
     mdp = ManeuverMDP(
         root_body=root, root_xy_noise=0., root_yaw_noise=0.,
         uniform_root_linear_velocity={}, uniform_joint_position={'.*': (-0.001, 0.001)},
-        goal=goal, actions={'position': JointPosition(scale=scale)},
+        goal=goal, actions={'position': JointPosition(scale=scale, clamp=clamp)},
         observations={
             'proprio': ObservationGroup({'joint_pos': position, 'joint_vel': velocity,
                 'projected_gravity': ProjectedGravity('robot', root), 'previous_action': previous_action,
@@ -41,21 +41,17 @@ def _maneuver_task(name, *, robot, root, feet, scale, goal, history):
             'command': ObservationGroup({'maneuver': ManeuverObservation(goal, body=root)}),
         },
         rewards={
-            'task': RewardGroup({'success': ManeuverReward(goal, body=root)}),
-            # Small penalties at the locomotion weights, minus the body
-            # velocity terms a jump or flip must violate. Survival is far
-            # below locomotion's 1.0: success pays 10 once per episode, so a
-            # large per-step bonus would swamp it, while 0.01 still makes a
-            # fall termination cost the remaining survival stream.
+            'task': RewardGroup({'success': ManeuverReward(goal, body=root, weight=150.)}),
+            # The survival bonus is paid every step and success once at the horizon.
             'regularization': RewardGroup({
-                'action_rate': ActionRate(weight=0.01),
-                'joint_energy1': JointEnergy1(weight=0.0002),
+                'action_rate': ActionRate(weight=0.002),
+                'joint_energy1': JointEnergy1(weight=0.0001),
                 'joint_vel2': JointVel2(weight=2.0e-4),
                 'joint_acc2': JointAcc2(weight=1.0e-7),
-                'survival': Survival(weight=0.01),
+                'survival': Survival(weight=1.0),
             }),
         },
-        metrics={'success': ManeuverReward(replace(goal, success_reward=1.), body=root)},
+        metrics={'success': ManeuverReward(goal, body=root, weight=1.)},
         terminations={'horizon': Timeout(goal.horizon)},
     )
     return EnvironmentConfig(name=name, num_envs=4096, robots={'robot': robot}, mdp=mdp,
@@ -98,6 +94,7 @@ def _g1_maneuver_robot():
 def _g1_task(name: str, goal: ManeuverGoal, history: int) -> EnvironmentConfig:
     task = _maneuver_task(name, robot=_g1_maneuver_robot, root='pelvis',
                           feet='(left|right)_ankle_roll_link', scale=g1_action_scales(),
+                          clamp=g1_action_clamps(),
                           goal=goal, history=history)
     # Offsets from NewRL's default joint pose, with small reset perturbations.
     task.mdp.uniform_joint_position = {
@@ -114,18 +111,18 @@ def G1Maneuver(*, history: int = 1, goal: ManeuverGoal | None = None) -> Environ
 
 
 def _g1_jump_turn(name: str, goal: ManeuverGoal, history: int) -> EnvironmentConfig:
-    # Horizon 193 is the prior length plus one second (50 steps at 50 Hz) of
+    # Horizon 193 is the prior length plus two seconds (100 steps at 50 Hz) of
     # recovery. Fallen worlds end early instead of idling until the horizon.
     cfg = _g1_task(name, goal, history)
     cfg.mdp.terminations.update({
-        "fall_height": HeightTermination(BodyHeight("robot", cfg.mdp.root_body), min_height=.4),
+        "fall_height": HeightTermination(BodyHeight("robot", cfg.mdp.root_body), min_height=.2),
         "fall_tilt": TiltTermination("robot", cfg.mdp.root_body),
     })
     return cfg
 
 
 def G1JumpTurn(*, history: int = 1) -> EnvironmentConfig:
-    cfg = _g1_jump_turn('G1JumpTurn', ManeuverGoal(horizon=193, rotation_axis=(0., 0., 1.), rotation=pi), history)
+    cfg = _g1_jump_turn('G1JumpTurn', ManeuverGoal(horizon=193, stable_steps=100, rotation_axis=(0., 0., 1.), rotation=pi), history)
     cfg.mdp.rotation_range = (pi / 2, pi)
     cfg.output_mdp_fields = ('maneuver_touchdown_rotation',)
     return cfg
@@ -143,11 +140,11 @@ def G1JumpTurnFull(*, history: int = 1) -> EnvironmentConfig:
 
 
 def G1JumpTurn90(*, history: int = 1) -> EnvironmentConfig:
-    return _g1_jump_turn('G1JumpTurn90', ManeuverGoal(horizon=193, rotation_axis=(0., 0., 1.), rotation=pi / 2), history)
+    return _g1_jump_turn('G1JumpTurn90', ManeuverGoal(horizon=193, stable_steps=100, rotation_axis=(0., 0., 1.), rotation=pi / 2), history)
 
 
 def G1JumpTurn270(*, history: int = 1) -> EnvironmentConfig:
-    return _g1_jump_turn('G1JumpTurn270', ManeuverGoal(horizon=193, rotation_axis=(0., 0., 1.), rotation=3 * pi / 2), history)
+    return _g1_jump_turn('G1JumpTurn270', ManeuverGoal(horizon=193, stable_steps=100, rotation_axis=(0., 0., 1.), rotation=3 * pi / 2), history)
 
 
 def G1FrontFlip(*, history: int = 1) -> EnvironmentConfig:

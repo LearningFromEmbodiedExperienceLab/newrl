@@ -114,6 +114,8 @@ class DecomposedTest(unittest.TestCase):
         from newrl.tasks.maneuver.configs import cs
 
         mdp = cs.get('task', name).mdp
+        # Synthetic physics has no scene-bound joint fields for regularization.
+        mdp.rewards = {key: group for key, group in mdp.rewards.items() if key != 'regularization'}
         mdp._body_index = 0
         state = mdp.initial_state(2, 1, torch.device('cpu'))
         state['maneuver_origin'][:, 2] = 0.8
@@ -150,7 +152,7 @@ class DecomposedTest(unittest.TestCase):
                 restored, step = mdp.step(data, saved, torch.zeros(2, 1), observe=False)
                 torch.testing.assert_close(step, out)
                 torch.testing.assert_close(restored, state)
-        self.assertEqual(rows[-1]['task'][:, 0].tolist(), [10., 0.])
+        self.assertEqual(rows[-1]['task'][:, 0].tolist(), [mdp.rewards['task'].range[1], 0.])
         self.assertEqual(rows[3]['shaped_rotation'][0].item(), 0.)
         self.assertGreater(rows[6]['shaped_rotation'][0].item(), 0.)
         for key in mdp.rewards:
@@ -172,7 +174,7 @@ class DecomposedTest(unittest.TestCase):
             for suffix in ('', 'Sparse', 'Shaped'):
                 cfg = cs.get('task', task + suffix)
                 self.assertEqual(cfg.name, task + suffix)
-                self.assertEqual(len(cfg.mdp.rewards), 6 if suffix else 1)
+                self.assertEqual(len(cfg.mdp.rewards), 7 if suffix else 2)
                 self.assertEqual(cfg.mdp.track_rise, suffix == 'Shaped')
 
 

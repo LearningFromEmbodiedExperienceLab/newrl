@@ -81,7 +81,7 @@ Run from the NewRL checkout with a matching archive.
 ```bash
 task=G1JumpTurnSparse
 .venv/bin/newrl train task="$task" algo=sac \
-    algo.prior_data="$PWD/../jump-priors/turn-her/$task.pt" \
+    algo.prior_data="$PWD/../jump-priors/native-recovery/complete/$task.pt" \
     algo.prior_data_ratio=0.4 algo.prior_reset_probability=0.5 \
     algo.her_ratio=0.5 task.num_envs=2048 iterations=2000
 ```

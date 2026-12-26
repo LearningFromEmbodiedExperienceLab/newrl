@@ -33,14 +33,13 @@ class ManeuverGoal:
     rotation_tolerance: float = 0.35
     stable_steps: int = 10
     upright_cosine: float = 0.84
-    success_reward: float = 10.0
     touchdown_heading: bool = False
 
     def __post_init__(self):
         if len(self.displacement) != 2 or len(self.rotation_axis) != 3:
             raise ValueError('Displacement must be XY and rotation axis must be XYZ')
         values = (*self.displacement, *self.rotation_axis, self.rotation, self.min_height,
-                  self.landing_radius, self.rotation_tolerance, self.upright_cosine, self.success_reward)
+                  self.landing_radius, self.rotation_tolerance, self.upright_cosine)
         if not all(isfinite(x) for x in values):
             raise ValueError('Maneuver goal values must be finite')
         if sum(x*x for x in self.rotation_axis) < 1e-12:
@@ -49,8 +48,8 @@ class ManeuverGoal:
             raise ValueError('Horizon, flight and stability durations must be positive')
         if self.min_height < 0 or self.landing_radius <= 0 or self.rotation_tolerance <= 0:
             raise ValueError('Invalid maneuver tolerances')
-        if not -1 <= self.upright_cosine <= 1 or self.success_reward < 0:
-            raise ValueError('Invalid upright threshold or success reward')
+        if not -1 <= self.upright_cosine <= 1:
+            raise ValueError('Invalid upright threshold')
 
 
 def _advance(physical: TensorDict, state: TensorDict, entity: str, body_index: int,
@@ -164,7 +163,12 @@ class ManeuverReward:
     entity: str = 'robot'
     body: str = 'base_link'
     sensor: str = 'feet_ground'
+    weight: float = 10.0
     _index: int = -1
+
+    def __post_init__(self):
+        if not isfinite(self.weight) or self.weight < 0:
+            raise ValueError('Invalid maneuver reward weight')
 
     @property
     def physical_fields(self):
@@ -172,7 +176,7 @@ class ManeuverReward:
 
     @property
     def range(self):
-        return (0.0, self.goal.success_reward)
+        return (0.0, self.weight)
 
     def _initialize(self, scene: 'Scene') -> Self:
         indices, _ = scene.entities[self.entity].find_bodies(self.body)
@@ -183,7 +187,7 @@ class ManeuverReward:
     def __call__(self, physical_state: TensorDict, mdp_state: TensorDict) -> TermOutput:
         values = _advance(physical_state, mdp_state, self.entity, self._index, self.sensor, self.goal)
         final = mdp_state['episode_step'] + 1 >= self.goal.horizon
-        return (final & maneuver_success(values, self.goal)).float() * self.goal.success_reward, final
+        return (final & maneuver_success(values, self.goal)).float() * self.weight, final
 
 
 @dataclass(frozen=True)
@@ -335,7 +339,10 @@ class ManeuverMDP(LocomotionMDP):
         components = {key: group.terms[0][1] for key, group in self.rewards.items()
                       if isinstance(group.terms[0][1], ManeuverComponent)
                       and group.terms[0][1].component == 'rotation'}
-        return RotationHindsight(self.goal, self.rotation_range, components)
+        success = self.rewards['task'].terms[0][1]
+        if not isinstance(success, ManeuverReward):
+            raise ValueError('Rotation hindsight requires a ManeuverReward task term')
+        return RotationHindsight(self.goal, self.rotation_range, components, success.weight)
 
 
 @dataclass(frozen=True)
@@ -345,6 +352,7 @@ class RotationHindsight(Hindsight):
     goal: ManeuverGoal
     bounds: tuple[float, float]
     components: dict[str, ManeuverComponent]
+    success_weight: float = 10.0
     fields = ('maneuver_touchdown_rotation',)
 
     observation_key = 'command'
@@ -393,7 +401,7 @@ class RotationHindsight(Hindsight):
         after = self._memory(successor, successor[..., 5:6])
         final = batch['mdp_state', 'episode_step'] + 1 >= self.goal.horizon
         rewards = batch['next', 'reward']
-        task = (final & maneuver_success(after, self.goal)).float() * self.goal.success_reward
+        task = (final & maneuver_success(after, self.goal)).float() * self.success_weight
         rewards['task'] = torch.where(mask, task, rewards['task'])
         for key, term in self.components.items():
             value = term.evaluate(before, after, final)
