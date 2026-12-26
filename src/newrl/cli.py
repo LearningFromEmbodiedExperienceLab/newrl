@@ -2,8 +2,11 @@
 
 import argparse
 import subprocess
+import sys
 from importlib import import_module
 from pathlib import Path
+
+from newrl.history import record as record_command, recent
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -21,6 +24,8 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("target", metavar="TARGET")
         command.add_argument("overrides", nargs=argparse.REMAINDER, metavar="key=value")
         command.set_defaults(config_command=f"newrl.commands.{module}", config_schema=schema)
+    history = commands.add_parser("history", help="List recently run newrl commands")
+    history.add_argument("-n", "--limit", type=int, default=20, help="Number of commands to show (default 20)")
     scene = commands.add_parser("scene", help="Manage versioned procedural interiors")
     scenes = scene.add_subparsers(dest="scene_command", required=True)
     scenes.add_parser("list")
@@ -60,6 +65,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command != "history":
+        record_command(sys.argv[1:] if argv is None else argv)
 
     if hasattr(args, "config_command"):
         from newrl.projects import project_environment, run_in_project
@@ -78,6 +85,11 @@ def main(argv: list[str] | None = None) -> None:
             import_module(args.config_command).main(args.overrides)
         except ConfigError as error:
             parser.error(str(error))
+    elif args.command == "history":
+        if args.limit < 1:
+            parser.error("--limit must be positive")
+        for entry in recent(args.limit):
+            print(f"{entry['time']}  {entry['command']}\n    in {entry['cwd']}")
     elif args.command == "scene":
         from newrl.scenes import CATALOG, fetch
 
