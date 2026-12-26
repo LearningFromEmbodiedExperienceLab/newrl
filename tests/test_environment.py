@@ -256,6 +256,41 @@ class EnvironmentTests(unittest.TestCase):
         torch.testing.assert_close(replay["joint_q"], expected["joint_q"])
         torch.testing.assert_close(replay["joint_qd"], expected["joint_qd"])
 
+    def test_selective_checkpoint_restore_matches_full_restore(self):
+        randomized = G1LocoFlat()
+        randomized.randomization = cs.get("randomization", "g1")
+        patches = replace(AnymalLocoFlat(), solver=SteelSimConfig(friction="patches"), collision=NewtonCollisionConfig())
+        # Out of order, so rows must follow env_ids rather than world order.
+        ids, others = torch.tensor([3, 1], device="cuda:0"), torch.tensor([0, 2], device="cuda:0")
+        for name, config in (("randomized", randomized), ("patches", patches)):
+            with self.subTest(config=name):
+                env = StatefulEnvironment(replace(config, num_envs=4))
+                env.reset()
+                torch.manual_seed(0)
+
+                def advance(steps):
+                    for _ in range(steps):
+                        env.step_(TensorDict({"action": 0.3 * torch.randn(4, env.action_dim, device=env.device)}, [4]))
+
+                advance(20)
+                # Move rows between worlds, whose randomized models differ.
+                saved_sim, saved_mdp = (rows[[1, 2, 3, 0]] for rows in env.snapshot())
+                advance(10)
+                live_sim, live_mdp = env.snapshot()
+                merged_sim, merged_mdp = live_sim.clone(), live_mdp.clone()
+                merged_sim[ids], merged_mdp[ids] = saved_sim[ids], saved_mdp[ids]
+                expected = env.reset_to(merged_sim, merged_mdp)
+                expected_state = env.snapshot()
+                for rows in ((saved_sim[ids], saved_mdp[ids]), (saved_sim, saved_mdp)):
+                    env.reset_to(live_sim, live_mdp)
+                    bodies = wp.to_torch(env.state.body_q).view(4, -1).clone()
+                    result = env.reset_to(*rows, env_ids=ids)
+                    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+                    for actual, reference in zip(env.snapshot(), expected_state, strict=True):
+                        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+                    torch.testing.assert_close(
+                        wp.to_torch(env.state.body_q).view(4, -1)[others], bodies[others], rtol=0, atol=0)
+
     def test_wheel_velocity_control_and_partial_reset(self):
         for factory in (AS2WLocoFlat, M20SLocoFlat):
             for solver in (MujocoSimConfig(), SteelSimConfig()):

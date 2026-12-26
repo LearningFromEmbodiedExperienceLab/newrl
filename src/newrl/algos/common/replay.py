@@ -328,9 +328,11 @@ class ReplayBuffer:
         if self._checkpoint_table is None:
             sim, mdp = zip(*self.checkpoint_rows, strict=True)
             self._checkpoint_table = (torch.stack(sim).flatten(0, 1), torch.stack(mdp).flatten(0, 1))
-        sims, mdps = self._checkpoint_table
-        rows = torch.randint(len(sims), (count,))
-        return sims[rows].to(device), mdps[rows].to(device)
+        # Keep the table on the device that consumes it: gathering rows on the
+        # host would copy every field across separately.
+        sims, mdps = self._checkpoint_table = tuple(table.to(device) for table in self._checkpoint_table)
+        rows = torch.randint(len(sims), (count,)).to(device)
+        return sims[rows], mdps[rows]
 
     def save(self, path: str | Path) -> dict:
         """Write the stored transitions as a rollout archive.

@@ -481,16 +481,16 @@ class _EnvironmentCore:
             device=self.device,
         )
 
-    def _restore(self, sim_state: TensorDict) -> None:
+    def _restore(self, sim_state: TensorDict, env_ids: torch.Tensor | None = None) -> None:
+        """Write a checkpoint with one row per world, or per entry of ``env_ids``."""
         views = self._checkpoint_views()
-        if sim_state.batch_size != torch.Size([self.num_envs]) or set(
-            sim_state.keys()
-        ) != set(views):
+        rows = self.num_envs if env_ids is None else env_ids.numel()
+        if sim_state.batch_size != torch.Size([rows]) or set(sim_state.keys()) != set(views):
             raise ValueError("Simulator checkpoint does not match the environment")
         for name, view in views.items():
             value = sim_state[name]
             if (
-                value.shape != view.shape
+                value.shape != (rows, *view.shape[1:])
                 or value.dtype != view.dtype
                 or value.device != view.device
             ):
@@ -498,19 +498,34 @@ class _EnvironmentCore:
         if (randomization := self.scene.randomization) is not None:
             values = {
                 name: sim_state[f"randomization:{name}"]
-                for name in randomization.values
+                if env_ids is None
+                else current.index_copy(0, env_ids, sim_state[f"randomization:{name}"])
+                for name, current in randomization.values.items()
             }
             if randomization.restore(values):
                 self._solver.refresh_model(randomization.flags)
+        patches = self._solver.patches if isinstance(self._solver, SteelSim) else None
+        if patches and env_ids is not None:
+            # Restoring rebuilds every world's anchors from the packed views.
+            patches.pack()
         for name, view in views.items():
             if name.startswith("randomization:"):
                 continue
-            view.copy_(sim_state[name])
-        if isinstance(self._solver, SteelSim) and self._solver.patches:
-            self._solver.patches.restore()
+            if env_ids is None:
+                view.copy_(sim_state[name])
+            else:
+                view.index_copy_(0, env_ids, sim_state[name])
+        if patches:
+            patches.restore()
         # Body pose and twist are forward kinematics of the joint coordinates.
         # Collision reads them before the solver recomputes FK.
-        newton.eval_fk(self.model, self.state.joint_q, self.state.joint_qd, self.state)
+        joint_mask = None
+        if env_ids is not None:
+            # The extra false entry covers joints without an owning world.
+            mask = torch.zeros(self.num_envs + 1, dtype=torch.bool, device=self.device)
+            mask[env_ids] = True
+            joint_mask = wp.from_torch(mask[self._joint_world], dtype=wp.bool)
+        newton.eval_fk(self.model, self.state.joint_q, self.state.joint_qd, self.state, joint_mask=joint_mask)
         self.scene.actions.restore_outputs(self.control)
 
 
@@ -612,25 +627,21 @@ class StatefulEnvironment(_EnvironmentCore):
         if self.mdp_state is None:
             raise RuntimeError("Call reset() before reset_to()")
         with self._stream(), self._profile_stage("checkpoint_reset"):
-            current_sim, current_mdp = self._snapshot(), self.mdp_state.clone()
+            sim_state, mdp_state = sim_state.to(self.device), mdp_state.to(self.device)
             if env_ids is None:
-                merged_sim, merged_mdp = sim_state, mdp_state
+                self._restore(sim_state)
+                self.mdp_state = mdp_state.clone()
             else:
-                mask = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
-                mask[env_ids.to(self.device, torch.long)] = True
-                merged_sim, merged_mdp = current_sim.clone(), current_mdp.clone()
-                source_sim, source_mdp = sim_state.to(self.device), mdp_state.to(self.device)
-                for key in current_sim.keys(True, True):
-                    value = source_sim[key] if source_sim.batch_size == torch.Size([self.num_envs]) else source_sim[key]
-                    merged_sim[key][mask] = value[mask] if value.shape[0] == self.num_envs else value
-                for key in current_mdp.keys(True, True):
-                    value = source_mdp[key] if source_mdp.batch_size == torch.Size([self.num_envs]) else source_mdp[key]
-                    merged_mdp[key][mask] = value[mask] if value.shape[0] == self.num_envs else value
-            self._restore(merged_sim.to(self.device))
+                env_ids = env_ids.to(self.device, torch.long)
+                if sim_state.batch_size == torch.Size([self.num_envs]):
+                    sim_state, mdp_state = sim_state[env_ids], mdp_state[env_ids]
+                self._restore(sim_state, env_ids)
+                self.mdp_state = self.mdp_state.clone()
+                for key, value in self.mdp_state.items(True, True):
+                    value.index_copy_(0, env_ids, mdp_state[key])
             self._refit_camera_bvh()
-            self.mdp_state = merged_mdp.to(self.device).clone()
             if self._payment_guard is not None:
-                self._payment_guard.forget(slice(None) if env_ids is None else env_ids.to(self.device, torch.long))
+                self._payment_guard.forget(slice(None) if env_ids is None else env_ids)
             physical = self.scene.read(self.state, self.observables)
             result = TensorDict(
                 {"observation": self.mdp.compute_observation(physical, self.mdp_state)},

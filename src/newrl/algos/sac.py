@@ -513,12 +513,10 @@ class SAC(nn.Module):
         # Reset all completed worlds once, then overwrite the selected subset
         # with exact prior checkpoints. This preserves non-completed worlds.
         result = env.reset(done.nonzero(as_tuple=True)[0])
-        if selected.any():
-            sim, mdp = self.prior.sample_checkpoints(int(selected.sum()), env.device)
-            restored = env.reset_to(sim, mdp, env_ids=selected.nonzero(as_tuple=True)[0])
-            mask = selected
-            for key in result.keys(True, True):
-                result[key][mask] = restored[key][mask]
+        ids = selected.nonzero(as_tuple=True)[0]
+        if ids.numel():
+            sim, mdp = self.prior.sample_checkpoints(ids.numel(), env.device)
+            result = env.reset_to(sim, mdp, env_ids=ids).where(selected, result)
             self.episode_stats.mark_prior(selected)
         return result
 
