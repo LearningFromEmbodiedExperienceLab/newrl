@@ -170,6 +170,15 @@ world restarts, and random streams and replay are not saved. Off-policy learners
 refill replay with `algo.warmup_steps` steps of the loaded policy, so a resumed
 run is a branch, not an exact continuation.
 
+### Code version
+
+Each run records the Git commit of NewRL and every other editable package in its
+environment, such as Newton or a research project, under `code` in its Trackio
+config. `patch_sha256` identifies uncommitted changes. The patches are saved with
+`versions.json` in the run's `code/` checkpoint subfolder and cover tracked files
+and untracked, unignored Python files. Restore a version by checking out its commit
+and running `git apply <package>.patch`.
+
 ### NaN guard
 
 Training stops with `NonFiniteError` at the first NaN or infinity. The guard

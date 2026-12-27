@@ -22,6 +22,7 @@ from newrl.core.env import StatefulEnvironment
 from newrl.projects import load_projects
 from newrl.utils.config import ConfigError, dump, main
 from newrl.utils.checkpoints import TRAIN_OUTPUT_DIR, resolve_checkpoint
+from newrl.utils.code_version import code_versions, save_code_versions
 from newrl.utils.logging import RunLogger, TrackioConfig
 from newrl.utils.profiling import RolloutProfiler
 from newrl.utils.nan_guard import check_metrics_finite, check_module_finite
@@ -165,6 +166,9 @@ def _train(cfg: TrainConfig) -> None:
     run_id = token_hex(4)
     run_name = f"{datetime.now(UTC):%Y%m%d-%H%M%SZ}-{run_id}"
     provenance = {}
+    patches = {}
+    if rank() == 0:
+        provenance["code"], patches = code_versions()
     checkpoint = None
     start = frames = 0
     if cfg.resume is not None:
@@ -242,7 +246,7 @@ def _train(cfg: TrainConfig) -> None:
     board = StatusBoard() if cfg.status and primary else None
     active = None
     if primary and checkpoint_dir is not None:
-        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        save_code_versions(checkpoint_dir / "code", provenance["code"], patches)
         active = checkpoint_dir / ".preview-enabled"
         request = checkpoint_dir / ".preview-request"
     try:

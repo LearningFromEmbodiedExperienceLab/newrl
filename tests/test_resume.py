@@ -1,5 +1,6 @@
-"""Resuming training from a checkpoint."""
+"""Resuming training from a checkpoint and recording code versions."""
 
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -15,6 +16,7 @@ from newrl.algos.flash_sac import FlashSAC, FlashSACConfig
 from newrl.algos.sac import SAC, SACConfig
 from newrl.commands import train as module
 from newrl.commands.train import TrainConfig
+from newrl.utils.code_version import code_versions, save_code_versions
 from newrl.utils.config import ConfigError, dump, resolve
 from newrl.utils.resume import _optimizer_groups, restore_learner, resumed_config
 
@@ -84,6 +86,42 @@ class ResumeTests(unittest.TestCase):
                 restore_learner(policy, checkpoint, config, None)
                 self.assertAlmostEqual(policy.critic_optimizer.param_groups[0]["lr"],
                                        factor * parent.critic_optimizer.param_groups[0]["lr"])
+
+
+class CodeVersionTests(unittest.TestCase):
+    def test_patch_restores_uncommitted_code(self):
+        def git(root, *args):
+            return subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.com",
+                                   *args], check=True, capture_output=True, text=True).stdout
+
+        with tempfile.TemporaryDirectory() as directory:
+            root, clone, output = (Path(directory) / name for name in ("source", "clone", "code"))
+            root.mkdir()
+            git(root, "init")
+            (root / "a.py").write_text("a = 1\n")
+            (root / ".gitignore").write_text("ignored.py\n")
+            git(root, "add", ".")
+            git(root, "commit", "-m", "first")
+            versions, patches = code_versions({"pkg": root})
+            commit = git(root, "rev-parse", "HEAD").strip()
+            self.assertEqual((versions, patches), ({"pkg": {"commit": commit, "dirty": False}}, {}))
+
+            (root / "a.py").write_text("a = 2\n")
+            (root / "new.py").write_text("b = 1\n")
+            (root / "ignored.py").write_text("")
+            (root / "secrets.env").write_text("token")
+            before = git(root, "status", "--porcelain")
+            versions, patches = code_versions({"pkg": root, "missing": Path(directory) / "none"})
+            self.assertEqual(git(root, "status", "--porcelain"), before)
+            self.assertTrue(versions["pkg"]["dirty"])
+            self.assertIn("error", versions["missing"])
+            self.assertNotIn(b"secrets", patches["pkg"])
+            save_code_versions(output, versions, patches)
+            git(Path(directory), "clone", str(root), str(clone))
+            git(clone, "apply", str(output / "pkg.patch"))
+            self.assertEqual((clone / "a.py").read_text(), "a = 2\n")
+            self.assertEqual((clone / "new.py").read_text(), "b = 1\n")
+            self.assertFalse((clone / "ignored.py").exists())
 
 
 if __name__ == "__main__":
