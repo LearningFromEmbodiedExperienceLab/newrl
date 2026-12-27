@@ -14,7 +14,7 @@ from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 from tensordict import TensorDict
 
 from newrl.algos.common.batch import aggregate_reward, group_width, stack_groups
-from newrl.algos.common.modules import MLP, Value, hold_out_net
+from newrl.algos.common.modules import MLP, Value, clip_to_median_norm, hold_out_net
 from newrl.algos.common.normalization import EmpiricalNormalization, RewardNormalization
 from newrl.algos.common.optimizer import build_optimizer
 from newrl.algos.common.capture import CapturedUpdate
@@ -87,6 +87,15 @@ class SuperMimicConfig:
     grad_clip: float = 1.0
     # Elementwise actor gradient clamp after norm clipping. Zero disables it.
     actor_grad_clip_value: float = 0.1
+    # Cap each imagined action's gradient norm at this multiple of the batch median. Zero disables it.
+    action_grad_clip: float = 0.0
+    # Improve imagined actions along their gradients by this RMS step in physical command units (radians for
+    # position targets) and regress the actor onto them. Zero takes one gradient step on the imagined return.
+    actor_target_step: float = 0.0
+    # Passes over the imagined action targets.
+    actor_epochs: int = 1
+    # Actor minibatches per pass over the action targets.
+    actor_minibatches: int = 8
     # Weight of analytic reward error in dynamics training.
     analytic_reward_loss_weight: float = 1.0
     # Use differentiable continuation weights when available in imagination.
@@ -132,7 +141,7 @@ class SuperMimicConfig:
             raise ValueError('Unknown optimizer')
         if self.amp not in ('none', 'bf16'):
             raise ValueError('amp must be none or bf16')
-        for name in ('update_every', 'warmup_steps', 'buffer_steps', 'wm_batch', 'wm_window', 'wm_updates', 'imagination_batch', 'horizon', 'critic_heads', 'critic_epochs', 'critic_minibatches'):
+        for name in ('update_every', 'warmup_steps', 'buffer_steps', 'wm_batch', 'wm_window', 'wm_updates', 'imagination_batch', 'horizon', 'critic_heads', 'critic_epochs', 'critic_minibatches', 'actor_epochs', 'actor_minibatches'):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f'{name} must be a positive integer')
@@ -145,7 +154,7 @@ class SuperMimicConfig:
         for name in ('actor_lr', 'critic_lr', 'wm_lr', 'grad_clip'):
             if not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
                 raise ValueError(f'{name} must be finite and positive')
-        for name in ('action_noise', 'actor_grad_clip_value', 'analytic_reward_loss_weight'):
+        for name in ('action_noise', 'actor_grad_clip_value', 'action_grad_clip', 'actor_target_step', 'analytic_reward_loss_weight'):
             if not math.isfinite(getattr(self, name)) or getattr(self, name) < 0:
                 raise ValueError(f'{name} must be finite and nonnegative')
         for widths in (self.actor_hidden, self.critic_hidden, self.wm_hidden):
@@ -211,7 +220,10 @@ class SuperMimicConfig:
             if 'future_reference' not in env.output_mdp_fields:
                 raise ValueError('Residual actions require future_reference in MDP outputs')
             action_mapping = env.scene.actions.inverse_position_mapping(mdp.entity)
-        return SuperMimic(self, mdp, representation, env.device, env.action_dim, dynamics, action_mapping)
+        action_scale = None
+        if self.actor_target_step:
+            action_scale = torch.tensor([getattr(channel, 'scale', 1.) for channel in env.scene.actions.channels], device=env.device)
+        return SuperMimic(self, mdp, representation, env.device, env.action_dim, dynamics, action_mapping, action_scale)
 
 
 cs.store(SuperMimicConfig.algo_id, SuperMimicConfig(), group='algo')
@@ -243,6 +255,7 @@ class SuperMimic(nn.Module):
         action_dim: int,
         dynamics: ObservationGroup | None,
         action_mapping: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+        action_scale: torch.Tensor | None,
     ) -> None:
         super().__init__()
         self.config, self.mdp = config, mdp
@@ -267,6 +280,7 @@ class SuperMimic(nn.Module):
         self.register_buffer('_action_joint_order', order, persistent=False)
         self.register_buffer('_nominal_joint_pos', nominal, persistent=False)
         self.register_buffer('_inverse_action_scale', inverse_scale, persistent=False)
+        self.register_buffer('_action_scale', action_scale, persistent=False)
         self.actor_ema = (
             AveragedModel(
                 nn.ModuleList([self.actor, self.actor_norm]),
@@ -314,6 +328,18 @@ class SuperMimic(nn.Module):
     def actor_action(
         self, observation: TensorDict, memory: TensorDict | None = None, *, use_ema: bool = False,
     ) -> torch.Tensor:
+        action = self._actor_output(observation, use_ema=use_ema)
+        if self._nominal_joint_pos is None:
+            return action
+        if memory is None:
+            raise ValueError('Residual actions require decision-time MDP state')
+        with torch.autocast(action.device.type, enabled=False):
+            reference = memory['future_reference', 'joint_pos'][..., 0, :]
+            reference = reference.index_select(-1, self._action_joint_order)
+            return action + (reference - self._nominal_joint_pos) * self._inverse_action_scale
+
+    def _actor_output(self, observation: TensorDict, *, use_ema: bool = False) -> torch.Tensor:
+        """Network output: the action, or its correction to the reference pose for residual actions."""
         actor, norm = self.actor, self.actor_norm
         if use_ema and self.actor_ema is not None:
             actor, norm = self.actor_ema.module
@@ -322,14 +348,7 @@ class SuperMimic(nn.Module):
                             enabled=self.config.amp == 'bf16' and features.is_cuda):
             hidden = actor[0](features)
         with torch.autocast(features.device.type, enabled=False):
-            action = actor[-1](hidden.float())
-            if self._nominal_joint_pos is not None:
-                if memory is None:
-                    raise ValueError('Residual actions require decision-time MDP state')
-                reference = memory['future_reference', 'joint_pos'][..., 0, :]
-                reference = reference.index_select(-1, self._action_joint_order)
-                action = action + (reference - self._nominal_joint_pos) * self._inverse_action_scale
-            return action
+            return actor[-1](hidden.float())
 
     def value(self, observation: TensorDict) -> torch.Tensor:
         features = self.critic_norm.normalize(stack_groups(observation, self.config.critic_obs_keys))
@@ -435,7 +454,9 @@ class SuperMimic(nn.Module):
         state: TensorDict,
         memory: TensorDict,
         horizon: int | None = None,
+        action_offset: torch.Tensor | None = None,
     ) -> TensorDict:
+        """Roll the actor through the world model; ``action_offset`` is added to its actions, one per step."""
         horizon = self.config.horizon if horizon is None else horizon
         if horizon < 1:
             raise ValueError('Imagination horizon must be positive')
@@ -443,8 +464,14 @@ class SuperMimic(nn.Module):
         physical = self.representation.decode(state)
         observation = self.mdp.compute_observation(physical, memory)
         observations, rewards, continuations = [observation], [], []
-        for _ in range(horizon):
+        offsets = action_offset.unbind(1) if action_offset is not None else [None] * horizon
+        for offset in offsets:
             action = self.actor_action(observation, memory)
+            if offset is not None:
+                action = action + offset
+            if self.config.action_grad_clip and action.requires_grad:
+                # A hook clips during backward, before the gradient reaches the actor parameters.
+                action.register_hook(lambda gradient: clip_to_median_norm(gradient, self.config.action_grad_clip))
             state, physical = self.wm.predict(state, action, physical, memory)
             memory, transition = self._mdp_step(physical, memory, action)
             observation = transition['observation']
@@ -470,7 +497,10 @@ class SuperMimic(nn.Module):
         self.opt_critic.zero_grad(set_to_none=True)
         scale = self.return_norm.scale().reciprocal() if cfg.normalize_reward else state['root_pose'].new_ones(())
         with hold_out_net(self.wm, self.critics):
-            imagined = self.imagine(state, memory)
+            # The gradient with respect to a zero offset is the gradient of the return in each imagined action.
+            offset = (torch.zeros(*state.batch_size, cfg.horizon, len(self._action_scale), device=self.device, requires_grad=True)
+                      if cfg.actor_target_step else None)
+            imagined = self.imagine(state, memory, action_offset=offset)
             reward, continuation = imagined['reward'] * scale, imagined['continuation']
             alive = torch.ones_like(reward[:,0])
             returns = torch.zeros_like(alive)
@@ -479,14 +509,14 @@ class SuperMimic(nn.Module):
                 alive = alive * continuation[:,t]
             bootstrap = self.value(imagined['observation'][:, -1]).mean(-1,keepdim=True)
             actor_loss = -(returns + cfg.gamma**cfg.horizon * alive * bootstrap).mean()
-            self.opt_actor.zero_grad(set_to_none=True)
-            actor_loss.backward()
-            actor_norm = nn.utils.clip_grad_norm_(self.actor.parameters(), cfg.grad_clip, error_if_nonfinite=not capture)
-            if capture:
-                torch._assert_async(torch.isfinite(actor_norm), 'Non-finite actor gradient norm')
-            if cfg.actor_grad_clip_value:
-                nn.utils.clip_grad_value_(self.actor.parameters(), cfg.actor_grad_clip_value)
-            self.opt_actor.step()
+            if offset is None:
+                actor_norm = self._step_actor(actor_loss)
+            else:
+                action_gradient, = torch.autograd.grad(actor_loss, offset)
+        if offset is not None:
+            regression_loss, actor_norm = self._regress_actor(
+                imagined['observation'][:, :-1].detach().reshape(-1), action_gradient.flatten(0, 1),
+            )
         with torch.no_grad():
             observations = imagined['observation'].detach()
             values = self.value(observations)
@@ -508,7 +538,48 @@ class SuperMimic(nn.Module):
             'critic/loss':torch.stack(critic_losses).mean(),
             'imagination/reward':imagined['reward'].detach().mean(),
             'imagination/survival':alive.detach().mean(), 'reward/scale':scale.detach(),
+            **({} if offset is None else {'actor/regression_loss':regression_loss}),
         }, [])
+
+    def _step_actor(self, loss: torch.Tensor) -> torch.Tensor:
+        """Take one clipped optimizer step and return the gradient norm before clipping."""
+        cfg, capture = self.config, self._policy_update.enabled
+        self.opt_actor.zero_grad(set_to_none=True)
+        loss.backward()
+        norm = nn.utils.clip_grad_norm_(self.actor.parameters(), cfg.grad_clip, error_if_nonfinite=not capture)
+        if capture:
+            torch._assert_async(torch.isfinite(norm), 'Non-finite actor gradient norm')
+        if cfg.actor_grad_clip_value:
+            nn.utils.clip_grad_value_(self.actor.parameters(), cfg.actor_grad_clip_value)
+        self.opt_actor.step()
+        return norm.detach()
+
+    def _regress_actor(self, observations: TensorDict, gradient: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fit the actor to gradient-improved actions, following PODS and NablaPO.
+
+        ``gradient`` holds one row per observation, the gradient of the actor loss in
+        that action. Descending it by a fixed batch RMS step makes the targets
+        independent of the return's scale. Rows without gradient carry no target.
+        """
+        cfg = self.config
+        with torch.no_grad():
+            if cfg.action_grad_clip:
+                # Imagination clips each step by its own median; this bounds rows across the whole horizon.
+                gradient = clip_to_median_norm(gradient, cfg.action_grad_clip)
+            live = (gradient != 0).any(-1, keepdim=True).float()
+            mean_square = (gradient * self._action_scale).square().sum() / (live.sum() * gradient.shape[-1]).clamp_min(1)
+            step = cfg.actor_target_step * gradient / mean_square.sqrt().clamp_min(1e-20)
+            # Residual actions share the reference pose with their target, so the network output is regressed directly.
+            targets = self._actor_output(observations) - step
+        losses, norms = [], []
+        for _ in range(cfg.actor_epochs):
+            for indices in torch.randperm(len(targets), device=self.device).tensor_split(min(cfg.actor_minibatches, len(targets))):
+                error = (self._actor_output(observations[indices]) - targets[indices]) * self._action_scale
+                weight = live[indices]
+                loss = (error.square() * weight).sum() / (weight.sum() * error.shape[-1]).clamp_min(1)
+                norms.append(self._step_actor(loss))
+                losses.append(loss.detach())
+        return torch.stack(losses).mean(), torch.stack(norms).mean()
 
     def training_state_dict(self) -> dict[str, Any]:
         return {'policy':self.state_dict(), 'optimizers':{'world_model':self.opt_wm.state_dict(), 'actor':self.opt_actor.state_dict(), 'critic':self.opt_critic.state_dict()},

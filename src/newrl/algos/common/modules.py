@@ -158,6 +158,17 @@ def floored_log_std(raw: torch.Tensor, min_std: float, init_std: float) -> torch
     return math.log(min_std) + nn.functional.softplus(raw.float() + offset)
 
 
+def clip_to_median_norm(gradient: torch.Tensor, multiple: float) -> torch.Tensor:
+    """Cap each row's norm at a multiple of the median over rows with nonzero gradient.
+
+    Non-finite rows stay non-finite so the optimizer's gradient check still reports them.
+    """
+    norm = gradient.norm(dim=-1, keepdim=True)
+    median = torch.where(norm > 0, norm, torch.nan).nanmedian()
+    # Zero rows, and the undefined median when every row is zero, leave the gradient unchanged.
+    return gradient * torch.where(norm > multiple * median, multiple * median / norm, 1.)
+
+
 def std_ceiling_penalty(std: torch.Tensor, max_std: float) -> torch.Tensor:
     """Quadratic wall on log std above ``max_std``, summed per sample to ``[batch, 1]``.
 

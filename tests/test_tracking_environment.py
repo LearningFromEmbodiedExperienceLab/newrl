@@ -44,9 +44,15 @@ class VelocityResetMDP(MDP):
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class TrackingEnvironmentTests(unittest.TestCase):
     def test_supermimic_bf16_compilation_and_capture_replay(self):
+        for changes in ({}, {'action_grad_clip': 3., 'actor_target_step': .03, 'actor_minibatches': 2}):
+            with self.subTest(changes):
+                self._check_supermimic_capture(**changes)
+
+    def _check_supermimic_capture(self, **changes):
         from newrl.algos.supermimic import SuperMimicConfig
 
         cfg = SuperMimicConfig(
+            **changes,
             warmup_steps=2, buffer_steps=16, wm_window=2, wm_batch=8, wm_updates=1,
             imagination_batch=8, horizon=2, actor_hidden=(32,32), critic_hidden=(32,32),
             wm_hidden=(64,64), critic_epochs=1, critic_minibatches=1,

@@ -9,6 +9,7 @@ from tensordict import TensorDict
 
 from tests import test_supermimic as fixtures
 from newrl.algos.supermimic import SuperMimicConfig
+from newrl.algos.common.modules import clip_to_median_norm
 from newrl.algos.common.replay import ReplayBuffer
 from newrl.algos.common.normalization import RewardNormalization
 from newrl.algos.supermimic.supermimic import lambda_returns
@@ -133,8 +134,87 @@ class LearningTests(unittest.TestCase):
         target=lambda_returns(reward,continuation,values,.5,.95)
         torch.testing.assert_close(target,torch.tensor([[[4.,5.]],[[2.,2.]]]))
 
+    def test_action_gradient_clip_bounds_outliers_only(self):
+        # Live norms are 1, 2, 3, 4 and 500; the zero row must not lower their median of 3.
+        gradient=torch.tensor([[0.,0.],[1.,0.],[0.,2.],[3.,0.],[0.,4.],[300.,400.]])
+        expected=gradient.clone();expected[-1]=torch.tensor([3.6,4.8])
+        torch.testing.assert_close(clip_to_median_norm(gradient,2.),expected)
+        torch.testing.assert_close(clip_to_median_norm(torch.zeros(3,2),2.),torch.zeros(3,2))
+        for bad in (torch.nan,torch.inf):
+            broken=gradient.clone();broken[0,0]=bad
+            self.assertFalse(clip_to_median_norm(broken,2.).isfinite().all())
+
+    def test_action_gradient_clip_changes_actor_gradient_only(self):
+        learner=self.learner
+        start=learner.replay.sample_starts(8,horizon=3)
+        def run(multiple):
+            learner.config.action_grad_clip=multiple
+            imagined=learner.imagine(start['state'],start['mdp_state'])
+            gradients=torch.autograd.grad(imagined['reward'].sum(),list(learner.actor.parameters()))
+            return imagined['reward'].detach(),torch.cat([g.flatten() for g in gradients])
+        reward,gradient=run(0.)
+        for multiple,same in ((1e6,True),(.1,False)):
+            clipped_reward,clipped=run(multiple)
+            torch.testing.assert_close(clipped_reward,reward)
+            self.assertEqual(torch.allclose(clipped,gradient),same)
+        self.assertLess(clipped.norm(),gradient.norm())
+
+    def regression_learner(self, **changes):
+        from dataclasses import replace
+
+        # Channels in distinct units: the step size is measured after scaling to them.
+        self.scene.actions=SimpleNamespace(channels=(SimpleNamespace(scale=.5),SimpleNamespace(scale=2.)))
+        learner=replace(self.cfg,actor_target_step=.03,**changes).build(self.env)
+        torch.nn.init.normal_(learner.actor[-1].weight,std=.1)
+        learner.replay=self.learner.replay
+        return learner
+
+    def test_action_offset_gradient_reproduces_policy_gradient(self):
+        for clip in (0.,1.):
+            learner=self.regression_learner(action_grad_clip=clip)
+            start=learner.replay.sample_starts(8,horizon=3)
+            offset=torch.zeros(8,3,2,requires_grad=True)
+            imagined=learner.imagine(start['state'],start['mdp_state'],action_offset=offset)
+            parameters=list(learner.actor.parameters())
+            action_gradient,*direct=torch.autograd.grad(imagined['reward'].sum(),[offset,*parameters])
+            self.assertGreater(action_gradient.abs().sum(),0)
+            actions=learner._actor_output(imagined['observation'][:,:-1].detach())
+            chained=torch.autograd.grad(actions,parameters,action_gradient)
+            for ours,theirs in zip(chained,direct,strict=True):
+                torch.testing.assert_close(ours,theirs,atol=1e-6,rtol=1e-4)
+
+    def test_regression_moves_actions_down_the_gradient_by_the_target_step(self):
+        learner=self.regression_learner(actor_epochs=300,actor_minibatches=1,actor_lr=.003,actor_hidden=(64,))
+        observations=TensorDict({'state':torch.randn(32,4)},[32])
+        gradient=torch.randn(32,2)*1e-6
+        gradient[:4]=0
+        before=learner._actor_output(observations).detach()
+        loss,_=learner._regress_actor(observations,gradient)
+        self.assertLess(loss,.03**2)
+        scale=torch.tensor([.5,2.])
+        moved=((learner._actor_output(observations).detach()-before)*scale)[4:]
+        expected=-.03*gradient[4:]*scale/(gradient[4:]*scale).square().mean().sqrt()
+        self.assertLess((moved-expected).square().mean().sqrt(),.01)
+        learner=self.regression_learner(optim='adam')
+        actor=copy.deepcopy(learner.actor.state_dict())
+        learner._regress_actor(observations,torch.zeros(32,2))
+        torch.testing.assert_close(actor,learner.actor.state_dict())
+
+    def test_regression_update_freezes_world_model_and_restores_checkpoint(self):
+        learner=self.regression_learner(action_grad_clip=3.,actor_minibatches=4)
+        model,actor=copy.deepcopy(learner.wm.state_dict()),copy.deepcopy(learner.actor.state_dict())
+        metrics=learner.update_actor_critic()
+        self.assertTrue(all(torch.isfinite(torch.tensor(value)) for value in metrics.values()))
+        self.assertGreater(metrics['actor/regression_loss'],0)
+        torch.testing.assert_close(model,learner.wm.state_dict())
+        self.assertTrue(all(parameter.grad is None for parameter in learner.wm.parameters()))
+        self.assertTrue(any(not torch.equal(value,learner.actor.state_dict()[name]) for name,value in actor.items()))
+        other=learner.config.build(self.env)
+        other.load_training_state_dict(copy.deepcopy(learner.training_state_dict()))
+        torch.testing.assert_close(learner.state_dict(),other.state_dict())
+
     def test_invalid_config_and_reference_horizon_filter(self):
-        for change in ({'warmup_steps':1},{'gamma':1.0},{'action_noise':-1.},{'horizon':0}):
+        for change in ({'warmup_steps':1},{'gamma':1.0},{'action_noise':-1.},{'horizon':0},{'action_grad_clip':-1.},{'actor_target_step':-1.},{'actor_minibatches':0}):
             values=dict(wm_window=2,warmup_steps=2);values.update(change)
             with self.assertRaises(ValueError):SuperMimicConfig(**values)
         replay=ReplayBuffer(2,1,'cpu')

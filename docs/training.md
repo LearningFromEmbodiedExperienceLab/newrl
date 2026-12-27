@@ -782,6 +782,26 @@ returns with the reference implementation's maximum-return safeguard.
 `algo.normalize_reward=false` uses raw rewards. Environment rewards remain
 unscaled by timestep; model fitting also uses raw rewards.
 
+A few imagined trajectories can produce action gradients many times larger than
+the rest and dominate the actor update. `algo.action_grad_clip=3` caps each
+sample's action gradient at three times the batch median, separately at every
+imagined step and before the parameter gradients are formed. It is off by default.
+On `G1LAFAN1Tracking` it sped up early learning and left the return after 2,000
+updates unchanged.
+
+`algo.actor_target_step=0.03` replaces the single gradient step on the imagined
+return with regression onto gradient-improved actions, as in PODS and NablaPO.
+Each imagined action moves along its return gradient, scaled so that the batch
+RMS change is this step in physical command units (radians for position targets).
+The actor then fits those targets for `algo.actor_epochs` passes of
+`algo.actor_minibatches` minibatches. World-model and critic training do not
+change. Combine it with `algo.action_grad_clip=3`: without a clip, one extreme
+gradient can set the step scale and shrink every other sample's step.
+
+```sh
+newrl train task=G1LAFAN1Tracking algo=supermimic algo.action_grad_clip=3 algo.actor_target_step=0.03
+```
+
 The default dynamics inputs include root-frame positions of the 14 G1 tracking
 bodies, in addition to invariant generalized-coordinate features and actions.
 `algo.wm_observations` configures these physical observation terms independently
