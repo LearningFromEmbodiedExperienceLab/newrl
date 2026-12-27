@@ -242,14 +242,20 @@ def resolve(
     argv: Sequence[str],
     *,
     defaults: Mapping[str, Any] | None = None,
+    base: Any | None = None,
 ) -> Any:
     """Resolve presets, typed defaults, then explicit field overrides.
 
     Defaults map dotted field paths to Python values. Paths through an absent
     optional config are skipped. Field metadata can declare a preset group.
-    ``+exp=name`` starts from a registered experiment dataclass.
+    ``+exp=name`` starts from a registered experiment dataclass, and ``base``
+    from the given one.
     """
     experiment, tokens = _take_experiment(argv)
+    if experiment is not None:
+        if base is not None:
+            raise ValueError("+exp= cannot be combined with a base configuration")
+        base = cs.get("exp", experiment)
     assignments = [_split_assignment(token) for token in tokens]
     hints = get_type_hints(config_cls)
     fields = dataclasses.fields(config_cls)
@@ -259,7 +265,7 @@ def resolve(
         if "preset_group" in field.metadata
     }
     consumed: set[str] = set()
-    if experiment is None:
+    if base is None:
         selected: dict[str, Any] = {}
         for key, raw in assignments:
             if "." in key:
@@ -290,7 +296,7 @@ def resolve(
             raise ValueError(f"Missing config values: {'; '.join(details)}")
         config = config_cls(**selected)
     else:
-        config = _adopt_experiment(config_cls, cs.get("exp", experiment))
+        config = _adopt_experiment(config_cls, base)
         for key, raw in assignments:
             if "." in key:
                 continue
@@ -388,11 +394,16 @@ def _adopt_experiment(config_cls: type, experiment: Any) -> Any:
     )
 
 
-def main(config_cls: type, *, defaults: Mapping[str, Any] | None = None) -> Callable:
+def main(
+    config_cls: type, *, defaults: Mapping[str, Any] | None = None,
+    base: Callable[[type, Sequence[str]], Any | None] | None = None,
+) -> Callable:
     """Call ``fn(config)`` after resolving CLI overrides.
 
     ``defaults={"task.num_envs": 4}`` applies after preset selection and before
     explicit field overrides. Absent optional configs are left absent.
+    ``base(config_cls, overrides)`` may return a config that replaces the
+    command's own defaults, such as the one saved in a checkpoint.
     ``config_out=path`` is removed from the overrides and, when present, the
     resolved dataclass is written there as tagged JSON.
     """
@@ -409,7 +420,10 @@ def main(config_cls: type, *, defaults: Mapping[str, Any] | None = None) -> Call
                 else:
                     overrides.append(token)
             try:
-                config = resolve(config_cls, overrides, defaults=defaults)
+                config = resolve(
+                    config_cls, overrides, defaults=defaults,
+                    base=None if base is None else base(config_cls, overrides),
+                )
             except (KeyError, TypeError, ValueError) as error:
                 message = error.args[0] if isinstance(error, KeyError) else str(error)
                 raise ConfigError(message) from error

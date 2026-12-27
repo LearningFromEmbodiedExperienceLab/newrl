@@ -8,7 +8,7 @@ bound penalty is retained, so this algorithm does not use a squashed policy.
 
 from dataclasses import dataclass
 import math
-from typing import ClassVar, TYPE_CHECKING
+from typing import ClassVar, TYPE_CHECKING, override
 
 import torch
 from torch import nn
@@ -106,6 +106,25 @@ class FlashSAC(SAC):
         progress = min((step - cfg.lr_warmup_steps) / cfg.lr_decay_steps, 1.0)
         cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
         return cfg.lr_end_ratio + (1.0 - cfg.lr_end_ratio) * cosine
+
+    @override
+    def training_state_dict(self) -> dict:
+        state = super().training_state_dict()
+        if self.cfg.lr_schedule:
+            state["schedule_steps"] = {"critic": self._flash_critic_step, "actor": self._flash_actor_step}
+        return state
+
+    @override
+    def load_training_state_dict(self, state: dict) -> None:
+        super().load_training_state_dict(state)
+        if self.cfg.lr_schedule:
+            steps = state["schedule_steps"]
+            self._flash_critic_step, self._flash_actor_step = steps["critic"], steps["actor"]
+            for scheduler, step in ((self._flash_critic_scheduler, self._flash_critic_step),
+                                    (self._flash_actor_scheduler, self._flash_actor_step)):
+                scheduler.last_epoch = step
+                for group, base in zip(scheduler.optimizer.param_groups, scheduler.base_lrs, strict=True):
+                    group["lr"] = base * self._lr_multiplier(step)
 
     def _post_critic_update(self) -> None:
         if self.cfg.weight_normalization:

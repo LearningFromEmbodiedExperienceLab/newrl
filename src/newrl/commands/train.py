@@ -20,12 +20,13 @@ from newrl.core.configs import EnvironmentConfig
 import newrl.tasks.presets  # Register built-in task presets.
 from newrl.core.env import StatefulEnvironment
 from newrl.projects import load_projects
-from newrl.utils.config import dump, main
-from newrl.utils.checkpoints import TRAIN_OUTPUT_DIR
+from newrl.utils.config import ConfigError, dump, main
+from newrl.utils.checkpoints import TRAIN_OUTPUT_DIR, resolve_checkpoint
 from newrl.utils.logging import RunLogger, TrackioConfig
 from newrl.utils.profiling import RolloutProfiler
 from newrl.utils.nan_guard import check_metrics_finite, check_module_finite
 from newrl.utils.status import StatusBoard, gpu_memory_row, quiet_simulator_logs
+from newrl.utils.resume import load_training_checkpoint, restore_learner, resumed_config
 from newrl.utils.training_status import TrainingStatus
 from newrl.utils.memory import CudaMemoryProfiler, replay_bytes, write_memory_chart
 from newrl.utils.distributed import broadcast_module, max_times, rank, training_process, world_size
@@ -36,7 +37,11 @@ class TrainConfig:
     task: EnvironmentConfig
     algo: TrainingConfig = field(metadata={"preset_group": "algo"})
     seed: int = 0
+    # Total updates. A resumed run counts the updates before its checkpoint.
     iterations: int = 2000
+    # Start a new run from a checkpoint path or run:<run-id>[:<iteration>]. The
+    # checkpoint supplies the configuration and other overrides apply on top.
+    resume: str | None = None
     logger: TrackioConfig = field(default_factory=TrackioConfig)
     checkpoint_interval: int = 250
     preview_interval: int = 0
@@ -74,7 +79,9 @@ def _task_output_dir(task: str) -> Path:
     return TRAIN_OUTPUT_DIR / task
 
 
-def _make_logger(cfg: TrainConfig, *, run_id: str | None = None) -> RunLogger:
+def _make_logger(
+    cfg: TrainConfig, *, run_id: str | None = None, provenance: dict[str, object] | None = None,
+) -> RunLogger:
     if not cfg.logger.enabled:
         return RunLogger(cfg.logger, cfg)
 
@@ -107,6 +114,7 @@ def _make_logger(cfg: TrainConfig, *, run_id: str | None = None) -> RunLogger:
         logger=logger_cfg,
         world_size=world_size(),
         total_num_envs=cfg.task.num_envs * world_size(),
+        **(provenance or {}),
     )
     return RunLogger(logger_cfg, run_config, run_id=run_id)
 
@@ -141,7 +149,7 @@ def _save_checkpoint(
     return destination
 
 
-@main(TrainConfig)
+@main(TrainConfig, base=resumed_config)
 def train(cfg: TrainConfig) -> None:
     if int(os.environ.get("WORLD_SIZE", "1")) > 1 and cfg.algo.algo_id not in ("ppo", "ppo_shared", "ppo_symaug", "genpo"):
         raise ValueError("Distributed training supports ppo, ppo_shared, ppo_symaug, and genpo")
@@ -156,6 +164,18 @@ def _train(cfg: TrainConfig) -> None:
     setproctitle(f"{title}--:--:--")
     run_id = token_hex(4)
     run_name = f"{datetime.now(UTC):%Y%m%d-%H%M%SZ}-{run_id}"
+    provenance = {}
+    checkpoint = None
+    start = frames = 0
+    if cfg.resume is not None:
+        path = resolve_checkpoint(cfg.resume).resolve()
+        checkpoint = load_training_checkpoint(path)
+        start, frames = checkpoint["iteration"], checkpoint["env_frames"]
+        if start >= cfg.iterations:
+            raise ConfigError(f"{path.name} already completed {start} updates. Set iterations above {start}.")
+        # Pin the file, because run:<run-id> follows the latest checkpoint.
+        cfg = replace(cfg, resume=str(path))
+        provenance.update(parent_run=path.parent.name.rpartition("-")[2], parent_iteration=start)
     # Persist task-dependent learner defaults in logs and checkpoints.
     for_task = getattr(cfg.algo, "for_task", None)
     if for_task is not None:
@@ -185,7 +205,7 @@ def _train(cfg: TrainConfig) -> None:
     memory_metrics = {}
     memory_samples = []
     memory_profile_end = min(
-        cfg.iterations, cfg.memory_profile_warmup + cfg.memory_profile_iters
+        cfg.iterations, start + cfg.memory_profile_warmup + cfg.memory_profile_iters
     )
     if cfg.memory_profile_iters and primary:
         profiler = CudaMemoryProfiler(torch.device(task.device))
@@ -203,6 +223,11 @@ def _train(cfg: TrainConfig) -> None:
     if profiler is not None:
         memory_metrics.update(profiler.end_phase("env_build"))
     policy = cfg.algo.build(env)
+    if checkpoint is not None:
+        restore_learner(policy, checkpoint, cfg.algo, env)
+        checkpoint = None
+        if primary:
+            print(f"Resumed {cfg.resume} at update {start} of {cfg.iterations}", flush=True)
     policy.episode_stats.interval = cfg.episode_log_interval
     if world_size() > 1:
         broadcast_module(policy)
@@ -210,7 +235,7 @@ def _train(cfg: TrainConfig) -> None:
     if cfg.compile_policy:
         policy.act = torch.compile(policy.act, fullgraph=True)
     carry = learner_reset(policy, env.reset())
-    logger = _make_logger(cfg, run_id=run_id) if primary else None
+    logger = _make_logger(cfg, run_id=run_id, provenance=provenance) if primary else None
     if logger is not None and logger.name is not None:
         title = f"{logger.name}-ETA:"
         setproctitle(f"{title}--:--:--")
@@ -232,7 +257,6 @@ def _train(cfg: TrainConfig) -> None:
                     print(message, flush=True)
                 else:
                     board.event(message)
-        frames = 0
         display = TrainingStatus(
             task.name, cfg.algo.name, task.num_envs * world_size(), cfg.iterations, cfg.episode_log_interval,
         )
@@ -254,17 +278,17 @@ def _train(cfg: TrainConfig) -> None:
         warmup = getattr(policy, "warmup", None)
         if warmup is not None:
             carry, stats = warmup(env, carry)
-            report_collection(stats, 0)
+            report_collection(stats, start)
 
         sampler = None
         if primary and cfg.rollout_profile_interval and env.device.type == "cuda":
             sampler = RolloutProfiler(env.device, cfg.rollout_profile_interval, cfg.rollout_profile_steps)
             env.rollout_profiler = sampler
         loop_start = perf_counter()
-        for iteration in range(cfg.iterations):
+        for iteration in range(start, cfg.iterations):
             sample_memory = profiler is not None and (
-                iteration == 0
-                or cfg.memory_profile_warmup <= iteration
+                iteration == start
+                or cfg.memory_profile_warmup <= iteration - start
                 < cfg.memory_profile_warmup + cfg.memory_profile_iters
             )
             if sample_memory:
@@ -289,7 +313,7 @@ def _train(cfg: TrainConfig) -> None:
                 memory_metrics.update(profiler.end_phase("update"))
                 memory_metrics.update(profiler.environment(env))
                 memory_metrics.update(profiler.learner(policy))
-                memory_metrics["memory/warmup"] = int(iteration < cfg.memory_profile_warmup)
+                memory_metrics["memory/warmup"] = int(iteration - start < cfg.memory_profile_warmup)
                 metrics.update(memory_metrics)
                 memory_samples.append(memory_metrics.copy())
                 memory_metrics.clear()
@@ -319,7 +343,7 @@ def _train(cfg: TrainConfig) -> None:
                 logger.log(metrics, iteration=iteration + 1)
             completed = iteration + 1
             remaining = round(
-                (perf_counter() - loop_start) / completed * (cfg.iterations - completed)
+                (perf_counter() - loop_start) / (completed - start) * (cfg.iterations - completed)
             )
             hours, remainder = divmod(remaining, 3600)
             minutes, seconds = divmod(remainder, 60)

@@ -146,6 +146,30 @@ of the working directory. The UTC timestamp uses `YYYYMMDD-HHMMSSZ`, so run
 folders sort by start time. Set `checkpoint_interval=<updates>`
 to change the cadence or `checkpoint_interval=0` to disable saves.
 
+### Resuming a run
+
+Start a new run from a checkpoint with:
+
+```sh
+newrl train resume=run:<run-id>:5000 algo.lr=1e-4 algo.action_grad_clip=3
+```
+
+`resume` takes the same path or `run:<run-id>[:<iteration>]` as playback. The
+checkpoint supplies the whole configuration, including the task, algorithm,
+seed and logger project, and other overrides apply on top. It cannot be combined
+with `+exp=`. Repeating `algo=<preset>` restarts from that preset's defaults, and
+the algorithm type cannot change. `iterations` stays the total number
+of updates, so raise it to extend a finished run. The new run has its own ID and
+checkpoint folder, continues the parent's `iteration` and `env_frames`, and
+records `parent_run` and `parent_iteration` in its Trackio config.
+
+Networks, optimizers, normalizers and `alpha` come from the checkpoint. Overrides
+of optimizer settings such as `algo.lr` replace the saved ones, but overrides
+that only set an initial value, such as the initial `alpha`, have no effect. Every
+world restarts, and random streams and replay are not saved. Off-policy learners
+refill replay with `algo.warmup_steps` steps of the loaded policy, so a resumed
+run is a branch, not an exact continuation.
+
 ### NaN guard
 
 Training stops with `NonFiniteError` at the first NaN or infinity. The guard
