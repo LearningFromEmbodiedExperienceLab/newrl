@@ -45,17 +45,18 @@ class HindsightTests(unittest.TestCase):
                                                  for name, term in mdp.rewards['settle'].terms})
         n = len(goals)
         state = mdp.initial_state(n, 1, torch.device('cpu'))
-        if distances is None:
+        turning = 'maneuver_target_rotation' in state.keys()
+        if turning:
             state['maneuver_target_rotation'][:, 0] = torch.tensor(goals)
-        else:
-            state['maneuver_target_distance'][:, 0] = torch.tensor(distances)
+        if distances is not None:
+            state['maneuver_target_displacement'][:, 0] = torch.tensor(distances)
         state['maneuver_previous_quat'][:, 3] = 1.
         state['maneuver_origin'][:, 2] = .8
         state['maneuver_height'][:] = .1
         state['maneuver_takeoff'][:] = True
         state['maneuver_grounded'][:] = True
         # A turn under way, or a jump that keeps facing ahead.
-        state['maneuver_rotation'][:] = 2. if distances is None else 0.
+        state['maneuver_rotation'][:] = 2. if turning else 0.
         length = mdp.goal.stable_steps + 1
         state['episode_step'][:] = mdp.goal.horizon - length
         read = ManeuverObservation(mdp.goal, track_rise=mdp.track_rise)
@@ -65,7 +66,7 @@ class HindsightTests(unittest.TestCase):
             current = read(data, state)
             # Second robot drifts after touchdown. Third loses support.
             data = physical([0.] * n, [True, True, step == 0])
-            yaw = .6 if step and distances is None else 0.
+            yaw = .6 if step and turning else 0.
             data['robot', 'body_pose_w'][1, 0, 5:] = torch.tensor([math.sin(yaw/2), math.cos(yaw/2)])
             data['robot', 'joint_pos'] = torch.full((n, 1), .2)
             if path is not None:
@@ -75,7 +76,7 @@ class HindsightTests(unittest.TestCase):
             out['observation'] = TensorDict({'command': read(data, after)}, [n])
             rows.append(TensorDict({'mdp_state': state.select('episode_step'),
                                     'observation': {'command': current}, 'next': out,
-                                    'hindsight': after.select(*(['maneuver_touchdown_rotation'] if distances is None else []))},
+                                    'hindsight': after.select(*(['maneuver_touchdown_rotation'] if turning else []))},
                                     [n]))
             state = after
         return torch.stack(rows, 1)
@@ -132,13 +133,40 @@ class HindsightTests(unittest.TestCase):
             self.assertEqual(batch['next', 'reward', 'task'][:, -1, 0].tolist(), [mdp.rewards['task'].step_bounds[1], 0., 0.])
             self.assertAlmostEqual(stats['her/relabeled'].item(), 2/3)
 
+    def test_jump_commands_a_turn_and_a_displacement(self):
+        mdp = MANEUVER_TASKS['G1Jump']().mdp
+        state = mdp.initial_state(64, 1, torch.device('cpu'))
+        with patch.object(LocomotionMDP, 'prepare_reset', side_effect=lambda s, i: (s.clone(), {})):
+            sampled, _ = mdp.prepare_reset(state, torch.arange(64))
+        reset = mdp.finalize_reset(physical([0.] * 64, [True] * 64), sampled, torch.arange(64))
+        turn, displacement = reset['maneuver_target_rotation'], reset['maneuver_target_displacement']
+        self.assertTrue(((turn >= 0) & (turn < 2 * math.pi)).all())
+        self.assertTrue(((displacement[:, 0] >= 0) & (displacement[:, 0] < 1.2)).all())
+        self.assertFalse(displacement[:, 1].any())
+        self.assertLess(abs(torch.corrcoef(torch.cat((turn, displacement[:, :1]), 1).T)[0, 1].item()), .4)
+        command = ManeuverObservation(mdp.goal)(physical([0.] * 64, [True] * 64), reset)
+        torch.testing.assert_close(command[:, :2], displacement)
+        torch.testing.assert_close(command[:, 5:6], turn)
+        with self.assertRaises(ValueError):
+            mdp.make_hindsight()
+
+    def test_jump_success_needs_both_the_spot_and_the_turn(self):
+        # Robot one lands as commanded, robot two turns after landing, robot three loses support.
+        for distances, turns, solved in (([.7, .7, .7], [2.] * 3, True), ([1., .7, .7], [2.] * 3, False),
+                                         ([.7, .7, .7], [3.] * 3, False)):
+            mdp = MANEUVER_TASKS['G1Jump']().mdp
+            task = self.rollout(mdp, turns, distances, ([.7] * 3, [.7] * 3))['next', 'reward', 'task']
+            bound = mdp.rewards['task'].step_bounds[1]
+            self.assertEqual(task[:, -1, 0].tolist(), [bound if solved else 0., 0., 0.])
+
     def test_distance_command_is_sampled_and_observed(self):
         mdp = MANEUVER_TASKS['G1JumpForwardRange']().mdp
         state = mdp.initial_state(64, 1, torch.device('cpu'))
         with patch.object(LocomotionMDP, 'prepare_reset', side_effect=lambda s, i: (s.clone(), {})):
             sampled, _ = mdp.prepare_reset(state, torch.arange(64))
         reset = mdp.finalize_reset(physical([0.] * 64, [True] * 64), sampled, torch.arange(64))
-        distance = reset['maneuver_target_distance']
+        distance = reset['maneuver_target_displacement'][:, :1]
+        self.assertFalse(reset['maneuver_target_displacement'][:, 1].any())
         self.assertTrue(((distance >= .5) & (distance < 1.2)).all())
         self.assertGreater(distance.std().item(), .1)
         command = ManeuverObservation(mdp.goal)(physical([0.] * 64, [True] * 64), reset)

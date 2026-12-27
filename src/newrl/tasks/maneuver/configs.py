@@ -165,7 +165,23 @@ def G1JumpForwardRange(*, history: int = 1) -> EnvironmentConfig:
     goal = ManeuverGoal(horizon=193, stable_steps=100, rotation_axis=(0., 0., 1.), displacement=(1., 0.),
                         touchdown_position=True)
     cfg = _g1_jump_turn('G1JumpForwardRange', goal, history)
-    cfg.mdp.distance_range = (.5, 1.2)
+    cfg.mdp.displacement_x_range = (.5, 1.2)
+    cfg.mdp.rewards['settle'] = _g1_settle_rewards(goal)
+    return cfg
+
+
+def G1Jump(*, history: int = 1) -> EnvironmentConfig:
+    """Jump up to 1.2 m ahead while turning up to a full revolution, then stand for two seconds.
+
+    The command is a landing displacement and an accumulated yaw, both relative
+    to the start. ``task.mdp.displacement_y_range`` adds sideways jumps.
+    """
+    goal = ManeuverGoal(horizon=193, stable_steps=100, rotation_axis=(0., 0., 1.), rotation=pi,
+                        touchdown_heading=True, touchdown_position=True)
+    cfg = _g1_jump_turn('G1Jump', goal, history)
+    cfg.output_mdp_fields = ('maneuver_touchdown_rotation',)
+    cfg.mdp.rotation_range = (0., 2 * pi)
+    cfg.mdp.displacement_x_range = (0., 1.2)
     cfg.mdp.rewards['settle'] = _g1_settle_rewards(goal)
     return cfg
 
@@ -219,7 +235,7 @@ def _decomposed(factory, suffix, *, history=1, discount=0.99):
 
 MANEUVER_TASKS = {}
 for task in (AS2Maneuver, AS2ForwardJump, AS2Backflip, G1Maneuver, G1JumpTurn, G1JumpTurnFull, G1JumpTurn90, G1JumpTurn270,
-             G1JumpForward, G1JumpForwardRange,
+             G1JumpForward, G1JumpForwardRange, G1Jump,
              G1FrontFlip, G1RightFlip):
     MANEUVER_TASKS[task.__name__] = task
     for suffix in ('Sparse', 'Shaped'):

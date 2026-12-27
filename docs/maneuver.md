@@ -20,7 +20,8 @@ outcome reward and does not penalize falls earlier in the episode. Tasks may
 add their own termination and reward terms when appropriate.
 
 Built-in tasks are `AS2Maneuver`, `AS2ForwardJump`, `AS2Backflip`,
-`G1Maneuver`, `G1JumpTurn`, `G1JumpTurn90`, `G1JumpTurn270`, `G1FrontFlip` and
+`G1Maneuver`, `G1JumpTurn`, `G1JumpTurnFull`, `G1JumpTurn90`, `G1JumpTurn270`,
+`G1JumpForward`, `G1JumpForwardRange`, `G1Jump`, `G1FrontFlip` and
 `G1RightFlip`. For another flip, construct a fresh configuration with a goal, for example
 
 ```python
@@ -41,6 +42,30 @@ at every step. The task must be the same during prior generation and online
 training. Use the stationary prior generator in newrl-mpc. For JumpTurn,
 shoot at the nominal half-turn and retain the commanded angle and the first
 qualified touchdown angle in every checkpoint.
+
+## G1 jumps with a commanded spot and turn
+
+`G1Jump` draws both commands at each reset: a landing displacement relative to
+the start, 0 to 1.2 m ahead, and an accumulated yaw of 0 to 360 degrees.
+Success needs a touchdown within the landing radius of the spot and within the
+rotation tolerance of the turn, then two seconds standing where it landed.
+`G1JumpTurnFull` is the turn alone and `G1JumpForwardRange` (0.5 to 1.2 m)
+the distance alone.
+
+`task.mdp.displacement_x_range`, `displacement_y_range` and `rotation_range`
+set the commands; equal bounds pin one. An axis without a range keeps the
+goal's displacement. Replay hindsight relabels a sampled turn or a sampled
+displacement, not both.
+
+No demonstration combines the two commands. newrl-mpc's
+`scripts/maneuver/pool_jumps.py` converts the turn-in-place and straight-jump
+archives to this task and pools them.
+
+```bash
+newrl train +exp=newrl-algos:jump_sac
+newrl eval checkpoint=run:<run-id> ema=true \
+    by=maneuver_target_displacement,maneuver_target_rotation bins=5
+```
 
 ## G1 flips
 

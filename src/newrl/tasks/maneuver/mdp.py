@@ -61,16 +61,10 @@ class ManeuverGoal:
             raise ValueError('Invalid upright threshold')
 
 
-def _direction(goal: ManeuverGoal, like: torch.Tensor) -> torch.Tensor:
-    """Unit goal direction ``[..., 2]``, filled on the device so reset graphs can capture it."""
-    norm = sqrt(sum(value * value for value in goal.displacement))
-    return torch.cat([torch.full_like(like[..., :1], value / norm) for value in goal.displacement], -1)
-
-
 def target_position(values, goal: ManeuverGoal, like: torch.Tensor) -> torch.Tensor:
-    """Commanded XY displacement ``[..., 2]``. A sampled distance lies along the goal direction."""
-    if 'maneuver_target_distance' in values.keys():
-        return values['maneuver_target_distance'] * _direction(goal, like)
+    """Commanded XY displacement ``[..., 2]``: the sampled one, else the goal's."""
+    if 'maneuver_target_displacement' in values.keys():
+        return values['maneuver_target_displacement']
     return torch.cat([torch.full_like(like[..., :1], value) for value in goal.displacement], -1)
 
 
@@ -98,8 +92,8 @@ def _advance(physical: TensorDict, state: TensorDict, entity: str, body_index: i
     increment = 2 * torch.atan2(component, delta[..., 3:4])
     rotation = state['maneuver_rotation'] + increment
     extra = {}
-    if 'maneuver_target_distance' in state.keys():
-        extra['maneuver_target_distance'] = state['maneuver_target_distance']
+    if 'maneuver_target_displacement' in state.keys():
+        extra['maneuver_target_displacement'] = state['maneuver_target_displacement']
     if 'maneuver_target_rotation' in state.keys():
         extra['maneuver_target_rotation'] = state['maneuver_target_rotation']
         extra['maneuver_touchdown_rotation'] = torch.where(
@@ -312,7 +306,8 @@ class ManeuverSettle(ManeuverReward):
     (at the touchdown spot, within the landing radius) and ``arms`` (``joints``
     at their default) are scaled by the touchdown angle, so that a hop without
     the commanded turn earns little. A goal away from the start also scales all
-    four by the touchdown position, so that a hop in place earns little.
+    four by the touchdown position, so that a hop in place earns little. So does
+    a sampled displacement, whatever its value.
     """
 
     component: str = 'facing'
@@ -371,7 +366,7 @@ class ManeuverSettle(ManeuverReward):
             else:
                 error = physical_state[self.entity, 'joint_pos'].index_select(-1, self._joint_ids) - self._default
                 score = score * torch.exp(-error.square().mean(-1, keepdim=True) / .5 ** 2)
-        if any(self.goal.displacement):
+        if any(self.goal.displacement) or 'maneuver_target_displacement' in state.keys():
             touchdown = state['maneuver_touchdown']
             score = score * _settle_nearness((touchdown - target_position(state, self.goal, touchdown)).norm(dim=-1, keepdim=True))
         return self.weight * score * state['maneuver_landed']
@@ -409,12 +404,12 @@ class ManeuverGoalMarker:
     @property
     def mdp_fields(self) -> tuple[str, ...]:
         target = ('maneuver_target_rotation',) if self.sampled_rotation else ()
-        if self.sampled_distance:
-            target += ('maneuver_target_distance',)
+        if self.sampled_displacement:
+            target += ('maneuver_target_displacement',)
         return ('maneuver_origin', 'maneuver_previous_quat', 'maneuver_rotation', *target)
 
     sampled_rotation: bool = False
-    sampled_distance: bool = False
+    sampled_displacement: bool = False
 
     @property
     def markers(self) -> tuple[Marker, ...]:
@@ -434,8 +429,10 @@ class ManeuverMDP(LocomotionMDP):
     sensor: str = 'feet_ground'
     track_rise: bool = False
     rotation_range: tuple[float, float] | None = None
-    # Metres along the goal direction, drawn at each reset.
-    distance_range: tuple[float, float] | None = None
+    # Commanded landing displacement in metres, drawn at each reset. An axis
+    # without a range keeps the goal's value.
+    displacement_x_range: tuple[float, float] | None = None
+    displacement_y_range: tuple[float, float] | None = None
     _body_index: int = -1
 
     @override
@@ -444,18 +441,28 @@ class ManeuverMDP(LocomotionMDP):
             low, high = self.rotation_range
             if not (isfinite(low) and isfinite(high) and low <= high):
                 raise ValueError('Invalid rotation range in radians')
-        if self.distance_range is not None:
-            low, high = self.distance_range
-            if not (isfinite(low) and isfinite(high) and 0 < low <= high):
-                raise ValueError('Invalid distance range in metres')
-            if not any(self.goal.displacement) or not self.goal.touchdown_position:
-                raise ValueError('A sampled distance needs a goal direction and touchdown_position')
+        for axis in (self.displacement_x_range, self.displacement_y_range):
+            if axis is not None and not (isfinite(axis[0]) and isfinite(axis[1]) and axis[0] <= axis[1]):
+                raise ValueError('Invalid displacement range in metres')
+        if self.samples_displacement and not self.goal.touchdown_position:
+            raise ValueError('A sampled displacement needs touchdown_position')
         bound = super()._initialize(scene)
         indices, _ = scene.entities[self.entity].find_bodies(self.root_body)
         if len(indices) != 1:
             raise ValueError('Maneuver root must identify exactly one body')
         bound._body_index = indices[0]
         return bound
+
+    @property
+    def samples_displacement(self) -> bool:
+        return self.displacement_x_range is not None or self.displacement_y_range is not None
+
+    @property
+    def displacement_bounds(self) -> tuple[tuple[float, float], tuple[float, float]]:
+        """Command range of each axis."""
+        ranges = (self.displacement_x_range, self.displacement_y_range)
+        return tuple((value, value) if axis is None else tuple(axis)
+                     for axis, value in zip(ranges, self.goal.displacement, strict=True))
 
     @override
     def initial_state(self, num_envs: int, action_dim: int, device: torch.device) -> TensorDict:
@@ -464,8 +471,9 @@ class ManeuverMDP(LocomotionMDP):
         if self.rotation_range is not None:
             state['maneuver_target_rotation'] = torch.full_like(zero, self.goal.rotation)
             state['maneuver_touchdown_rotation'] = zero.clone()
-        if self.distance_range is not None:
-            state['maneuver_target_distance'] = torch.full_like(zero, sqrt(sum(x * x for x in self.goal.displacement)))
+        if self.samples_displacement:
+            state['maneuver_target_displacement'] = torch.cat(
+                [torch.full_like(zero, value) for value in self.goal.displacement], -1)
         if self.track_rise:
             state.update({'maneuver_support_z': zero.clone(), 'maneuver_rise': zero.clone()})
         state.update({'maneuver_origin': zero.expand(-1, 3).clone(),
@@ -483,8 +491,8 @@ class ManeuverMDP(LocomotionMDP):
         extra = ('maneuver_support_z', 'maneuver_rise') if self.track_rise else ()
         if self.rotation_range is not None:
             extra += ('maneuver_target_rotation', 'maneuver_touchdown_rotation')
-        if self.distance_range is not None:
-            extra += ('maneuver_target_distance',)
+        if self.samples_displacement:
+            extra += ('maneuver_target_displacement',)
         return (*super().replay_fields, *extra, 'maneuver_origin', 'maneuver_previous_quat',
                 'maneuver_touchdown', 'maneuver_rotation', 'maneuver_height', 'maneuver_air_steps',
                 'maneuver_max_air', 'maneuver_stable_steps', 'maneuver_takeoff', 'maneuver_landed',
@@ -498,11 +506,12 @@ class ManeuverMDP(LocomotionMDP):
             draw, rng = self._uniform(state['command_rng'][ids], 1, torch.float32)
             state['command_rng'][ids] = rng
             state['maneuver_target_rotation'][ids] = low + (high - low) * draw
-        if self.distance_range is not None:
-            low, high = self.distance_range
-            draw, rng = self._uniform(state['command_rng'][ids], 1, torch.float32)
-            state['command_rng'][ids] = rng
-            state['maneuver_target_distance'][ids] = low + (high - low) * draw
+        for column, axis in enumerate((self.displacement_x_range, self.displacement_y_range)):
+            if axis is not None:
+                low, high = axis
+                draw, rng = self._uniform(state['command_rng'][ids], 1, torch.float32)
+                state['command_rng'][ids] = rng
+                state['maneuver_target_displacement'][ids, column:column + 1] = low + (high - low) * draw
         return state, poses
 
     @override
@@ -527,12 +536,12 @@ class ManeuverMDP(LocomotionMDP):
 
     @override
     def visualizations(self):
-        marker = ManeuverGoalMarker(self.goal, self.rotation_range is not None, self.distance_range is not None)
+        marker = ManeuverGoalMarker(self.goal, self.rotation_range is not None, self.samples_displacement)
         return (*super().visualizations(), marker)
 
-    def make_hindsight(self) -> 'RotationHindsight | DistanceHindsight':
-        if self.distance_range is not None:
-            return self._distance_hindsight()
+    def make_hindsight(self) -> 'RotationHindsight | DisplacementHindsight':
+        if self.samples_displacement:
+            return self._displacement_hindsight()
         if self.rotation_range is None or self.rotation_range[0] >= self.rotation_range[1]:
             raise ValueError('Rotation hindsight requires a sampled rotation range')
         components = {key: group.terms[0][1] for key, group in self.rewards.items()
@@ -545,16 +554,17 @@ class ManeuverMDP(LocomotionMDP):
                   if isinstance(group.terms[0][1], ManeuverSettle)}
         return RotationHindsight(self.goal, self.rotation_range, components, success.weight, settle)
 
-    def _distance_hindsight(self) -> 'DistanceHindsight':
-        if self.rotation_range is not None or self.distance_range[0] >= self.distance_range[1]:
-            raise ValueError('Distance hindsight requires a sampled distance and a fixed rotation')
+    def _displacement_hindsight(self) -> 'DisplacementHindsight':
+        bounds = self.displacement_bounds
+        if self.rotation_range is not None or all(low >= high for low, high in bounds):
+            raise ValueError('Displacement hindsight requires a sampled displacement and a fixed rotation')
         components = {key: group.terms[0][1] for key, group in self.rewards.items()
                       if isinstance(group.terms[0][1], ManeuverComponent)
                       and group.terms[0][1].component == 'touchdown'}
         success = self.rewards['task'].terms[0][1]
         settle = {key: tuple(term for _, term in group.terms) for key, group in self.rewards.items()
                   if isinstance(group.terms[0][1], ManeuverSettle)}
-        return DistanceHindsight(self.goal, self.distance_range, components, success.weight, settle)
+        return DisplacementHindsight(self.goal, bounds, components, success.weight, settle)
 
 
 @dataclass(frozen=True)
@@ -651,11 +661,11 @@ class RotationHindsight(Hindsight):
 
 
 @dataclass(frozen=True)
-class DistanceHindsight(Hindsight):
-    """Replay-only distance substitution. Flight and recovery memory are goal independent."""
+class DisplacementHindsight(Hindsight):
+    """Replay-only displacement substitution. Flight and recovery memory are goal independent."""
 
     goal: ManeuverGoal
-    bounds: tuple[float, float]
+    bounds: tuple[tuple[float, float], tuple[float, float]]
     components: dict[str, ManeuverComponent]
     success_weight: float = 10.0
     settle: dict[str, tuple[ManeuverSettle, ...]] = field(default_factory=dict)
@@ -668,9 +678,10 @@ class DistanceHindsight(Hindsight):
     def context_steps(self, window: int) -> int:
         return self.goal.horizon
 
-    def _memory(self, command):
-        # Inverse of ManeuverObservation for the terms affected by the distance.
-        return {'maneuver_target_distance': (command[..., 0:2] * _direction(self.goal, command)).sum(-1, keepdim=True),
+    @staticmethod
+    def _memory(command):
+        # Inverse of ManeuverObservation for the terms affected by the displacement.
+        return {'maneuver_target_displacement': command[..., 0:2].clone(),
                 'maneuver_touchdown': command[..., 20:22],
                 'maneuver_rotation': command[..., 22:23],
                 'maneuver_height': command[..., 23:24],
@@ -681,30 +692,29 @@ class DistanceHindsight(Hindsight):
     @override
     def relabel(self, batch: TensorDict, memory: TensorDict, observation: TensorDict,
                 complete: torch.Tensor, attempt: torch.Tensor) -> dict[str, torch.Tensor]:
-        """Command the distance the first touchdown reached, clamped to the range.
+        """Command the spot the first touchdown reached, clamped to the ranges.
 
         Relabel complete episodes whose touchdown is then within the landing
-        radius, so its sideways miss still counts, as does the recovery.
+        radius, so a miss outside the ranges still counts, as does the recovery.
         """
         terminal = observation['command']
-        direction = _direction(self.goal, terminal[:1])
         outcome = self._memory(terminal)
-        achieved = (outcome['maneuver_touchdown'] * direction).sum(-1, keepdim=True)
-        target = achieved.clamp(*self.bounds)
-        commanded = outcome['maneuver_target_distance']
-        outcome['maneuver_target_distance'] = target
-        miss = (outcome['maneuver_touchdown'] - target * direction).norm(dim=-1, keepdim=True)
+        touchdown = outcome['maneuver_touchdown']
+        target = torch.cat([touchdown[..., i:i+1].clamp(*axis) for i, axis in enumerate(self.bounds)], -1)
+        commanded = outcome['maneuver_target_displacement']
+        outcome['maneuver_target_displacement'] = target
+        miss = (touchdown - target).norm(dim=-1, keepdim=True)
         eligible = (complete & terminal.isfinite().all(-1, keepdim=True)
                     & outcome['maneuver_landed'] & outcome['maneuver_takeoff']
                     & (outcome['maneuver_height'] >= self.goal.min_height)
                     & (miss <= self.goal.landing_radius))
-        selected = attempt & eligible & ((target - commanded).abs() > 1e-4)
+        selected = attempt & eligible & ((target - commanded).abs().amax(-1, keepdim=True) > 1e-4)
         mask = selected[:, None] & batch['valid']
         current = batch['observation', 'command']
         successor = batch['next', 'observation', 'command']
-        previous = self._memory(successor)['maneuver_target_distance']
+        previous = self._memory(successor)['maneuver_target_displacement']
         for command in (current, successor):
-            command[..., 0:2] = torch.where(mask, target[:, None] * direction, command[..., 0:2])
+            command[..., 0:2] = torch.where(mask, target[:, None], command[..., 0:2])
 
         before, after = self._memory(current), self._memory(successor)
         final = batch['mdp_state', 'episode_step'] + 1 >= self.goal.horizon
@@ -717,15 +727,15 @@ class DistanceHindsight(Hindsight):
                 value, _ = value
             rewards[key] = torch.where(mask, value, rewards[key])
         touchdown = after['maneuver_touchdown']
-        ratio = (_settle_nearness((touchdown - after['maneuver_target_distance'] * direction).norm(dim=-1, keepdim=True))
-                 / _settle_nearness((touchdown - previous * direction).norm(dim=-1, keepdim=True)))
+        relabeled = after['maneuver_target_displacement']
+        nearness = _settle_nearness((touchdown - relabeled).norm(dim=-1, keepdim=True))
+        ratio = nearness / _settle_nearness((touchdown - previous).norm(dim=-1, keepdim=True))
         # ``stay`` also checks the goal radius, which has no ratio. Rescore it from the root position.
         from_start = successor[..., 6:8] - successor[..., 13:15]
         stay = (_settle_alignment(after['maneuver_rotation'] - self.goal.rotation)
                 * torch.exp(-((from_start - touchdown).norm(dim=-1, keepdim=True) / .1).square())
-                * ((from_start - after['maneuver_target_distance'] * direction).norm(dim=-1, keepdim=True)
-                   <= self.goal.landing_radius)
-                * _settle_nearness((touchdown - after['maneuver_target_distance'] * direction).norm(dim=-1, keepdim=True))
+                * ((from_start - relabeled).norm(dim=-1, keepdim=True) <= self.goal.landing_radius)
+                * nearness
                 * after['maneuver_landed'])
         for key, terms in self.settle.items():
             value = torch.cat([term.weight * stay if term.component == 'stay'
