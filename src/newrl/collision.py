@@ -10,6 +10,7 @@ from math import isfinite
 from typing import TYPE_CHECKING
 
 import newton
+import warp as wp
 
 from .box_bvh import BoxCollision
 from .solver_adapters import SteelSimConfig
@@ -30,7 +31,11 @@ class NewtonCollisionConfig:
     """Newton's ``CollisionPipeline`` for every shape pair (the default)."""
 
     def build(self, scene: "Scene", *, deterministic: bool) -> newton.CollisionPipeline:
-        return newton.CollisionPipeline(scene.model, deterministic=deterministic, contact_matching=_matching(scene))
+        return newton.CollisionPipeline(
+            scene.model,
+            deterministic=wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED,
+            contact_matching=_matching(scene),
+        )
 
 
 @dataclass(frozen=True)

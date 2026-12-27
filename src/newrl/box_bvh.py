@@ -90,7 +90,8 @@ class BoxCollision(newton.CollisionPipeline):
         broad = BoxBroadPhase(model, scene.terrain_shapes)
         # Newton sizes explicit narrowphase buffers from the length of the
         # explicit list. Use its bounded SAP allocation for the combined pairs.
-        super().__init__(model, broad_phase="sap", deterministic=deterministic,
+        mode = wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED
+        super().__init__(model, broad_phase="sap", deterministic=mode,
                          contact_matching=contact_matching, shape_pairs_max=pairs_per_world * model.world_count)
         self.broad_phase = broad
         self.shape_pairs_filtered = broad.local

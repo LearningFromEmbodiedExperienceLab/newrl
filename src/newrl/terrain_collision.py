@@ -911,8 +911,9 @@ class HybridTerrainCollision:
                     )
                     remaining = remaining[~owned]
 
+        mode = wp.DeterministicMode.RUN_TO_RUN if deterministic else wp.DeterministicMode.NOT_GUARANTEED
         if not self.terrain_colliders:
-            self.newton = newton.CollisionPipeline(model, deterministic=deterministic)
+            self.newton = newton.CollisionPipeline(model, deterministic=mode)
             return
 
         self.custom_capacity = sum(item.contact_capacity for item in self.terrain_colliders)
@@ -927,7 +928,7 @@ class HybridTerrainCollision:
                     remaining, dtype=wp.vec2i, device=model.device
                 ),
                 rigid_contact_max=newton_capacity + self.custom_capacity,
-                deterministic=deterministic,
+                deterministic=mode,
             )
 
     def contacts(self) -> newton.Contacts:
