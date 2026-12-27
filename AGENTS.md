@@ -5,6 +5,9 @@ and PyTorch. Newton builds and replicates the scene and provides entity I/O.
 The locomotion tasks use velocity tracking. The on-policy learners are Gaussian
 PPO and GenPO++.
 
+Start with the [code map](docs/architecture.md) to find which file owns what.
+Update it when you move a module or change the training or step path.
+
 ## Compatibility
 
 - Do not keep compatibility or legacy code. Update callers and stored formats
@@ -88,8 +91,8 @@ a partial reset.
   requires both prior checkpoints and `env_ids`.
 - Keep both APIs on the shared transition implementation in
   [env.py](src/newrl/core/env.py). Preserve ordering between Torch and Warp when
-  using shared GPU buffers. CUDA graph capture is opt-in and covers the
-  physics loop. Preserve both starting-buffer cases for odd substep counts.
+  using shared GPU buffers. CUDA graph capture covers the physics
+  loop and is on by default (`task.graph_capture`). Preserve both starting-buffer cases for odd substep counts.
 
 ## Transition schema and training
 
