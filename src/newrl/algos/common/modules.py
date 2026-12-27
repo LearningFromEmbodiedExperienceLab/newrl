@@ -158,6 +158,31 @@ def floored_log_std(raw: torch.Tensor, min_std: float, init_std: float) -> torch
     return math.log(min_std) + nn.functional.softplus(raw.float() + offset)
 
 
+class GaussianActor(nn.Module):
+    """Mean and state-dependent std of an unsquashed diagonal Gaussian policy."""
+
+    def __init__(self, obs_dim: int, action_dim: int, hidden: tuple[int, ...],
+                 architecture: BodyArchitecture = "mlp", residual_norm: ResidualNorm = "rms", *,
+                 min_std: float, init_std: float) -> None:
+        super().__init__()
+        self.min_std, self.init_std = min_std, init_std
+        # AA's actor input projection keeps the default initialization.
+        self.body = build_body(obs_dim, hidden, architecture, residual_norm=residual_norm, orthogonal_input=False)
+        self.head = nn.Linear(hidden[-1], 2 * action_dim)
+        self.head.weight._non_muon = True
+        nn.init.zeros_(self.head.weight)
+        nn.init.zeros_(self.head.bias)
+
+    @override
+    def forward(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        mean, raw = self.head(self.body(obs)).chunk(2, dim=-1)
+        return mean, floored_log_std(raw, self.min_std, self.init_std).exp().to(mean.dtype)
+
+    def distribution(self, obs: torch.Tensor) -> torch.distributions.Normal:
+        mean, std = self(obs)
+        return torch.distributions.Normal(mean, std, validate_args=False)
+
+
 def clip_to_median_norm(gradient: torch.Tensor, multiple: float) -> torch.Tensor:
     """Cap each row's norm at a multiple of the median over rows with nonzero gradient.
 

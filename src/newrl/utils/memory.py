@@ -51,9 +51,10 @@ def storage_bytes(*values: object, seen: set[int] | None  =  None) -> int:
 
 def replay_bytes(policy: object, seen: set[int] | None = None) -> int | None:
     """CUDA bytes held by a learner's online replay and prior archive, or None without replay."""
-    if not hasattr(policy, "replay"):
+    owner = getattr(policy, "experience", policy)
+    if not hasattr(owner, "replay"):
         return None
-    buffers = (getattr(policy, name, None) for name in ("replay", "prior"))
+    buffers = (getattr(owner, name, None) for name in ("replay", "prior"))
     return storage_bytes(*(buffer.storage for buffer in buffers if buffer is not None), seen=seen)
 
 

@@ -82,22 +82,22 @@ class HindsightTests(unittest.TestCase):
             cfg = SACConfig(her_ratio=1., prior_data_ratio=.5, batch_size=6, actor_hidden=(8,), critic_hidden=(8,))
             width = batch['observation', 'command'].size(-1)
             learner = SAC(cfg, width, width, 1, tuple(mdp.rewards), 3)
-            learner.hindsight = her
-            learner.replay = ReplayBuffer(batch.shape[1], 3, 'cpu')
-            learner.prior = ReplayBuffer(batch.shape[1], 3, 'cpu')
-            for replay, data in [(learner.replay, original), (learner.prior, original.exclude('hindsight'))]:
+            learner.experience.hindsight = her
+            learner.experience.replay = ReplayBuffer(batch.shape[1], 3, 'cpu')
+            learner.experience.prior = ReplayBuffer(batch.shape[1], 3, 'cpu')
+            for replay, data in [(learner.experience.replay, original), (learner.experience.prior, original.exclude('hindsight'))]:
                 replay.build(data[:, 0])
                 for row in data.unbind(1):
                     replay.add(row)
-            learner.prior.compute_return(.99, lambda r: r['task'])
+            learner.experience.prior.compute_return(.99, lambda r: r['task'])
             for window in (1, 3):
-                batches, online = learner._sample(window, 2)
+                batches, online = learner.experience.sample(cfg.batch_size, window, 2)
                 self.assertEqual(online, 3)
                 for mixed in batches:
                     self.assertNotIn('hindsight', mixed.keys())
                     self.assertTrue((mixed['observation', 'command'][:3, :, 5] == 2.).all())
                     self.assertTrue((mixed['observation', 'command'][3:, :, 5] == math.pi).all())
-            torch.testing.assert_close(learner.replay.storage, original.transpose(0, 1))
+            torch.testing.assert_close(learner.experience.replay.storage, original.transpose(0, 1))
 
     def test_touchdown_scoring_and_recovery(self):
         cfg = MANEUVER_TASKS['G1JumpTurnFullSparse']()

@@ -104,9 +104,9 @@ def prior_advantages(
     from newrl.algos.common.batch import stack_groups
     from newrl.algos.common.policy_evaluation import aggregate_critics
 
-    cfg, prior = learner.cfg, learner.prior
+    cfg, prior = learner.cfg, learner.experience.prior
     support = learner._support()
-    scale = learner._reward_divisor() * (1 - cfg.gamma)
+    scale = learner.units.divisor() * (1 - cfg.gamma)
 
     def values(critic, obs, act, reduce):
         return reduce(critic.values(critic(obs, act), support))[..., :-1] * scale
@@ -119,7 +119,7 @@ def prior_advantages(
 
     def log(name, advantage):
         metrics[f"prior/{name}"] = advantage.sum(-1).mean()
-        for i, group in enumerate(learner.reward_groups):
+        for i, group in enumerate(learner.units.groups):
             metrics[f"prior/{name}/{group}"] = advantage[:, i].mean()
 
     log("action_advantage", policy - recorded)
@@ -134,8 +134,9 @@ def prior_advantages(
         end = prior.storage[rows, worlds]
         if prior.compact:
             prior._resolve(end, rows, worlds)
-        if learner.replay.symmetry is not None:
-            end = learner.replay.symmetry.pair(end[::2])
+        symmetry = learner.experience.replay.symmetry
+        if symmetry is not None:
+            end = symmetry.pair(end[::2])
         successor = end["next", "observation"]
         inputs = learner.policy_norm.normalize(stack_groups(successor, cfg.policy_obs_keys))
         mean, std = learner.actor_target(inputs)

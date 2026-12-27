@@ -10,7 +10,8 @@ from unittest.mock import Mock
 import torch
 from tensordict import TensorDict
 
-from newrl.algos.sac import Critic, SAC, SACConfig
+from newrl.algos.common.critics import build_critic
+from newrl.algos.sac import SAC, SACConfig
 from tests.helpers import assert_capture_matches_eager
 from newrl.algos.common.batch import stack_groups
 from newrl.algos.common.actor_loss import ActionRegressionLoss, PathwiseLoss, gate_by_agreement
@@ -23,7 +24,7 @@ from newrl.algos.common.modules import hold_out_net, std_ceiling_penalty
 from newrl.algos.common.optimizer import MuonAdamW
 from newrl.tasks.locomotion.configs import AS2WLocoFlat
 from newrl.core.env import StatefulEnvironment
-from newrl.algos.common.replay import ARCHIVE_VERSION, ReplayBuffer, ReplaySymmetry, replay_value_means, sample_replay_batches, sample_replay_mix
+from newrl.algos.common.replay import ARCHIVE_VERSION, ReplayBuffer, ReplaySymmetry, replay_value_means, sample_replay_batches
 from newrl.utils.symmetry import SymmetryTransform
 
 
@@ -61,7 +62,7 @@ class SACCriticTests(unittest.TestCase):
         torch.testing.assert_close(learner._update_critic_batch(batch)["critic/loss"], expected)
         # Without normalization the divisor is the effective horizon, 1 / (1 - gamma).
         plain = SAC(replace(cfg, normalize_reward=False), 1, 1, 1, ("reward",), 1)
-        torch.testing.assert_close(plain._reward_divisor(), torch.tensor([2.]))
+        torch.testing.assert_close(plain.units.divisor(), torch.tensor([2.]))
 
     def test_muon_partition_and_checkpoint(self):
         cfg = SACConfig(muon=True, critic="scalar", actor_hidden=(8, 8), critic_hidden=(8, 8))
@@ -104,7 +105,7 @@ class SACCriticTests(unittest.TestCase):
                 target, _, _ = agent.critic.target(
                     prediction.detach(), torch.randn(7, 3), torch.ones(7, 1) * 0.9, agent._support(),
                 )
-                loss = agent.critic.loss(prediction, target)
+                loss = agent.critic.loss(prediction, target).mean()
                 agent.critic_optimizer.zero_grad()
                 loss.backward()
                 agent.critic_optimizer.step()
@@ -196,23 +197,23 @@ class SACCriticTests(unittest.TestCase):
             path = Path(directory) / "prior.pt"
             torch.save({"version": ARCHIVE_VERSION, "transitions": sample.to_dict()}, path)
             learner = SAC(cfg, 1, 1, 1, ("reward",), 1)
-            learner.prior = ReplayBuffer.from_rollout(path)
-            learner.prior.subsample_envs(cfg.prior_fraction, cfg.prior_fraction_seed)
-            learner.prior.compute_return(cfg.gamma, lambda rewards: rewards["reward"])
-            self.assertEqual(learner.prior.storage.batch_size, torch.Size([3, 2]))
-            torch.testing.assert_close(learner.prior.storage["return_to_go"][:, 0, 0], torch.tensor([1.5, 1., 1.]))
-            self.assertEqual(learner.prior.storage["return_complete"][:, 0, 0].tolist(), [True, True, False])
-            learner.replay = ReplayBuffer(3, 1, "cpu")
+            learner.experience.prior = ReplayBuffer.from_rollout(path)
+            learner.experience.prior.subsample_envs(cfg.prior_fraction, cfg.prior_fraction_seed)
+            learner.experience.prior.compute_return(cfg.gamma, lambda rewards: rewards["reward"])
+            self.assertEqual(learner.experience.prior.storage.batch_size, torch.Size([3, 2]))
+            torch.testing.assert_close(learner.experience.prior.storage["return_to_go"][:, 0, 0], torch.tensor([1.5, 1., 1.]))
+            self.assertEqual(learner.experience.prior.storage["return_complete"][:, 0, 0].tolist(), [True, True, False])
+            learner.experience.replay = ReplayBuffer(3, 1, "cpu")
             for row in range(steps):
                 transition = sample[:1, row].select(
                     "observation", "action", ("mdp_state", "episode_step"),
                     ("next", "observation"), ("next", "reward"),
                     ("next", "done"), ("next", "terminated"),
                 )
-                if learner.replay.storage is None:
-                    learner.replay.build(transition)
-                learner.replay.add(transition)
-            mixed, online = sample_replay_mix(learner.replay, learner.prior, 4, 0.5, 2)
+                if learner.experience.replay.storage is None:
+                    learner.experience.replay.build(transition)
+                learner.experience.replay.add(transition)
+            (mixed,), online = sample_replay_batches(learner.experience.replay, learner.experience.prior, 4, 0.5, 2, 1)
             self.assertEqual(online, 2)
             self.assertEqual(mixed.batch_size, torch.Size([4, 2]))
             self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in learner.train_op().values()))
@@ -221,15 +222,15 @@ class SACCriticTests(unittest.TestCase):
             mirror = SymmetryTransform([0], [-1])
             env.scene.action_symmetry_transform.return_value = mirror
             env.observation_symmetry_transform.return_value = mirror
-            learner.replay.symmetry = ReplaySymmetry(env, ("obs",))
-            mixed, online = sample_replay_mix(learner.replay, learner.prior, 4, 0.5, 2)
+            learner.experience.replay.symmetry = ReplaySymmetry(env, ("obs",))
+            (mixed,), online = sample_replay_batches(learner.experience.replay, learner.experience.prior, 4, 0.5, 2, 1)
             self.assertEqual(online, 4)
             self.assertEqual(mixed.batch_size, (8, 2))
             self.assertFalse(mixed["return_to_go"][:online].any())
             self.assertTrue(mixed["return_to_go"][online:, 0].all())
             torch.testing.assert_close(mixed["observation", "obs"][::2], -mixed["observation", "obs"][1::2])
             # Every batch of a phase keeps the online prefix and adjacent reflections.
-            batches, online = sample_replay_batches(learner.replay, learner.prior, 4, 0.5, 2, 3)
+            batches, online = sample_replay_batches(learner.experience.replay, learner.experience.prior, 4, 0.5, 2, 3)
             self.assertEqual((len(batches), online), (3, 4))
             for mixed in batches:
                 self.assertEqual(mixed.batch_size, (8, 2))
@@ -272,7 +273,7 @@ class SACCriticTests(unittest.TestCase):
             # Raw reward units times 1 - gamma; both critics are averaged, as in value_mean.
             values = learner.critic.values(learner.critic(obs0, batch["action"][:, 0]), None)
             # Task heads only; the entropy head is logged separately.
-            value = (values[..., :-1] * learner._reward_divisor() * (1 - cfg.gamma)).sum(-1)
+            value = (values[..., :-1] * learner.units.divisor() * (1 - cfg.gamma)).sum(-1)
             entropy_value = values[..., -1]
             expected_terminated = value[terminated[:, 0, 0]].mean()
         metrics = learner._update_critic_batch(batch)
@@ -281,10 +282,10 @@ class SACCriticTests(unittest.TestCase):
         torch.testing.assert_close(metrics["critic/entropy_value_mean"], entropy_value.mean())
         torch.testing.assert_close(metrics["critic/value_terminated"], expected_terminated)
         self.assertFalse(torch.allclose(metrics["critic/value_terminated"], metrics["critic/value_mean"]))
-        learner.prior = ReplayBuffer(1, 1, "cpu")
+        learner.experience.prior = ReplayBuffer(1, 1, "cpu")
         with torch.no_grad():
             values = learner.critic.values(learner.critic(obs0, batch["action"][:, 0]), None)
-            value = (values[..., :-1] * learner._reward_divisor() * (1 - cfg.gamma)).sum(-1)
+            value = (values[..., :-1] * learner.units.divisor() * (1 - cfg.gamma)).sum(-1)
         metrics = learner._update_critic_batch(batch)
         torch.testing.assert_close(metrics["critic/value_mean"], value[:3].mean())
         torch.testing.assert_close(metrics["critic/prior_value_mean"], value[3:].mean())
@@ -395,7 +396,7 @@ class SACCriticTests(unittest.TestCase):
         with torch.no_grad():
             distribution = learner.actor.distribution(learner.policy_norm.normalize(later))
             fresh = distribution.sample()
-            scale = learner._reward_divisor() * (1 - cfg.gamma)
+            scale = learner.units.divisor() * (1 - cfg.gamma)
 
             def value(sample):
                 return (learner.critic.values(learner.critic(later, sample), None).mean(-2)[..., :-1] * scale).sum(-1)
@@ -437,7 +438,7 @@ class SACCriticTests(unittest.TestCase):
                 discount * (bonus + successor[:, 2:]),
             ), -1)
             prediction = learner.critic(batch["observation", "obs"][:, 0], batch["action"][:, 0])
-            loss = learner.critic.loss(prediction, expected)
+            loss = learner.critic.loss(prediction, expected).mean()
         torch.testing.assert_close(learner._update_critic_batch(batch)["critic/loss"], loss)
 
     def test_replay_window_stops_at_episode_boundary(self):
@@ -459,7 +460,7 @@ class SACCriticTests(unittest.TestCase):
                 with self.subTest(kind=kind, aggregation=aggregation):
                     cfg = SACConfig(critic=kind, num_atoms=41, critic_hidden=(16,),
                                     actor_hidden=(16,), target_q_aggregation=aggregation)
-                    critic = Critic(cfg, 3, 2, 2)
+                    critic = build_critic(cfg, 3, 2, 2)
                     # Per-head supports with different ranges and spacings.
                     support = None if kind == "scalar" else torch.stack(
                         (torch.linspace(-2, 2, 41), torch.linspace(-3, 1, 41)))
@@ -536,7 +537,7 @@ class SACCriticTests(unittest.TestCase):
                                     policy_obs_keys=("obs",), critic_obs_keys=("obs",), batch_size=8,
                                     n_steps=1, critic_agreement=agreement), 1, 1, 2, ("a",), 1)
             loss, *_ = learner._actor_loss(torch.randn(8, 1), torch.randn(8, 1), torch.randn(8, 2),
-                                           learner._support(), learner._value_scale())
+                                           learner._support(), learner.units.actor_scale())
             loss.backward()
             return loss.detach(), learner.actor.head.weight.grad.clone()
         (raw_loss, raw), (gated_loss, gated) = update(False), update(True)
@@ -612,7 +613,7 @@ class SACCriticTests(unittest.TestCase):
         for kind in ("scalar", "c51", "classification"):
             with self.subTest(kind=kind):
                 cfg = SACConfig(critic=kind, num_atoms=11, critic_hidden=(16,), actor_hidden=(16,))
-                critic = Critic(cfg, 3, 2, 2)
+                critic = build_critic(cfg, 3, 2, 2)
                 support = None if kind == "scalar" else torch.linspace(-1, 1, 11).repeat(2, 1)
                 obs, action = torch.randn(7, 3), torch.randn(7, 2)
                 predictions = critic(obs, action)
@@ -624,7 +625,7 @@ class SACCriticTests(unittest.TestCase):
                     torch.testing.assert_close(target.sum(-1), torch.ones(7, 2))
                     expected = (target * support).sum(-1)
                     torch.testing.assert_close(expected, reward, atol=0.02, rtol=0)
-                loss = critic.loss(predictions, target.detach())
+                loss = critic.loss(predictions, target.detach()).mean()
                 loss.backward()
                 self.assertTrue(torch.isfinite(loss))
                 self.assertTrue(all(p.grad is not None for p in critic.parameters()))
@@ -639,7 +640,7 @@ class SACCriticTests(unittest.TestCase):
         learner = SAC(cfg, 1, 1, 2, ("a", "b"), 1, return_bounds=((0.0, 2.0), (-math.inf, 0.0)))
         reward = torch.cat((torch.full((2, 16, 1), 4.0), torch.full((2, 16, 1), -0.1)), -1)
         learner.return_norm.update(reward * torch.rand_like(reward), torch.zeros(2, 16, 1, dtype=torch.bool))
-        divisor = learner._reward_divisor()
+        divisor = learner.units.divisor()
         self.assertGreater(float(divisor[0] / divisor[1]), 10.0)
         batch = TensorDict({"observation": {"obs": torch.randn(4, 1)},
                             "policy_noise": torch.randn(4, 2)}, [4])
@@ -714,8 +715,8 @@ class SACCriticTests(unittest.TestCase):
             # Task heads convert with D_g / S, where S is the total discounted-return std.
             total = RewardNormalization(0.5, 2.0)
             total.update(factor * reward.sum(-1, keepdim=True), done)
-            expected = learner._reward_divisor() / total.scale()
-            torch.testing.assert_close(learner._value_scale(), torch.cat((expected, torch.ones(1))))
+            expected = learner.units.divisor() / total.scale()
+            torch.testing.assert_close(learner.units.actor_scale(), torch.cat((expected, torch.ones(1))))
             metrics = learner._update_actor(batch.clone(), 4)
             torch.testing.assert_close(metrics["actor/value_scale"], total.scale()[0])
             losses.append(metrics["actor/loss"])
@@ -929,8 +930,8 @@ class SACEnvironmentTests(unittest.TestCase):
                 eager = replace(cfg, capture_update=False).build(env)
                 captured.warmup(env, env.reset())
                 eager.load_state_dict(captured.state_dict())
-                critic_batch = captured.replay.sample_windows(cfg.batch_size, cfg.n_steps).batch
-                actor_batch = captured.replay.sample_windows(cfg.batch_size, 1).batch[:, 0]
+                critic_batch = captured.experience.replay.sample_windows(cfg.batch_size, cfg.n_steps).batch
+                actor_batch = captured.experience.replay.sample_windows(cfg.batch_size, 1).batch[:, 0]
 
                 def critic_inputs():
                     critic_batch["target_action_noise"] = torch.randn_like(critic_batch["action"])
@@ -968,7 +969,7 @@ class SACEnvironmentTests(unittest.TestCase):
                     "critic/action_mismatch_z", "critic/nstep_bias", "critic/nstep_bias_abs",
                 }.issubset(metrics))
                 from newrl.utils.memory import replay_bytes
-                storage = learner.replay.storage
+                storage = learner.experience.replay.storage
                 expected = sum(value.untyped_storage().nbytes() for value in storage.values(True, True))
                 self.assertEqual(replay_bytes(learner), expected)
                 checkpoint = learner.training_state_dict()

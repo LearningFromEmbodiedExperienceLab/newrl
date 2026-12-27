@@ -82,9 +82,10 @@ class PriorTests(unittest.TestCase):
         norm = SimpleNamespace(normalize=lambda x: x)
         cfg = SimpleNamespace(gamma=.5, policy_obs_keys=("obs",), critic_obs_keys=("obs",),
                               target_q_aggregation="min")
-        agent = SimpleNamespace(cfg=cfg, prior=prior, replay=prior, actor_target=lambda x: (x*0, x*0),
+        agent = SimpleNamespace(cfg=cfg, experience=SimpleNamespace(prior=prior, replay=prior), actor_target=lambda x: (x*0, x*0),
                                 critic=Critic(), critic_target=Critic(), policy_norm=norm, critic_norm=norm,
-                                reward_groups=("current",), _support=lambda: None, _reward_divisor=lambda: 2.)
+                                _support=lambda: None,
+                                units=SimpleNamespace(groups=("current",), divisor=lambda: 2.))
         metrics = prior_advantages(agent, batch, batch["action"]+1, lambda values: values.mean(-2))
         self.assertNotIn("prior/online_advantage", metrics)
         self.assertEqual(metrics["prior/action_advantage"], 1.)

@@ -262,8 +262,8 @@ class QflexEnvironmentTests(unittest.TestCase):
                 eager = replace(cfg, capture_update=False).build(env)
                 captured.warmup(env, env.reset())
                 eager.load_state_dict(captured.state_dict())
-                critic = captured.replay.sample_windows(cfg.batch_size, cfg.n_steps).batch
-                actor = captured.replay.sample_windows(cfg.batch_size, 1).batch[:, 0]
+                critic = captured.experience.replay.sample_windows(cfg.batch_size, cfg.n_steps).batch
+                actor = captured.experience.replay.sample_windows(cfg.batch_size, 1).batch[:, 0]
 
                 def critic_inputs():
                     critic["target_action_noise"] = torch.randn_like(critic["action"])
@@ -336,7 +336,7 @@ class QflexEnvironmentTests(unittest.TestCase):
             torch.save({"version": ARCHIVE_VERSION, "transitions": batch.to_dict()}, path)
             mixed = replace(cfg, prior_data=str(path)).build(env)
             carry, _ = mixed.warmup(env, carry)
-            torch.testing.assert_close(mixed.prior.storage["next", "reward"], batch["next", "reward"].transpose(0, 1))
+            torch.testing.assert_close(mixed.experience.prior.storage["next", "reward"], batch["next", "reward"].transpose(0, 1))
             metrics = mixed.train_op()
             self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in metrics.values()))
             self.assertIn("prior/action_advantage", metrics)

@@ -733,12 +733,3 @@ def sample_replay_batches(
         online_batch.reshape(count, -1, window), prior_batch.reshape(count, -1, window),
     ), dim=1)
     return mixed.unbind(0), online_count
-
-
-def sample_replay_mix(
-    online: ReplayBuffer, prior: ReplayBuffer | None, batch_size: int,
-    prior_ratio: float, window: int,
-) -> tuple[TensorDict, int]:
-    """Sample a fixed-size batch with prior rows following online rows."""
-    batches, online_count = sample_replay_batches(online, prior, batch_size, prior_ratio, window, 1)
-    return batches[0], online_count

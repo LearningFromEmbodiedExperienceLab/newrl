@@ -38,22 +38,23 @@ from torch import nn
 
 from newrl.algos.common.batch import group_width, stack_groups
 from newrl.algos.common.capture import CapturedUpdate
+from newrl.algos.common.critics import Critic, build_critic
+from newrl.algos.common.experience import OffPolicyExperience
 from newrl.algos.common.noise import ColoredNoise, ColoredNoiseConfig
 from newrl.algos.common.modules import (
-    BODY_ARCHITECTURES, RESIDUAL_NORMS, BodyArchitecture, ResidualNorm, build_body, floored_log_std,
+    BODY_ARCHITECTURES, RESIDUAL_NORMS, BodyArchitecture, GaussianActor, ResidualNorm, build_body,
     hold_out_net, std_ceiling_penalty,
 )
-from newrl.algos.common.normalization import EmpiricalNormalization, RewardNormalization
+from newrl.algos.common.normalization import EmpiricalNormalization
 from newrl.algos.common.optimizer import build_optimizer
 from newrl.algos.common.policy_evaluation import (
     CRITIC_AGGREGATIONS, CriticAggregation, aggregate_critics, n_step_return,
 )
 from newrl.core.learners import CollectionStats
-from newrl.algos.rollout import EpisodeStats, collect_rollout
-from newrl.algos.common.prior import load_prior, prior_advantages
-from newrl.algos.common.replay import ReplayBuffer, ReplaySymmetry, compact_observations, replay_value_means, sample_replay_mix
-from newrl.algos.common.support import ValueSupport, clipped_mass
-from newrl.algos.sac import critic_head_weight_norms
+from newrl.algos.common.prior import prior_advantages
+from newrl.algos.common.replay import replay_value_means
+from newrl.algos.common.reward_units import RewardUnits
+from newrl.algos.common.support import ValueSupport
 from newrl.utils.config import cs
 from newrl.utils.distributed import average_gradients
 
@@ -105,7 +106,7 @@ class QflexConfig:
     # Critic differentiated by the actor loss: the live critic, or its Polyak-averaged target.
     policy_q_source: Literal["online", "target"] = "online"
     num_atoms: int = 101
-    # Uniform categorical support per head, in raw reward per step (see _reward_divisor).
+    # Uniform categorical support per head, in raw reward per step (see RewardUnits.divisor).
     # Task heads anchor finite reward-group bounds; other ends track Bellman targets.
     # The support extends support_margin core widths beyond each end.
     support_margin: float = 0.02
@@ -134,7 +135,7 @@ class QflexConfig:
     # use fixed units so their anchored supports stay put.
     normalize_reward: bool = False
     # Divide the actor's task values by the running std of the discounted total
-    # return, which makes alpha dimensionless (see _value_scale).
+    # return, which makes alpha dimensionless (see RewardUnits.actor_scale).
     normalize_policy_value: bool = True
     symmetry_augmentation: bool = False
     policy_obs_keys: tuple[str, ...] = ("proprio", "privileged", "command")
@@ -208,29 +209,6 @@ class QflexConfig:
 cs.store(QflexConfig.algo_id, QflexConfig(), group="algo")
 
 
-class Actor(nn.Module):
-    def __init__(self, obs_dim: int, action_dim: int, hidden: tuple[int, ...],
-                 architecture: BodyArchitecture = "mlp", residual_norm: ResidualNorm = "rms", *,
-                 min_std: float, init_std: float) -> None:
-        super().__init__()
-        self.min_std, self.init_std = min_std, init_std
-        # AA's actor input projection keeps the default initialization.
-        self.body = build_body(obs_dim, hidden, architecture, residual_norm=residual_norm, orthogonal_input=False)
-        self.head = nn.Linear(hidden[-1], 2 * action_dim)
-        self.head.weight._non_muon = True
-        nn.init.zeros_(self.head.weight)
-        nn.init.zeros_(self.head.bias)
-
-    @override
-    def forward(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        mean, raw = self.head(self.body(obs)).chunk(2, dim=-1)
-        return mean, floored_log_std(raw, self.min_std, self.init_std).exp().to(mean.dtype)
-
-    def distribution(self, obs: torch.Tensor) -> torch.distributions.Normal:
-        mean, std = self(obs)
-        return torch.distributions.Normal(mean, std, validate_args=False)
-
-
 class Flow(nn.Module):
     """Velocity field v(obs, action, t). The zero head makes the initial flow the identity."""
 
@@ -257,85 +235,6 @@ class Flow(nn.Module):
         return action
 
 
-class Critic(nn.Module):
-    def __init__(self, cfg: QflexConfig, obs_dim: int, action_dim: int, groups: int) -> None:
-        super().__init__()
-        self.kind, self.groups, self.num_critics = cfg.critic, groups, cfg.num_critics
-        self.atoms = 1 if cfg.critic == "scalar" else cfg.num_atoms
-        self.sigma_ratio = cfg.sigma_ratio
-        self.target_aggregation = cfg.target_q_aggregation
-        self.nets = nn.ModuleList([
-            nn.Sequential(build_body(obs_dim + action_dim, cfg.critic_hidden, cfg.critic_architecture,
-                                     residual_norm=cfg.residual_norm),
-                          nn.Linear(cfg.critic_hidden[-1], groups * self.atoms))
-            for _ in range(cfg.num_critics)
-        ])
-        for net in self.nets:
-            net[-1].weight._non_muon = True
-            if cfg.critic_architecture == "residual":
-                nn.init.orthogonal_(net[-1].weight)
-                nn.init.zeros_(net[-1].bias)
-
-    @override
-    def forward(self, obs: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
-        inputs = torch.cat((obs, action), dim=-1)
-        return torch.stack([
-            net(inputs).reshape(*inputs.shape[:-1], self.groups, self.atoms)
-            for net in self.nets
-        ], dim=-3)
-
-    def values(self, predictions: torch.Tensor, support: torch.Tensor | None) -> torch.Tensor:
-        """Expected values; categorical critics take the ``[heads, atoms]`` support."""
-        if self.kind == "scalar":
-            return predictions.squeeze(-1)
-        return (predictions.softmax(-1) * support).sum(-1)
-
-    def target(
-        self, predictions: torch.Tensor, reward: torch.Tensor, discount: torch.Tensor,
-        support: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        """Return the loss target, the scalar Bellman target ``[batch, heads]`` and its ``clipped_mass``."""
-        values = self.values(predictions, support)
-        scalar = reward + discount * aggregate_critics(values, self.target_aggregation)
-        if self.kind == "scalar":
-            return scalar, scalar, None
-        low, high = support[:, :1], support[:, -1:]
-        spacing = support[:, 1:2] - low
-        if self.kind == "classification":
-            sigma = spacing * self.sigma_ratio * math.sqrt(2)
-            center = scalar.unsqueeze(-1).clamp(low, high)
-            upper = torch.erf((support + spacing / 2 - center) / sigma)
-            lower = torch.erf((support - spacing / 2 - center) / sigma)
-            probs = (upper - lower).clamp_min(0)
-            return probs / probs.sum(-1, keepdim=True).clamp_min(1e-8), scalar, clipped_mass(
-                scalar.unsqueeze(-1), torch.ones_like(scalar).unsqueeze(-1), support,
-            )
-
-        if self.target_aggregation == "min":
-            # Project the distribution of the critic with the smallest mean.
-            indices = values.argmin(dim=-2)
-            selected = predictions.gather(
-                -3, indices.unsqueeze(-2).unsqueeze(-1).expand(-1, 1, -1, self.atoms)
-            ).squeeze(-3).softmax(-1)
-        else:
-            # The equal-weight mixture has the ensemble's mean value.
-            selected = predictions.softmax(-1).mean(-3)
-        moved = reward.unsqueeze(-1) + discount.unsqueeze(-1) * support
-        locations = (moved.clamp(low, high) - low) / spacing
-        lower = locations.floor().long().clamp(0, self.atoms - 1)
-        upper = (lower + 1).clamp(max=self.atoms - 1)
-        fraction = locations - lower
-        target = torch.zeros_like(selected)
-        target.scatter_add_(-1, lower, selected * (1 - fraction))
-        target.scatter_add_(-1, upper, selected * fraction)
-        return target, scalar, clipped_mass(moved, selected, support)
-
-    def loss(self, predictions: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        if self.kind == "scalar":
-            return (predictions.squeeze(-1) - target.unsqueeze(-2)).square().sum((-1, -2)).mean()
-        return -(target.unsqueeze(-3) * predictions.log_softmax(-1)).sum((-1, -2, -3)).mean()
-
-
 class Qflex(nn.Module):
     def __init__(self, cfg: QflexConfig, policy_dim: int, critic_dim: int, action_dim: int,
                  reward_groups: tuple[str, ...], num_envs: int,
@@ -345,11 +244,12 @@ class Qflex(nn.Module):
         self.cfg, self.reward_groups, self.num_envs = cfg, reward_groups, num_envs
         self.action_dim = action_dim
         self.noise = None if cfg.noise is None else ColoredNoise(cfg.noise, action_dim, num_envs, device)
-        self.actor = Actor(policy_dim, action_dim, cfg.actor_hidden, cfg.actor_architecture, cfg.residual_norm,
-                           min_std=cfg.min_std,
-                           init_std=cfg.max_std if cfg.init_std is None else cfg.init_std)
+        self.actor = GaussianActor(
+            policy_dim, action_dim, cfg.actor_hidden, cfg.actor_architecture, cfg.residual_norm,
+            min_std=cfg.min_std, init_std=cfg.max_std if cfg.init_std is None else cfg.init_std,
+        )
         # One head per reward group plus a final head for the soft entropy bonus.
-        self.critic = Critic(cfg, critic_dim, action_dim, len(reward_groups) + 1)
+        self.critic = build_critic(cfg, critic_dim, action_dim, len(reward_groups) + 1)
         self.flow = Flow(
             policy_dim, action_dim, cfg.flow_hidden, cfg.flow_architecture, cfg.residual_norm,
         ) if cfg.exploration == "flow" else None
@@ -357,28 +257,13 @@ class Qflex(nn.Module):
         self.critic_target = copy.deepcopy(self.critic).requires_grad_(False)
         self.policy_norm = EmpiricalNormalization(policy_dim)
         self.critic_norm = EmpiricalNormalization(critic_dim)
-        # Bounds of each group's discounted raw return, zero (termination) included.
-        # Without an MDP, rewards are at most one per step.
-        horizon = 1 / (1 - cfg.gamma)
-        if return_bounds is None:
-            return_bounds = ((-math.inf, horizon),) * len(reward_groups)
-        if len(return_bounds) != len(reward_groups):
-            raise ValueError("Return bounds must match reward groups")
-        if not all(low <= 0 <= high < math.inf for low, high in return_bounds):
-            raise ValueError("Qflex requires return bounds that contain zero and have a finite upper end")
-        # One vectorized normalizer with a column per reward group.
-        self.return_norm = RewardNormalization(
-            cfg.gamma, tuple(high or horizon for _, high in return_bounds),
-        ) if cfg.normalize_reward else None
-        # One column for the summed reward of all groups, so groups keep their true weights.
-        self.value_norm = RewardNormalization(
-            cfg.gamma, sum(high for _, high in return_bounds) or horizon,
-        ) if cfg.normalize_policy_value else None
-        # Critic units divide returns by the effective horizon (see _reward_divisor).
-        # The entropy head adapts at both ends.
+        self.units = RewardUnits(
+            reward_groups, return_bounds, cfg.gamma, normalize_reward=cfg.normalize_reward,
+            normalize_policy_value=cfg.normalize_policy_value, device=device,
+        )
+        self.return_norm, self.value_norm = self.units.return_norm, self.units.value_norm
         self.value_support = None if cfg.critic == "scalar" else ValueSupport(
-            [(low / horizon, high / horizon) for low, high in return_bounds] + [(-math.inf, math.inf)],
-            cfg.num_atoms, margin=cfg.support_margin, quantile=cfg.support_quantile,
+            self.units.critic_bounds, cfg.num_atoms, margin=cfg.support_margin, quantile=cfg.support_quantile,
             expand_rate=cfg.support_expand_rate, shrink_rate=cfg.support_shrink_rate,
             initial_span=cfg.support_initial_span,
         )
@@ -398,9 +283,15 @@ class Qflex(nn.Module):
             2 * math.pi * math.e * cfg.target_entropy_sigma ** 2
         )
         self.entropy_scale = 1 / math.sqrt(action_dim)
-        self.replay = None
-        self.episode_stats = EpisodeStats()
-        self.prior = None
+        self.experience = OffPolicyExperience(
+            num_envs, action_dim, window=cfg.n_steps, buffer_steps=cfg.buffer_steps,
+            policy_norm=self.policy_norm, critic_norm=self.critic_norm,
+            policy_obs_keys=cfg.policy_obs_keys, critic_obs_keys=cfg.critic_obs_keys,
+            device=self.device, symmetry_augmentation=cfg.symmetry_augmentation, units=self.units,
+            prior_data=cfg.prior_data, prior_data_ratio=cfg.prior_data_ratio,
+            prior_fraction=cfg.prior_fraction, prior_fraction_seed=cfg.prior_fraction_seed,
+        )
+        self.episode_stats = self.experience.episode_stats
         self._critic_update = CapturedUpdate(
             self._update_critic_batch, self, self.critic_optimizer, capture, label="Qflex critic",
         )
@@ -467,77 +358,18 @@ class Qflex(nn.Module):
 
     @torch.no_grad()
     def collect(self, env: "StatefulEnvironment", carry: TensorDict) -> tuple[TensorDict, CollectionStats]:
-        return self._collect(env, self.cfg.update_every, carry)
-
-    def _collect(self, env: "StatefulEnvironment", steps: int, carry: TensorDict) -> tuple[TensorDict, CollectionStats]:
-        if self.replay is None:
-            self.replay = ReplayBuffer(
-                self.cfg.buffer_steps, self.num_envs, self.device,
-                compact=compact_observations(env),
-                symmetry=ReplaySymmetry(env, self.cfg.policy_obs_keys + self.cfg.critic_obs_keys)
-                if self.cfg.symmetry_augmentation else None,
-            )
-            if self.cfg.prior_data is not None:
-                # The archive carries its own layout, compact fields included.
-                self.prior = load_prior(self.cfg.prior_data, env)
-                data = self.prior.storage
-                if data["action"].shape[-1] != self.action_dim:
-                    raise ValueError("Prior action dimensions do not match the environment")
-                for key in ("observation", ("next", "observation")):
-                    obs = data[key]
-                    if stack_groups(obs, self.cfg.policy_obs_keys).shape[-1] != self.policy_norm.sum.numel():
-                        raise ValueError("Prior policy observation dimensions do not match the environment")
-                    if stack_groups(obs, self.cfg.critic_obs_keys).shape[-1] != self.critic_norm.sum.numel():
-                        raise ValueError("Prior critic observation dimensions do not match the environment")
-                if set(data["next", "reward"].keys()) != set(self.reward_groups):
-                    raise ValueError("Prior reward groups do not match the environment")
-                self.prior.subsample_envs(self.cfg.prior_fraction, self.cfg.prior_fraction_seed)
-                self.prior.compute_return(
-                    self.cfg.gamma,
-                    lambda rewards: torch.cat([
-                        rewards[key].sum(-1, keepdim=True) for key in self.reward_groups
-                    ], -1),
-                )
-                self.prior.to(self.device)
-        self._observation_moments = [norm.sum.new_zeros((2, *norm.sum.shape))
-                                     for norm in (self.policy_norm, self.critic_norm)]
-        carry, stats = collect_rollout(env, self, steps, carry, self.episode_stats)
-        for norm, moments in zip((self.policy_norm, self.critic_norm), self._observation_moments, strict=True):
-            norm.sum.mul_(norm.decay).add_(moments[0])
-            norm.sum_sq.mul_(norm.decay).add_(moments[1])
-            norm.count.mul_(norm.decay).add_(steps * env.num_envs)
-        return carry, stats
+        return self.experience.collect(env, self, self.cfg.update_every, carry)
 
     def warmup(self, env: "StatefulEnvironment", carry: TensorDict) -> tuple[TensorDict, CollectionStats]:
-        return self._collect(env, max(self.cfg.warmup_steps, self.cfg.n_steps), carry)
+        return self.experience.collect(env, self, max(self.cfg.warmup_steps, self.cfg.n_steps), carry)
 
     @torch.no_grad()
     def record(self, transition: TensorDict) -> None:
-        row = transition.select(
-            "observation", "action", ("mdp_state", "episode_step"),
-            ("next", "observation"), ("next", "reward"), ("next", "terminated"), ("next", "done"),
-        )
-        if self.replay.storage is None:
-            self.replay.build(row)
-        self.replay.add(row)
-        for keys, moments in zip((self.cfg.policy_obs_keys, self.cfg.critic_obs_keys), self._observation_moments, strict=True):
-            values = stack_groups(transition["observation"], keys).float()
-            moments[0].add_(values.sum(0))
-            moments[1].add_(values.square().sum(0))
-        if self.return_norm is not None or self.value_norm is not None:
-            reward = torch.cat([transition["next", "reward", name].sum(-1, keepdim=True)
-                                for name in self.reward_groups], -1).unsqueeze(1)
-            done = transition["next", "done"].unsqueeze(1)
-            if self.return_norm is not None:
-                self.return_norm.update(reward, done)
-            if self.value_norm is not None:
-                self.value_norm.update(reward.sum(-1, keepdim=True), done)
+        self.experience.record(transition)
 
     def _update(self, *, diagnostics: bool = False) -> dict[str, torch.Tensor]:
         cfg = self.cfg
-        batch, online_count = sample_replay_mix(
-            self.replay, self.prior, cfg.batch_size, cfg.prior_data_ratio, cfg.n_steps,
-        )
+        (batch,), online_count = self.experience.sample(cfg.batch_size, cfg.n_steps, 1)
         noise_shape = (batch.shape[0], self.action_dim)
         batch["target_action_noise"] = torch.randn(noise_shape, device=self.device).unsqueeze(1).expand(-1, cfg.n_steps, -1)
         batch["target_smoothing_noise"] = torch.randn(noise_shape, device=self.device).unsqueeze(1).expand(-1, cfg.n_steps, -1)
@@ -566,7 +398,7 @@ class Qflex(nn.Module):
         distribution = self.actor.distribution(policy_obs)
         action = later["action"]
         mismatch = ((action - distribution.mean) / distribution.stddev).norm(dim=-1) / math.sqrt(self.action_dim)
-        to_raw = self._reward_divisor() * (1 - cfg.gamma)
+        to_raw = self.units.divisor() * (1 - cfg.gamma)
 
         def value(sample: torch.Tensor) -> torch.Tensor:
             return (self._policy_value(critic_obs, sample)[..., :-1] * to_raw).sum(-1)
@@ -580,20 +412,6 @@ class Qflex(nn.Module):
             "critic/nstep_bias_abs": bias.abs().mean(),
         }
 
-    def _reward_divisor(self) -> torch.Tensor:
-        """Per-group divisor D mapping raw rewards to critic units: r_critic = r_raw / D.
-
-        By default D = 1 / (1 - gamma), the effective-horizon scaling: values are
-        discounted averages of raw reward per step. Categorical supports anchor at
-        the reward group's declared return bounds in the same units. With
-        normalize_reward (scalar critics only), D is the running std of
-        discounted real returns. The actor converts every task head back with
-        Q * D * (1 - gamma), as do the logged values.
-        """
-        if not self.cfg.normalize_reward:
-            return torch.full((len(self.reward_groups),), 1 / (1 - self.cfg.gamma), device=self.device)
-        return self.return_norm.scale()
-
     def _policy_value(self, critic_obs: torch.Tensor, action: torch.Tensor, critic: Critic | None = None) -> torch.Tensor:
         """Critic-unit values of ``critic`` (default online), ensemble-reduced: [batch, groups + 1].
 
@@ -603,43 +421,14 @@ class Qflex(nn.Module):
         return aggregate_critics(critic.values(critic(critic_obs, action), self._support()), self.cfg.policy_q_aggregation)
 
     def _soft_value(self, critic_obs: torch.Tensor, action: torch.Tensor, critic: Critic | None = None) -> torch.Tensor:
-        """Soft value [batch, 1] in the actor's units (see _value_scale)."""
-        return (self._policy_value(critic_obs, action, critic) * self._value_scale()).sum(-1, keepdim=True)
-
-    def _value_scale(self) -> torch.Tensor:
-        """Per-head factors converting critic values to the actor's units.
-
-        Task heads first become raw reward per step times 1 - gamma,
-        Q * D * (1 - gamma), so every reward group keeps its true weight.
-
-        SAC's improvement step projects the policy onto exp(Q / alpha). Near an
-        optimum where Q is locally quadratic with curvature H, the projection's
-        Gaussian has variance alpha / H. Both are in reward units, so a reward
-        scale that alpha does not follow moves the exploration noise. With
-        normalize_policy_value, task values are further divided by S (1 - gamma),
-        where S is the running std of the discounted total raw return. The
-        actor then maximizes soft returns of the reward r / S, and alpha is
-        dimensionless, like PPO's entropy coefficient on normalized advantages.
-        S deliberately ignores the policy's noise: dividing by the advantage
-        scale, about sigma^2 H, would cancel the curvature and leave sigma with no
-        fixed point. The entropy head accumulates alpha-weighted bonuses, which
-        already are in alpha's units, and keeps factor one.
-        """
-        scale = self._reward_divisor() * (1 - self.cfg.gamma)
-        if self.value_norm is not None:
-            scale = scale / (self.value_norm.scale() * (1 - self.cfg.gamma))
-        return torch.cat((scale, scale.new_ones(1)))
+        """Soft value [batch, 1] in the actor's units (see RewardUnits.actor_scale)."""
+        return (self._policy_value(critic_obs, action, critic) * self.units.actor_scale()).sum(-1, keepdim=True)
 
     def _update_critic_batch(self, batch: TensorDict) -> TensorDict:
         cfg = self.cfg
-        divisor = self._reward_divisor()
+        divisor = self.units.divisor()
         support = self._support()
-        # Raw rewards to critic units; see _reward_divisor before changing this.
-        reward = torch.cat([
-            batch["next", "reward", key].sum(-1, keepdim=True) for key in self.reward_groups
-        ], -1) / divisor
-        # The entropy head earns no reward; it accumulates only the bootstrapped bonus.
-        reward = torch.cat((reward, torch.zeros_like(reward[..., :1])), -1)
+        reward = self.units.critic_rewards(batch["next", "reward"])
         reward, discount, index = n_step_return(
             reward, batch["next", "terminated"], batch["next", "done"], batch["valid"],
             gamma=cfg.gamma,
@@ -661,14 +450,16 @@ class Qflex(nn.Module):
                 predictions, reward + discount * bonus, discount, support,
             )
         predictions = self.critic(obs, batch["action"][:, 0])
-        loss_q = self.critic.loss(predictions, target)
+        loss_q = self.critic.loss(predictions, target).mean()
         self.critic_optimizer.zero_grad(set_to_none=True)
         loss_q.backward()
         average_gradients(self.critic.parameters())
+        head_names = (*self.reward_groups, "entropy")
+        head_grad_norms = self.critic.head_norms(head_names, "critic/grad_norm", gradient=True)
         critic_grad = nn.utils.clip_grad_norm_(self.critic.parameters(), cfg.max_grad_norm)
         self.critic_optimizer.step()
         with torch.no_grad():
-            weight_metrics = critic_head_weight_norms(self.critic, (*self.reward_groups, "entropy"))
+            weight_metrics = self.critic.weight_norms(head_names)
             for source, target_param in zip(self.critic.parameters(), self.critic_target.parameters(), strict=True):
                 target_param.lerp_(source, cfg.tau_critic)
             values = self.critic.values(predictions, support)
@@ -681,10 +472,11 @@ class Qflex(nn.Module):
             value_terminated = (value * terminated).sum() / terminated.sum().clamp_min(1)
         metrics = {
             "critic/loss": loss_q.detach(),
-            **replay_value_means(value, cfg.batch_size, cfg.prior_data_ratio if self.prior is not None else 0.),
+            **replay_value_means(value, cfg.batch_size, self.experience.prior_ratio),
             "critic/value_terminated": value_terminated,
             "critic/entropy_value_mean": entropy_value.mean(),
             "critic/grad_norm": critic_grad,
+            **head_grad_norms,
             **weight_metrics,
             "reward/scale": divisor.mean(),
         }
@@ -719,13 +511,13 @@ class Qflex(nn.Module):
 
     def _update_actor(self, *, diagnostics: bool = False) -> dict[str, torch.Tensor]:
         cfg = self.cfg
-        batch, online_count = sample_replay_mix(self.replay, self.prior, cfg.batch_size, cfg.prior_data_ratio, 1)
+        (batch,), online_count = self.experience.sample(cfg.batch_size, 1, 1)
         batch = batch[:, 0]
         batch["policy_noise"] = torch.randn(batch.shape[0], self.action_dim, device=self.device)
         batch["flow_time"] = torch.rand(batch.shape[0], 1, device=self.device)
         result = self._actor_update(batch)
         metrics = {key: value for key, value in result.items() if key != "executed_action"}
-        if diagnostics and self.prior is not None and online_count < batch.shape[0]:
+        if diagnostics and self.experience.prior is not None and online_count < batch.shape[0]:
             metrics.update(prior_advantages(
                 self, batch[online_count:], result["executed_action"][online_count:],
                 partial(aggregate_critics, aggregation=cfg.policy_q_aggregation),
@@ -804,7 +596,7 @@ class Qflex(nn.Module):
             self.flow_optimizer.step()
             metrics["flow/loss"] = loss.detach()
         with torch.no_grad():
-            to_raw = self._reward_divisor() * (1 - cfg.gamma)
+            to_raw = self.units.divisor() * (1 - cfg.gamma)
 
             def logged(action: torch.Tensor) -> torch.Tensor:
                 return (self._policy_value(critic_obs, action)[..., :-1] * to_raw).sum(-1)
@@ -829,4 +621,4 @@ class Qflex(nn.Module):
         for iteration in range(self.cfg.update_every):
             metrics.update(self._update_actor(diagnostics=iteration == self.cfg.update_every - 1))
         values = torch.stack(tuple(metrics.values())).cpu().tolist()
-        return {**dict(zip(metrics, values, strict=True)), "replay/steps": float(self.replay.filled)}
+        return {**dict(zip(metrics, values, strict=True)), "replay/steps": float(self.experience.replay.filled)}

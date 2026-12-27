@@ -11,7 +11,7 @@ from tensordict import TensorDict
 from newrl.algos.common.policy_evaluation import n_step_return
 from newrl.algos.common.replay import (
     ARCHIVE_VERSION, CompactField, ReplayBuffer, compact_observations, rollout_row,
-    sample_replay_mix,
+    sample_replay_batches,
 )
 
 GRID = (3, 4, 5)
@@ -245,7 +245,7 @@ class CompactReplayTest(unittest.TestCase):
             step = step + 1
         dense.storage["return_to_go"] = torch.zeros(self.steps, self.worlds, 1)
         dense.storage["return_complete"] = torch.zeros(self.steps, self.worlds, 1, dtype=torch.bool)
-        batch, count = sample_replay_mix(online, dense, 32, 0.5, 2)
+        (batch,), count = sample_replay_batches(online, dense, 32, 0.5, 2, 1)
         self.assertEqual(count, 16)
         self.assertEqual(batch["observation", "extero"].shape, (32, 2, *GRID))
 

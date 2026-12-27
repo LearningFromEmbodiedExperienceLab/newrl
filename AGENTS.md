@@ -24,9 +24,14 @@ PPO and GenPO++.
 
 - Prefer simple, self-contained implementations. Keep each algorithm, its
   configuration, and its algorithm-specific update logic together in one file.
-- Keep learners and their configs independent. Use shared primitives such as
-  batch utilities, GAE, and optimizers directly instead of inheriting from
-  another algorithm or introducing a learner base class.
+- Keep learners and their configs independent. Do not add a learner base class
+  or mixin, and do not share, inherit or generate config fields.
+- Share what off-policy learners have in common as objects the learner owns, from
+  `algos/common/`: `critics.py`, `actor_loss.py`, `reward_units.py` and
+  `experience.py` (replay, priors, hindsight and collection). The learner passes
+  its config fields in explicitly and registers any normalizers itself, which
+  keeps checkpoint keys flat. Critic targets beyond one Bellman backup, update
+  steps and `train_op` stay in the learner's file.
 - Give each on-policy config a stable `algo_id` and a `build(env)` method.
   Register its preset under `algo` and import its module from `newrl.algos`.
 - Keep single-use logic at its call site. Extract a method when it gives a
