@@ -705,37 +705,34 @@ def sample_replay_batches(
         raise ValueError("Replay batch count must be positive")
     prior_count = int(batch_size * prior_ratio) if prior is not None else 0
     online_count = batch_size - prior_count
-    online_chunks = prior_chunks = None
+    online_batch = prior_batch = None
     if online_count:
         sample = online.sample_windows(online_count * count, window)
         if hindsight is not None:
             stats = _relabel(online, sample, hindsight, her_ratio)
             if metrics is not None:
                 metrics.update(stats)
-        batch = sample.batch
+        online_batch = sample.batch
         if online.symmetry is not None:
-            batch = online.symmetry.pair(batch)
+            online_batch = online.symmetry.pair(online_batch)
             online_count *= 2
-        online_chunks = batch.chunk(count, dim=0)
     if prior_count:
         sample = prior.sample_windows(prior_count * count, window, allow_partial=True)
-        batch = sample.batch if online.symmetry is None else online.symmetry.pair(sample.batch)
-        prior_chunks = batch.chunk(count, dim=0)
-    if online_chunks is None:
-        return prior_chunks, 0
-    if prior_chunks is None:
-        return online_chunks, online_count
-    returns = prior.storage["return_to_go"]
-    zero_return = returns.new_zeros(online_count, window, returns.shape[-1])
-    zero_complete = torch.zeros(online_count, window, 1, dtype=torch.bool, device=online.device)
-    batches = []
-    for online_chunk, prior_chunk in zip(online_chunks, prior_chunks, strict=True):
-        online_chunk["return_to_go"] = zero_return
-        online_chunk["return_complete"] = zero_complete
-        if "return_end" in prior_chunk:
-            online_chunk["return_end"] = torch.zeros_like(zero_complete, dtype=torch.long)
-        batches.append(torch.cat((online_chunk, prior_chunk.select(*online_chunk.keys(True, True))), dim=0))
-    return tuple(batches), online_count
+        prior_batch = sample.batch if online.symmetry is None else online.symmetry.pair(sample.batch)
+    if online_batch is None:
+        return prior_batch.chunk(count, dim=0), 0
+    if prior_batch is None:
+        return online_batch.chunk(count, dim=0), online_count
+    # Online rows have no recorded returns.
+    for key in ("return_to_go", "return_complete", "return_end"):
+        if key in prior_batch:
+            online_batch[key] = prior_batch[key].new_zeros(*online_batch.batch_size, prior_batch[key].shape[-1])
+    prior_batch = prior_batch.select(*online_batch.keys(True, True))
+    # Mix every batch in one concatenation; doing it per batch is dominated by TensorDict overhead.
+    mixed = torch.cat((
+        online_batch.reshape(count, -1, window), prior_batch.reshape(count, -1, window),
+    ), dim=1)
+    return mixed.unbind(0), online_count
 
 
 def sample_replay_mix(

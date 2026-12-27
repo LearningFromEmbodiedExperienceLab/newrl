@@ -3,6 +3,7 @@
 import copy
 import math
 from dataclasses import dataclass
+from functools import partial
 from typing import override, ClassVar, Literal, TYPE_CHECKING
 
 import torch
@@ -377,6 +378,11 @@ class SAC(nn.Module):
         self._critic_update = CapturedUpdate(
             self._update_critic_batch, self, self.critic_optimizer, capture, label="SAC critic",
         )
+        # Only the last critic update of an iteration is logged; the others skip the metrics.
+        self._critic_update_unlogged = CapturedUpdate(
+            partial(self._update_critic_batch, diagnostics=False), self, self.critic_optimizer, capture,
+            label="SAC critic without metrics",
+        )
         self._actor_update = CapturedUpdate(
             self._update_actor_batch, self,
             [optimizer for optimizer in (self.actor_optimizer, self.alpha_optimizer) if optimizer is not None],
@@ -433,6 +439,7 @@ class SAC(nn.Module):
         if self.alpha_optimizer is not None:
             self.alpha_optimizer.load_state_dict(state["alpha_optimizer"])
         self._critic_update.reset()
+        self._critic_update_unlogged.reset()
         self._actor_update.reset()
 
     @torch.no_grad()
@@ -554,9 +561,10 @@ class SAC(nn.Module):
     def _update_critic(
         self, batch: TensorDict, online_count: int, *, diagnostics: bool = False,
     ) -> dict[str, torch.Tensor]:
-        cfg = self.cfg
+        if not diagnostics:
+            return dict(self._critic_update_unlogged(batch).items())
         metrics = dict(self._critic_update(batch).items())
-        if diagnostics and cfg.n_steps > 1 and online_count:
+        if self.cfg.n_steps > 1 and online_count:
             # Prior rows follow the online rows and are excluded.
             metrics.update(self._nstep_diagnostics(batch[:online_count]))
         return metrics
@@ -644,7 +652,8 @@ class SAC(nn.Module):
         clipped = None if clipped is None else clipped.mean(0)
         return self.critic.loss(predictions, target), predictions.detach(), scalar_target, clipped
 
-    def _update_critic_batch(self, batch: TensorDict) -> TensorDict:
+    def _update_critic_batch(self, batch: TensorDict, *, diagnostics: bool = True) -> TensorDict:
+        """Take one critic step. ``diagnostics=False`` returns only the loss; the learned state is identical."""
         cfg = self.cfg
         divisor = self._reward_divisor()
         support = self._support()
@@ -677,7 +686,7 @@ class SAC(nn.Module):
         head_grad_norms: dict[str, torch.Tensor] = {}
         head_names = (*self.reward_groups, "entropy")
         head_norms = []
-        for net in self.critic.nets:
+        for net in self.critic.nets if diagnostics else ():
             projection = net[-1]
             if projection.weight.grad is None:
                 continue
@@ -693,10 +702,15 @@ class SAC(nn.Module):
         self.critic_optimizer.step()
         self._post_critic_update()
         with torch.no_grad():
-            head_names = (*self.reward_groups, "entropy")
-            head_weight_norms = critic_head_weight_norms(self.critic, head_names)
             for source, target_param in zip(self.critic.parameters(), self.critic_target.parameters(), strict=True):
                 target_param.lerp_(source, cfg.tau_critic)
+        if self.value_support is not None:
+            # Windows ending in termination do not bootstrap; the support covers all of them.
+            self.value_support.update(scalar_target, discount == 0)
+        if not diagnostics:
+            return TensorDict({"critic/loss": loss_q.detach()}, batch_size=[])
+        with torch.no_grad():
+            head_weight_norms = critic_head_weight_norms(self.critic, head_names)
             values = self.critic.values(predictions, support)
             # Task heads in raw reward units times 1 - gamma, summed over groups: [batch, critics].
             value = (values[..., :-1] * divisor * (1 - cfg.gamma)).sum(-1)
@@ -716,8 +730,6 @@ class SAC(nn.Module):
             "reward/scale": divisor.mean(),
         }
         if self.value_support is not None:
-            # Windows ending in termination do not bootstrap; the support covers all of them.
-            self.value_support.update(scalar_target, discount == 0)
             metrics.update(self.value_support.metrics(head_names, clipped, predictions))
         return TensorDict(metrics, batch_size=[])
 

@@ -23,7 +23,8 @@ def _newton_schulz_bmm(
     tall = x.size(-2) > x.size(-1)
     if tall:
         x = x.transpose(-2, -1)
-    x = x / (x.norm(dim=(-2, -1), keepdim=True) + eps)
+    # A norm over both matrix dimensions compiles to a Triton reduction several times slower.
+    x = x / (x.flatten(1).norm(dim=1).view(-1, 1, 1) + eps)
     for _ in range(steps):
         a_mat = torch.bmm(x, x.transpose(-2, -1))
         b_mat = b * a_mat + c * torch.bmm(a_mat, a_mat)

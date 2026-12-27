@@ -22,7 +22,7 @@ from newrl.algos.common.modules import hold_out_net, std_ceiling_penalty
 from newrl.algos.common.optimizer import MuonAdamW
 from newrl.tasks.locomotion.configs import AS2WLocoFlat
 from newrl.core.env import StatefulEnvironment
-from newrl.algos.common.replay import ARCHIVE_VERSION, ReplayBuffer, ReplaySymmetry, replay_value_means, sample_replay_mix
+from newrl.algos.common.replay import ARCHIVE_VERSION, ReplayBuffer, ReplaySymmetry, replay_value_means, sample_replay_batches, sample_replay_mix
 from newrl.utils.symmetry import SymmetryTransform
 
 
@@ -227,6 +227,15 @@ class SACCriticTests(unittest.TestCase):
             self.assertFalse(mixed["return_to_go"][:online].any())
             self.assertTrue(mixed["return_to_go"][online:, 0].all())
             torch.testing.assert_close(mixed["observation", "obs"][::2], -mixed["observation", "obs"][1::2])
+            # Every batch of a phase keeps the online prefix and adjacent reflections.
+            batches, online = sample_replay_batches(learner.replay, learner.prior, 4, 0.5, 2, 3)
+            self.assertEqual((len(batches), online), (3, 4))
+            for mixed in batches:
+                self.assertEqual(mixed.batch_size, (8, 2))
+                self.assertFalse(mixed["return_to_go"][:online].any())
+                self.assertFalse(mixed["return_complete"][:online].any())
+                self.assertTrue(mixed["return_to_go"][online:, 0].all())
+                torch.testing.assert_close(mixed["observation", "obs"][::2], -mixed["observation", "obs"][1::2])
             self.assertTrue(all(torch.isfinite(torch.tensor(v)) for v in learner.train_op().values()))
 
     def test_window_value_means_by_source(self):
@@ -278,6 +287,30 @@ class SACCriticTests(unittest.TestCase):
         metrics = learner._update_critic_batch(batch)
         torch.testing.assert_close(metrics["critic/value_mean"], value[:3].mean())
         torch.testing.assert_close(metrics["critic/prior_value_mean"], value[3:].mean())
+
+    def test_unlogged_critic_update_learns_identically(self):
+        for critic in ("scalar", "c51", "classification"):
+            with self.subTest(critic=critic):
+                torch.manual_seed(0)
+                cfg = SACConfig(critic=critic, actor_hidden=(8,), critic_hidden=(8,), num_atoms=11,
+                                policy_obs_keys=("obs",), critic_obs_keys=("obs",), batch_size=8, n_steps=2)
+                logged = SAC(cfg, 3, 3, 2, ("reward",), 1)
+                unlogged = SAC(cfg, 3, 3, 2, ("reward",), 1)
+                unlogged.load_state_dict(logged.state_dict())
+                for _ in range(3):
+                    done = torch.rand(8, 2, 1) < 0.3
+                    batch = TensorDict({
+                        "observation": {"obs": torch.randn(8, 2, 3)}, "action": torch.randn(8, 2, 2),
+                        "valid": torch.ones(8, 2, 1, dtype=torch.bool),
+                        "next": {"observation": {"obs": torch.randn(8, 2, 3)},
+                                 "reward": {"reward": torch.randn(8, 2, 1)}, "terminated": done, "done": done},
+                        "target_action_noise": torch.randn(8, 2, 2), "target_smoothing_noise": torch.randn(8, 2, 2),
+                    }, batch_size=[8, 2])
+                    expected = logged._update_critic_batch(batch)
+                    actual = unlogged._update_critic_batch(batch, diagnostics=False)
+                    self.assertEqual(set(actual.keys()), {"critic/loss"})
+                    torch.testing.assert_close(actual["critic/loss"], expected["critic/loss"])
+                torch.testing.assert_close(dict(unlogged.state_dict()), dict(logged.state_dict()))
 
     def test_log_proportional_entropy_strategy(self):
         for alpha_init, expected_sign in ((1e-3, -1.), (1e-3, 1.)):
@@ -799,7 +832,8 @@ class SACEnvironmentTests(unittest.TestCase):
 
                 assert_capture_matches_eager(
                     self, captured, eager,
-                    {"_critic_update": critic_inputs, "_actor_update": actor_inputs},
+                    {"_critic_update_unlogged": critic_inputs, "_critic_update": critic_inputs,
+                     "_actor_update": actor_inputs},
                     metric_tol=metric_tol, parameter_tol=parameter_tol,
                 )
                 self.assertTrue(all(torch.isfinite(torch.tensor(value)) for value in captured.train_op().values()))
