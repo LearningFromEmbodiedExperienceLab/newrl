@@ -501,6 +501,21 @@ target (`algo.tau_critic`). The target is smoother but lags the online critic.
 Qflex applies it to the Gaussian actor's loss only. Its action ascent and logged
 diagnostics keep the online critic.
 
+`algo.action_grad_clip=3` caps each sample's critic gradient in the actor's action
+at three times the batch median norm. SAC and FlashSAC support it, and it is off by
+default. A few states can produce gradients tens of times the median, and more
+action samples do not average them away. Entropy and bound penalties are not clipped.
+
+`algo.critic_agreement=true` multiplies each sample's critic gradient by the cosine
+similarity of the critics' gradients (the mean over pairs), and drops it when they
+oppose each other. It requires `algo.policy_q_aggregation=mean`. It applies before
+the clip. With both options, SAC and FlashSAC avoided the late collapses seen on
+`G1JumpTurn` in 10,000-iteration runs with two seeds each.
+
+```sh
+newrl train task=G1JumpTurn algo=sac algo.action_grad_clip=3 algo.critic_agreement=true
+```
+
 The temperature `alpha` tracks a target entropy of a Gaussian with std
 `algo.target_entropy_sigma` per dimension. `algo.entropy_strategy` selects how it
 adapts:

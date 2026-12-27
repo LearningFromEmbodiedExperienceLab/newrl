@@ -15,7 +15,7 @@ from newrl.algos.common.capture import CapturedUpdate
 from newrl.algos.common.noise import ColoredNoise, ColoredNoiseConfig
 from newrl.algos.common.modules import (
     BODY_ARCHITECTURES, RESIDUAL_NORMS, BodyArchitecture, ResidualNorm, build_body, floored_log_std,
-    hold_out_net, std_ceiling_penalty,
+    clip_gradient_to_median, gate_gradient_by_agreement, hold_out_net, std_ceiling_penalty,
 )
 from newrl.algos.common.normalization import EmpiricalNormalization, RewardNormalization
 from newrl.algos.common.optimizer import build_optimizer
@@ -74,6 +74,10 @@ class SACConfig:
     max_std: float = 1.0
     init_std: float | None = None
     max_grad_norm: float = 1.0
+    # Cap each sample's critic gradient in the actor's action at this multiple of the batch median norm. Zero disables it.
+    action_grad_clip: float = 0.0
+    # Scale each sample's critic gradient in the actor's action by the critics' cosine agreement on its direction.
+    critic_agreement: bool = False
     critic: Literal["scalar", "c51", "classification"] = "c51"
     num_critics: int = 2
     # Ensemble reduction for Bellman targets and for the actor objective.
@@ -144,6 +148,10 @@ class SACConfig:
         if min(self.lr, self.alpha_lr, self.alpha_gain, self.alpha_init, self.target_entropy_sigma,
                self.soft_bound, self.max_grad_norm) <= 0 or self.target_action_noise < 0:
             raise ValueError("Invalid SAC optimization parameter")
+        if not 0 <= self.action_grad_clip < math.inf:
+            raise ValueError("action_grad_clip must be finite and nonnegative")
+        if self.critic_agreement and (self.num_critics < 2 or self.policy_q_aggregation != "mean"):
+            raise ValueError("critic_agreement requires at least two critics and policy_q_aggregation=mean")
         init_std = self.max_std if self.init_std is None else self.init_std
         if not 0 < self.min_std < init_std <= self.max_std:
             raise ValueError(f"{self.algo_id} requires 0 < min_std < init_std <= max_std")
@@ -228,11 +236,15 @@ class Critic(nn.Module):
                 nn.init.zeros_(net[-1].bias)
 
     @override
-    def forward(self, obs: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
-        inputs = torch.cat((obs, action), dim=-1)
+    def forward(self, obs: torch.Tensor, action: torch.Tensor, *, per_critic: bool = False) -> torch.Tensor:
+        """Evaluate every critic. With ``per_critic`` the action's first dimension holds one copy per critic."""
+        if per_critic:
+            inputs = [torch.cat((obs, copy), dim=-1) for copy in action.unbind(0)]
+        else:
+            inputs = [torch.cat((obs, action), dim=-1)] * self.num_critics
         return torch.stack([
-            net(inputs).reshape(*inputs.shape[:-1], self.groups, self.atoms)
-            for net in self.nets
+            net(x).reshape(*x.shape[:-1], self.groups, self.atoms)
+            for net, x in zip(self.nets, inputs, strict=True)
         ], dim=-3)
 
     def values(self, predictions: torch.Tensor, support: torch.Tensor | None) -> torch.Tensor:
@@ -765,8 +777,13 @@ class SAC(nn.Module):
         log_prob = distribution.log_prob(action).sum(-1, keepdim=True)
         entropy = distribution.entropy().sum(-1, keepdim=True).mean()
         critic = self.critic if cfg.policy_q_source == "online" else self.critic_target
+        # Backward gates by agreement, then clips. Only the critic's gradient changes; the entropy and bound penalties keep their full weight.
+        critic_action = clip_gradient_to_median(action, cfg.action_grad_clip) if cfg.action_grad_clip else action
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16):
-            q_predictions = critic(critic_obs, action)
+            q_predictions = (
+                critic(critic_obs, gate_gradient_by_agreement(critic_action, cfg.num_critics), per_critic=True)
+                if cfg.critic_agreement else critic(critic_obs, critic_action)
+            )
         # The soft value in one unit: each task head at its true weight plus the entropy head.
         values = (aggregate_critics(critic.values(q_predictions.float(), support), cfg.policy_q_aggregation)
                   * value_scale).sum(-1, keepdim=True)

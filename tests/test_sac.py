@@ -13,6 +13,7 @@ from tensordict import TensorDict
 from newrl.algos.sac import Critic, SAC, SACConfig
 from tests.helpers import assert_capture_matches_eager
 from newrl.algos.common.batch import stack_groups
+from newrl.algos.common.modules import gate_gradient_by_agreement
 from newrl.algos.common.normalization import RewardNormalization
 from newrl.algos.common.support import ValueSupport
 from newrl.core.mdp import RewardBounds, RewardGroup
@@ -498,6 +499,57 @@ class SACCriticTests(unittest.TestCase):
                 metrics = learner._update_actor_batch(batch)
                 torch.testing.assert_close(metrics["actor/loss"], expected)
 
+    def test_action_gradient_clip_bounds_outlier_states_and_keeps_the_loss(self):
+        def update(clip, outlier):
+            torch.manual_seed(0)
+            learner = SAC(SACConfig(critic="scalar", actor_hidden=(8,), critic_hidden=(8,), muon=False,
+                                    policy_obs_keys=("obs",), critic_obs_keys=("obs",), batch_size=8,
+                                    n_steps=1, action_grad_clip=clip), 1, 1, 2, ("a",), 1)
+            # Q is linear in the action with a slope set by the observation.
+            learner.critic.forward = lambda obs, action: (
+                (obs * action).sum(-1, keepdim=True)[:, None, :, None].expand(-1, 2, 2, 1))
+            obs = torch.ones(8, 1)
+            obs[0] = outlier
+            loss, *_ = learner._actor_loss(torch.ones(8, 1), obs, torch.randn(8, 2), None, torch.ones(2))
+            loss.backward()
+            return loss.detach(), learner.actor.head.bias.grad.clone()
+        raw_loss, raw = update(0., 100.)
+        clipped_loss, clipped = update(3., 100.)
+        torch.testing.assert_close(clipped_loss, raw_loss)
+        torch.testing.assert_close(clipped, update(0., 3.)[1])
+        self.assertGreater(raw.norm(), 5 * clipped.norm())
+        torch.testing.assert_close(update(3., 1.)[1], update(0., 1.)[1])
+        for bad in (-1., math.inf):
+            with self.assertRaisesRegex(ValueError, "action_grad_clip"):
+                SACConfig(action_grad_clip=bad)
+
+    def test_critic_agreement_scales_gradients_by_cosine(self):
+        # Rows: parallel, orthogonal, opposed, 60 degrees apart, and no gradient at all.
+        first = torch.tensor([[1., 0.], [1., 0.], [1., 0.], [2., 0.], [0., 0.]])
+        second = torch.tensor([[3., 0.], [0., 2.], [-2., 0.], [.5, .75 ** .5], [0., 0.]])
+        action = torch.zeros(5, 2, requires_grad=True)
+        copies = gate_gradient_by_agreement(action, 2)
+        self.assertEqual(copies.shape, (2, 5, 2))
+        (copies * torch.stack((first, second))).sum().backward()
+        expected = (first + second) * torch.tensor([1., 0., 0., .5, 0.]).unsqueeze(-1)
+        torch.testing.assert_close(action.grad, expected)
+
+        def update(agreement):
+            torch.manual_seed(0)
+            learner = SAC(SACConfig(critic="c51", num_atoms=11, actor_hidden=(8,), critic_hidden=(8,), muon=False,
+                                    policy_obs_keys=("obs",), critic_obs_keys=("obs",), batch_size=8,
+                                    n_steps=1, critic_agreement=agreement), 1, 1, 2, ("a",), 1)
+            loss, *_ = learner._actor_loss(torch.randn(8, 1), torch.randn(8, 1), torch.randn(8, 2),
+                                           learner._support(), learner._value_scale())
+            loss.backward()
+            return loss.detach(), learner.actor.head.weight.grad.clone()
+        (raw_loss, raw), (gated_loss, gated) = update(False), update(True)
+        torch.testing.assert_close(gated_loss, raw_loss)
+        self.assertFalse(torch.allclose(gated, raw))
+        for invalid in ({"num_critics": 1}, {"policy_q_aggregation": "min"}):
+            with self.assertRaisesRegex(ValueError, "critic_agreement"):
+                SACConfig(critic_agreement=True, **invalid)
+
     def test_group_targets_and_losses(self):
         for kind in ("scalar", "c51", "classification"):
             with self.subTest(kind=kind):
@@ -808,7 +860,8 @@ class SACEnvironmentTests(unittest.TestCase):
         # target-critic actor loss under capture.
         variants.append((dict(critic="c51", muon=True, n_steps=2,
                               actor_architecture="residual", critic_architecture="residual",
-                              entropy_strategy="log_proportional", policy_q_source="target"),
+                              entropy_strategy="log_proportional", policy_q_source="target",
+                              action_grad_clip=3., critic_agreement=True),
                          2e-5, 3e-5))
         env = StatefulEnvironment(replace(AS2WLocoFlat(), num_envs=2, graph_capture=False))
         for overrides, metric_tol, parameter_tol in variants:
