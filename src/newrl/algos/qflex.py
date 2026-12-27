@@ -787,7 +787,9 @@ class Qflex(nn.Module):
         metrics = {}
         executed = initial
         if cfg.exploration != "gaussian":
-            endpoint = self._improve_actions(critic_obs, initial)
+            # The ascent differentiates through trainable critic parameters. Detach its
+            # result so the flow loss does not backpropagate through every ascent step.
+            endpoint = self._improve_actions(critic_obs, initial).detach()
             executed = endpoint
         if self.flow is not None:
             # Straight-line flow matching from Gaussian samples to their ascent endpoints.

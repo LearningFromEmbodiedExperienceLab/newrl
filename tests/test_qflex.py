@@ -148,6 +148,7 @@ class QflexTests(unittest.TestCase):
         velocity = before.flow(obs, initial.lerp(endpoint, time), time)
         expected = (velocity - (endpoint - initial)).square().sum(-1).mean()
         torch.testing.assert_close(metrics["flow/loss"], expected)
+        self.assertTrue(all(p.grad is None for p in agent.critic.parameters()))
         self.assertGreater(metrics["explore/ascent_displacement"].item(), 0)
         self.assertGreater(metrics["explore/ascent_gain"].item(), 0)
         self.assertFalse(all(torch.equal(a, b) for a, b in zip(agent.flow.parameters(), before.flow.parameters())))
