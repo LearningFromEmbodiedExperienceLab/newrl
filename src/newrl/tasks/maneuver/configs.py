@@ -16,7 +16,7 @@ from newrl.mdp.observations import JointVelocity as JointVelocityObservation
 from newrl.mdp.rewards import ActionClip, ActionRate, JointAcc2, JointEnergy1, JointVel2, Survival
 from newrl.sensors import ContactSensorConfig
 from newrl.solver_adapters import MujocoSimConfig
-from newrl.tasks.maneuver.mdp import ManeuverComponent, ManeuverGoal, ManeuverMDP, ManeuverObservation, ManeuverReward
+from newrl.tasks.maneuver.mdp import ManeuverComponent, ManeuverGoal, ManeuverMDP, ManeuverObservation, ManeuverReward, ManeuverSettle
 from newrl.terrains import PlaneTerrainConfig
 from newrl.utils.config import cs
 
@@ -139,6 +139,34 @@ def G1JumpTurnFull(*, history: int = 1) -> EnvironmentConfig:
     cfg = _g1_jump_turn('G1JumpTurnFull', goal, history)
     cfg.output_mdp_fields = ('maneuver_touchdown_rotation',)
     cfg.mdp.rotation_range = (0., 2 * pi)
+    cfg.mdp.rewards['settle'] = _g1_settle_rewards(goal)
+    return cfg
+
+
+def _g1_settle_rewards(goal: ManeuverGoal) -> RewardGroup:
+    # About one unit per step after touchdown, as much as survival pays.
+    return RewardGroup({
+        name: ManeuverSettle(goal, body='torso_link' if name == 'upright' else 'pelvis', component=name,
+                             joints='.*_(shoulder|elbow|wrist)_.*' if name == 'arms' else '')
+        for name in ('facing', 'upright', 'stay', 'arms')
+    })
+
+
+def G1JumpForward(*, history: int = 1) -> EnvironmentConfig:
+    """Jump one metre ahead and stand there, facing forward, for two seconds."""
+    goal = ManeuverGoal(horizon=193, stable_steps=100, rotation_axis=(0., 0., 1.), displacement=(1., 0.))
+    cfg = _g1_jump_turn('G1JumpForward', goal, history)
+    cfg.mdp.rewards['settle'] = _g1_settle_rewards(goal)
+    return cfg
+
+
+def G1JumpForwardRange(*, history: int = 1) -> EnvironmentConfig:
+    """Jump 0.5 to 1.2 metres ahead and stand where it landed for two seconds."""
+    goal = ManeuverGoal(horizon=193, stable_steps=100, rotation_axis=(0., 0., 1.), displacement=(1., 0.),
+                        touchdown_position=True)
+    cfg = _g1_jump_turn('G1JumpForwardRange', goal, history)
+    cfg.mdp.distance_range = (.5, 1.2)
+    cfg.mdp.rewards['settle'] = _g1_settle_rewards(goal)
     return cfg
 
 
@@ -191,6 +219,7 @@ def _decomposed(factory, suffix, *, history=1, discount=0.99):
 
 MANEUVER_TASKS = {}
 for task in (AS2Maneuver, AS2ForwardJump, AS2Backflip, G1Maneuver, G1JumpTurn, G1JumpTurnFull, G1JumpTurn90, G1JumpTurn270,
+             G1JumpForward, G1JumpForwardRange,
              G1FrontFlip, G1RightFlip):
     MANEUVER_TASKS[task.__name__] = task
     for suffix in ('Sparse', 'Shaped'):

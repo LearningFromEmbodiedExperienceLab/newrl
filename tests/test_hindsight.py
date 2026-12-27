@@ -1,6 +1,7 @@
 """Rotation hindsight must match scoring the same physics under the new goal."""
 import math
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 import torch
@@ -9,6 +10,7 @@ from tensordict import TensorDict
 from newrl.algos.common.normalization import EmpiricalNormalization
 from newrl.algos.common.replay import ReplayBuffer
 from newrl.algos.sac import SAC, SACConfig
+from newrl.core.mdp import RewardGroup
 from newrl.tasks.locomotion.mdp import LocomotionMDP
 from newrl.tasks.maneuver.configs import MANEUVER_TASKS
 from newrl.tasks.maneuver.mdp import ManeuverObservation
@@ -32,19 +34,28 @@ class HindsightTests(unittest.TestCase):
         self.assertTrue(((targets >= math.pi/2) & (targets < math.pi)).all())
         self.assertNotEqual(*targets.flatten().tolist())
 
-    def rollout(self, mdp, goals):
+    def rollout(self, mdp, goals, distances=None, path=None):
+        """``goals`` are turns, ``distances`` jump commands. ``path`` gives each robot's X after step one."""
         # Synthetic physics has no scene-bound height or tilt sensors. Keep the horizon.
         mdp.terminations = {"horizon": mdp.terminations["horizon"]}
         mdp.rewards = {key: group for key, group in mdp.rewards.items() if key != 'regularization'}
+        if 'settle' in mdp.rewards:
+            # Bind by hand: the synthetic robot has one body and one joint.
+            mdp.rewards['settle'] = RewardGroup({name: replace(term, _joint_ids=torch.tensor([0]), _default=torch.zeros(1))
+                                                 for name, term in mdp.rewards['settle'].terms})
         n = len(goals)
         state = mdp.initial_state(n, 1, torch.device('cpu'))
-        state['maneuver_target_rotation'][:, 0] = torch.tensor(goals)
+        if distances is None:
+            state['maneuver_target_rotation'][:, 0] = torch.tensor(goals)
+        else:
+            state['maneuver_target_distance'][:, 0] = torch.tensor(distances)
         state['maneuver_previous_quat'][:, 3] = 1.
         state['maneuver_origin'][:, 2] = .8
         state['maneuver_height'][:] = .1
         state['maneuver_takeoff'][:] = True
         state['maneuver_grounded'][:] = True
-        state['maneuver_rotation'][:] = 2.
+        # A turn under way, or a jump that keeps facing ahead.
+        state['maneuver_rotation'][:] = 2. if distances is None else 0.
         length = mdp.goal.stable_steps + 1
         state['episode_step'][:] = mdp.goal.horizon - length
         read = ManeuverObservation(mdp.goal, track_rise=mdp.track_rise)
@@ -54,19 +65,23 @@ class HindsightTests(unittest.TestCase):
             current = read(data, state)
             # Second robot drifts after touchdown. Third loses support.
             data = physical([0.] * n, [True, True, step == 0])
-            yaw = .6 if step else 0.
+            yaw = .6 if step and distances is None else 0.
             data['robot', 'body_pose_w'][1, 0, 5:] = torch.tensor([math.sin(yaw/2), math.cos(yaw/2)])
+            data['robot', 'joint_pos'] = torch.full((n, 1), .2)
+            if path is not None:
+                data['robot', 'body_pose_w'][:, 0, 0] = torch.tensor(path[step > 0])
             after, out = mdp.step(data, state, torch.zeros(n, 1), observe=False)
             out = out.select('done', 'terminated', 'reward')
             out['observation'] = TensorDict({'command': read(data, after)}, [n])
             rows.append(TensorDict({'mdp_state': state.select('episode_step'),
                                     'observation': {'command': current}, 'next': out,
-                                    'hindsight': after.select('maneuver_touchdown_rotation')}, [n]))
+                                    'hindsight': after.select(*(['maneuver_touchdown_rotation'] if distances is None else []))},
+                                    [n]))
             state = after
         return torch.stack(rows, 1)
 
     def test_equivalent_rewards_and_mixed_sampling(self):
-        for suffix in ('', 'Sparse', 'Shaped', 'FullSparse', 'FullShaped'):
+        for suffix in ('', 'Sparse', 'Shaped', 'Full', 'FullSparse', 'FullShaped'):
             mdp = MANEUVER_TASKS['G1JumpTurn' + suffix]().mdp
             her = mdp.make_hindsight()
             original = self.rollout(mdp, [math.pi]*3)
@@ -99,6 +114,36 @@ class HindsightTests(unittest.TestCase):
                     self.assertTrue((mixed['observation', 'command'][3:, :, 5] == math.pi).all())
             torch.testing.assert_close(learner.experience.replay.storage, original.transpose(0, 1))
 
+    def test_distance_relabeling_matches_scoring_under_the_new_command(self):
+        for suffix in ('', 'Sparse', 'Shaped'):
+            mdp = MANEUVER_TASKS['G1JumpForwardRange' + suffix]().mdp
+            her = mdp.make_hindsight()
+            # Touchdowns at .7, .7 and .2 m. Robot two then slides .3 m, robot three is below the range.
+            path = ([.7, .7, .2], [.7, 1., .2])
+            original = self.rollout(mdp, [0.]*3, [1., 1., 1.], path)
+            expected = self.rollout(mdp, [0.]*3, [.7, .7, 1.], path)
+            batch = original.clone()
+            batch['valid'] = torch.ones(*batch.shape, 1, dtype=torch.bool)
+            yes = torch.ones(3, 1, dtype=torch.bool)
+            end = batch['next', 'observation'][:, -1]
+            stats = her.relabel(batch, TensorDict({}, [3]), end, yes, yes)
+            torch.testing.assert_close(batch['observation'], expected['observation'])
+            torch.testing.assert_close(batch['next'], expected['next'])
+            self.assertEqual(batch['next', 'reward', 'task'][:, -1, 0].tolist(), [mdp.rewards['task'].step_bounds[1], 0., 0.])
+            self.assertAlmostEqual(stats['her/relabeled'].item(), 2/3)
+
+    def test_distance_command_is_sampled_and_observed(self):
+        mdp = MANEUVER_TASKS['G1JumpForwardRange']().mdp
+        state = mdp.initial_state(64, 1, torch.device('cpu'))
+        with patch.object(LocomotionMDP, 'prepare_reset', side_effect=lambda s, i: (s.clone(), {})):
+            sampled, _ = mdp.prepare_reset(state, torch.arange(64))
+        reset = mdp.finalize_reset(physical([0.] * 64, [True] * 64), sampled, torch.arange(64))
+        distance = reset['maneuver_target_distance']
+        self.assertTrue(((distance >= .5) & (distance < 1.2)).all())
+        self.assertGreater(distance.std().item(), .1)
+        command = ManeuverObservation(mdp.goal)(physical([0.] * 64, [True] * 64), reset)
+        torch.testing.assert_close(command[:, :2], torch.cat((distance, torch.zeros_like(distance)), -1))
+
     def test_touchdown_scoring_and_recovery(self):
         cfg = MANEUVER_TASKS['G1JumpTurnFullSparse']()
         self.assertEqual(cfg.mdp.goal.horizon, 193)
@@ -112,6 +157,31 @@ class HindsightTests(unittest.TestCase):
         self.assertFalse(rewards['task'][:, :-1].any())
         self.assertEqual(rewards['task'][:, -1, 0].tolist(), [cfg.mdp.rewards['task'].step_bounds[1], 0., 0.])
         self.assertEqual(data['next', 'observation', 'command'][1, -1, -1].item(), 2.)
+
+    def test_settle_pays_after_touchdown_at_the_command(self):
+        mdp = MANEUVER_TASKS['G1JumpTurnFull']().mdp
+        # Robot two stands 2.6 rad short of its command, robot three turns after landing.
+        rewards = self.rollout(mdp, [2., 4.6, 2.])['next', 'reward', 'settle']
+        names = [name for name, _ in mdp.rewards['settle'].terms]
+        self.assertEqual(names, ['facing', 'upright', 'stay', 'arms'])
+        arms = .25 * math.exp(-.2**2 / .5**2)
+        torch.testing.assert_close(rewards[0, 1], torch.tensor([.25, .25, .25, arms]))
+        self.assertLess(rewards[1, 1].sum().item(), .1)
+        self.assertTrue((rewards >= 0).all())
+
+    def test_settle_ignores_a_hop_short_of_the_goal(self):
+        mdp = MANEUVER_TASKS['G1JumpForward']().mdp
+        state = mdp.initial_state(2, 1, torch.device('cpu'))
+        state['maneuver_previous_quat'][:, 3] = 1.
+        state['maneuver_origin'][:, 2] = .8
+        state['maneuver_takeoff'][:] = state['maneuver_grounded'][:] = True
+        data = physical([0.] * 2, [True] * 2)
+        data['robot', 'body_pose_w'][0, 0, 0] = 1.
+        terms = dict(mdp.rewards['settle'].terms)
+        for name in ('facing', 'upright', 'stay'):
+            paid = terms[name](data, state)
+            torch.testing.assert_close(paid[0], torch.tensor([.25]))
+            self.assertLess(paid[1].item(), .03)
 
     def test_full_range_projection_and_reset_origins(self):
         mdp = MANEUVER_TASKS['G1JumpTurnFullSparse']().mdp

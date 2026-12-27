@@ -206,11 +206,12 @@ class DecomposedTest(unittest.TestCase):
         from newrl.tasks.maneuver.configs import cs
 
         for task in ('AS2Maneuver', 'AS2ForwardJump', 'AS2Backflip', 'G1Maneuver', 'G1JumpTurn',
-                     'G1JumpTurn90', 'G1JumpTurn270', 'G1FrontFlip', 'G1RightFlip'):
+                     'G1JumpTurn90', 'G1JumpTurn270', 'G1FrontFlip', 'G1RightFlip', 'G1JumpForward', 'G1JumpForwardRange'):
             for suffix in ('', 'Sparse', 'Shaped'):
                 cfg = cs.get('task', task + suffix)
                 self.assertEqual(cfg.name, task + suffix)
-                self.assertEqual(len(cfg.mdp.rewards), 7 if suffix else 2)
+                settle = task.startswith('G1JumpForward')
+                self.assertEqual(len(cfg.mdp.rewards), (7 if suffix else 2) + settle)
                 self.assertEqual(cfg.mdp.track_rise, suffix == 'Shaped')
 
 
