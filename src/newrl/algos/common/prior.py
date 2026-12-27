@@ -1,5 +1,7 @@
 """Score recorded transitions with the training MDP, without advancing physics."""
 
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -92,8 +94,13 @@ def load_prior(path: str | Path, env: "StatefulEnvironment") -> ReplayBuffer:
 
 
 @torch.no_grad()
-def prior_advantages(learner, batch: TensorDict, action: torch.Tensor) -> dict[str, torch.Tensor]:
-    """Compare policy and recorded actions on prior states in discounted average reward units."""
+def prior_advantages(
+    learner, batch: TensorDict, action: torch.Tensor, aggregate: Callable[[torch.Tensor], torch.Tensor],
+) -> dict[str, torch.Tensor]:
+    """Compare policy and recorded actions on prior states in discounted average reward units.
+
+    ``aggregate`` reduces ``[..., critics, heads]`` values as the learner's actor objective does.
+    """
     from newrl.algos.common.batch import stack_groups
     from newrl.algos.common.policy_evaluation import aggregate_critics
 
@@ -101,13 +108,12 @@ def prior_advantages(learner, batch: TensorDict, action: torch.Tensor) -> dict[s
     support = learner._support()
     scale = learner._reward_divisor() * (1 - cfg.gamma)
 
-    def values(critic, obs, act, aggregation):
-        prediction = critic.values(critic(obs, act), support)
-        return aggregate_critics(prediction, aggregation)[..., :-1] * scale
+    def values(critic, obs, act, reduce):
+        return reduce(critic.values(critic(obs, act), support))[..., :-1] * scale
 
     obs = learner.critic_norm.normalize(stack_groups(batch["observation"], cfg.critic_obs_keys))
-    policy = values(learner.critic, obs, action, cfg.policy_q_aggregation)
-    recorded = values(learner.critic, obs, batch["action"], cfg.policy_q_aggregation)
+    policy = values(learner.critic, obs, action, aggregate)
+    recorded = values(learner.critic, obs, batch["action"], aggregate)
     complete = batch["return_complete"].squeeze(-1)
     metrics = {"prior/return_complete_fraction": complete.float().mean()}
 
@@ -135,7 +141,8 @@ def prior_advantages(learner, batch: TensorDict, action: torch.Tensor) -> dict[s
         mean, std = learner.actor_target(inputs)
         target_action = mean + std * batch["policy_noise"]
         target_obs = learner.critic_norm.normalize(stack_groups(successor, cfg.critic_obs_keys))
-        target = values(learner.critic_target, target_obs, target_action, cfg.target_q_aggregation)
+        target = values(learner.critic_target, target_obs, target_action,
+                        partial(aggregate_critics, aggregation=cfg.target_q_aggregation))
         length = end["mdp_state", "episode_step"] - batch["mdp_state", "episode_step"] + 1
         gap = gap - torch.where(complete[:, None], 0., cfg.gamma ** length * target)
     log("bootstrapped_advantage", gap)

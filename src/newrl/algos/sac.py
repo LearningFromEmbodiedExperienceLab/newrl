@@ -10,12 +10,13 @@ import torch
 from tensordict import TensorDict
 from torch import nn
 
+from newrl.algos.common.actor_loss import ActorLossOutput, CriticFeedback, build_actor_loss, validate_actor_loss
 from newrl.algos.common.batch import group_width, stack_groups
 from newrl.algos.common.capture import CapturedUpdate
 from newrl.algos.common.noise import ColoredNoise, ColoredNoiseConfig
 from newrl.algos.common.modules import (
     BODY_ARCHITECTURES, RESIDUAL_NORMS, BodyArchitecture, ResidualNorm, build_body, floored_log_std,
-    clip_gradient_to_median, gate_gradient_by_agreement, hold_out_net, std_ceiling_penalty,
+    hold_out_net,
 )
 from newrl.algos.common.normalization import EmpiricalNormalization, RewardNormalization
 from newrl.algos.common.optimizer import build_optimizer
@@ -78,6 +79,11 @@ class SACConfig:
     action_grad_clip: float = 0.0
     # Scale each sample's critic gradient in the actor's action by the critics' cosine agreement on its direction.
     critic_agreement: bool = False
+    # Actor optimizer steps per sampled batch, all with the same policy noise.
+    actor_epochs: int = 1
+    # Zero differentiates the critic again at every step. A positive value evaluates it once and regresses the sampled
+    # actions onto targets this RMS distance along its gradient, in action units.
+    actor_target_step: float = 0.0
     critic: Literal["scalar", "c51", "classification"] = "c51"
     num_critics: int = 2
     # Ensemble reduction for Bellman targets and for the actor objective.
@@ -133,8 +139,8 @@ class SACConfig:
             raise ValueError("Unknown SAC critic")
         if self.policy_q_source not in ("online", "target"):
             raise ValueError(f"{self.algo_id} policy_q_source must be online or target")
-        if {self.target_q_aggregation, self.policy_q_aggregation} - set(CRITIC_AGGREGATIONS):
-            raise ValueError("SAC critic aggregation must be min or mean")
+        if self.target_q_aggregation not in CRITIC_AGGREGATIONS:
+            raise ValueError("target_q_aggregation must be min or mean")
         if (self.num_atoms < 3 or self.sigma_ratio <= 0 or self.support_margin < 0
                 or not 0 <= self.support_quantile < 0.5 or self.support_initial_span <= 0
                 or not 0 < self.support_shrink_rate <= self.support_expand_rate <= 1):
@@ -148,10 +154,7 @@ class SACConfig:
         if min(self.lr, self.alpha_lr, self.alpha_gain, self.alpha_init, self.target_entropy_sigma,
                self.soft_bound, self.max_grad_norm) <= 0 or self.target_action_noise < 0:
             raise ValueError("Invalid SAC optimization parameter")
-        if not 0 <= self.action_grad_clip < math.inf:
-            raise ValueError("action_grad_clip must be finite and nonnegative")
-        if self.critic_agreement and (self.num_critics < 2 or self.policy_q_aggregation != "mean"):
-            raise ValueError("critic_agreement requires at least two critics and policy_q_aggregation=mean")
+        validate_actor_loss(self)
         init_std = self.max_std if self.init_std is None else self.init_std
         if not 0 < self.min_std < init_std <= self.max_std:
             raise ValueError(f"{self.algo_id} requires 0 < min_std < init_std <= max_std")
@@ -377,6 +380,7 @@ class SAC(nn.Module):
             2 * math.pi * math.e * cfg.target_entropy_sigma ** 2
         )
         self.entropy_scale = 1 / math.sqrt(action_dim)
+        self.actor_loss = build_actor_loss(cfg, self.entropy_scale)
         self.replay = None
         self.episode_stats = EpisodeStats(split_origins=cfg.prior_data is not None and cfg.prior_reset_probability > 0)
         self.prior = None
@@ -606,7 +610,7 @@ class SAC(nn.Module):
         support = self._support()
 
         def value(sample: torch.Tensor) -> torch.Tensor:
-            q = aggregate_critics(self.critic.values(self.critic(critic_obs, sample), support), cfg.policy_q_aggregation)
+            q = self.actor_loss.aggregate(self.critic.values(self.critic(critic_obs, sample), support))
             return (q[..., :-1] * to_raw).sum(-1)
 
         advantage = value(action) - value(distribution.sample())
@@ -749,16 +753,14 @@ class SAC(nn.Module):
     def _update_actor(
         self, batch: TensorDict, online_count: int, *, diagnostics: bool = False,
     ) -> dict[str, torch.Tensor]:
-        cfg = self.cfg
         result = self._actor_update(batch)
-        metrics = {key: result[key] for key in ("actor/loss", "actor/alpha", "actor/entropy",
-                                                "actor/entropy_gap", "actor/grad_norm")}
+        metrics = {key: value for key, value in result.items() if key != "action"}
         if self.value_norm is not None:
             # S, the raw discounted-return std dividing the actor's task values.
             metrics["actor/value_scale"] = self.value_norm.scale()[0]
         if diagnostics and self.prior is not None and online_count < batch.shape[0]:
             metrics.update(prior_advantages(
-                self, batch[online_count:], result["action"][online_count:],
+                self, batch[online_count:], result["action"][online_count:], self.actor_loss.aggregate,
             ))
         return metrics
 
@@ -769,45 +771,48 @@ class SAC(nn.Module):
         policy_noise: torch.Tensor,
         support: torch.Tensor | None,
         value_scale: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        feedback: CriticFeedback | None = None,
+    ) -> ActorLossOutput:
         cfg = self.cfg
+        critic = self.critic if cfg.policy_q_source == "online" else self.critic_target
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16):
             mean, std = self.actor(policy_obs)
-        distribution = torch.distributions.Normal(mean.float(), std.float(), validate_args=False)
-        action = distribution.mean + distribution.stddev * policy_noise
-        log_prob = distribution.log_prob(action).sum(-1, keepdim=True)
-        entropy = distribution.entropy().sum(-1, keepdim=True).mean()
-        critic = self.critic if cfg.policy_q_source == "online" else self.critic_target
-        # Backward gates by agreement, then clips. Only the critic's gradient changes; the entropy and bound penalties keep their full weight.
-        critic_action = clip_gradient_to_median(action, cfg.action_grad_clip) if cfg.action_grad_clip else action
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16):
-            q_predictions = (
-                critic(critic_obs, gate_gradient_by_agreement(critic_action, cfg.num_critics), per_critic=True)
-                if cfg.critic_agreement else critic(critic_obs, critic_action)
-            )
-        # The soft value in one unit: each task head at its true weight plus the entropy head.
-        values = (aggregate_critics(critic.values(q_predictions.float(), support), cfg.policy_q_aggregation)
-                  * value_scale).sum(-1, keepdim=True)
-        loss = (self.log_alpha.exp().detach() * log_prob * self.entropy_scale - values
-                + 0.01 * (distribution.mean / cfg.soft_bound).pow(6).sum(-1, keepdim=True)
-                + std_ceiling_penalty(distribution.stddev, cfg.max_std)).mean()
-        return loss, log_prob.detach(), entropy.detach(), action.detach()
+
+        def critic_values(action: torch.Tensor) -> torch.Tensor:
+            """``[batch, critics, heads]``: each task head at its true weight, then the entropy head."""
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16):
+                predictions = critic(critic_obs, action, per_critic=cfg.critic_agreement)
+            return critic.values(predictions.float(), support) * value_scale
+
+        return self.actor_loss(mean.float(), std.float(), policy_noise, self.log_alpha.exp().detach(),
+                               critic_values, feedback)
+
+    def _step_actor(self, loss: torch.Tensor) -> torch.Tensor:
+        """Take one clipped optimizer step and return the gradient norm before clipping."""
+        self.actor_optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        average_gradients(self.actor.parameters())
+        norm = nn.utils.clip_grad_norm_(self.actor.parameters(), self.cfg.max_grad_norm)
+        self.actor_optimizer.step()
+        self._post_actor_update()
+        return norm
 
     def _update_actor_batch(self, batch: TensorDict) -> TensorDict:
         cfg = self.cfg
         policy_obs = self.policy_norm.normalize(stack_groups(batch["observation"], cfg.policy_obs_keys))
         critic_obs = self.critic_norm.normalize(stack_groups(batch["observation"], cfg.critic_obs_keys))
         critic = self.critic if cfg.policy_q_source == "online" else self.critic_target
+        inputs = policy_obs, critic_obs, batch["policy_noise"], self._support(), self._value_scale()
         with hold_out_net(critic):
-            loss, log_prob, entropy, action = self._actor_loss_fn(
-                policy_obs, critic_obs, batch["policy_noise"], self._support(), self._value_scale(),
-            )
-            self.actor_optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            average_gradients(self.actor.parameters())
-            actor_grad = nn.utils.clip_grad_norm_(self.actor.parameters(), cfg.max_grad_norm)
-            self.actor_optimizer.step()
-            self._post_actor_update()
+            first = self._actor_loss_fn(*inputs)
+            actor_grad = self._step_actor(first.loss)
+            last = first
+            for _ in range(cfg.actor_epochs - 1):
+                feedback = first.feedback if self.actor_loss.reuses_feedback else None
+                last = self._actor_loss_fn(*inputs, feedback)
+                self._step_actor(last.loss)
+        # The temperature update and metrics describe the policy before its first step.
+        loss, log_prob, entropy, action, _ = first
         # Per-dimension gap between the exact Gaussian entropy and its target.
         entropy_gap = (entropy - self.target_entropy) / self.action_dim
         if cfg.entropy_strategy == "adam":
@@ -822,10 +827,12 @@ class SAC(nn.Module):
         with torch.no_grad():
             for source, target_param in zip(self.actor.parameters(), self.actor_target.parameters(), strict=True):
                 target_param.lerp_(source, cfg.tau_actor)
-        return TensorDict({"actor/loss": loss.detach(), "actor/alpha": self.log_alpha.exp().detach(),
-                           "actor/entropy": entropy, "actor/entropy_gap": entropy_gap,
-                           "actor/grad_norm": actor_grad,
-                           "action": action}, batch_size=[])
+        metrics = {"actor/loss": loss.detach(), "actor/alpha": self.log_alpha.exp().detach(),
+                   "actor/entropy": entropy, "actor/entropy_gap": entropy_gap, "actor/grad_norm": actor_grad}
+        if cfg.actor_epochs > 1:
+            # RMS movement of the sampled actions, up to the last step.
+            metrics["actor/action_shift"] = (last.action - action).square().mean().sqrt()
+        return TensorDict({**metrics, "action": action}, batch_size=[])
 
     def _sample(self, window: int, count: int) -> tuple[tuple[TensorDict, ...], int]:
         """Sample mixed batches for one update phase, including any reflections."""

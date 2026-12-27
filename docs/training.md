@@ -535,9 +535,10 @@ Qflex applies it to the Gaussian actor's loss only. Its action ascent and logged
 diagnostics keep the online critic.
 
 `algo.action_grad_clip=3` caps each sample's critic gradient in the actor's action
-at three times the batch median norm. SAC and FlashSAC support it, and it is off by
-default. A few states can produce gradients tens of times the median, and more
-action samples do not average them away. Entropy and bound penalties are not clipped.
+at three times the batch median norm. SAC, FlashSAC and the LQL and HQL variants in
+`newrl-algos` support it, and it is off by default. A few states can produce
+gradients tens of times the median, and more action samples do not average them
+away. Entropy and bound penalties are not clipped.
 
 `algo.critic_agreement=true` multiplies each sample's critic gradient by the cosine
 similarity of the critics' gradients (the mean over pairs), and drops it when they
@@ -547,6 +548,22 @@ the clip. The presets `sac_agree_clip` and `flash_sac_agree_clip` set both optio
 ```sh
 newrl train task=G1LocoFlat algo=sac_agree_clip
 newrl train +exp=newrl-algos:jump_turn_flash_sac_agree_clip
+```
+
+`algo.actor_epochs=4` takes four actor steps on each sampled batch, reusing its
+policy noise. By default each step differentiates the critic again at the moved
+actions. With `algo.actor_target_step=0.03` the critic is evaluated once, and the
+later steps regress the sampled actions onto targets an RMS distance of 0.03 along
+its gradient, in action units. The pull toward the targets limits how far the steps
+follow one critic estimate. The first step equals the plain update for any step
+size, so a target step requires more than one epoch, and `actor_epochs` alone is the
+control for it. The temperature still updates once per batch. With targets,
+`actor/loss` contains the regression error instead of the negated value, so do not
+compare it across the two losses. `actor/action_shift` logs the RMS movement of the
+sampled actions before the last step. The same learners support both options:
+
+```sh
+newrl train task=G1LocoFlat algo=sac_agree_clip algo.actor_epochs=4 algo.actor_target_step=0.03
 ```
 
 The temperature `alpha` tracks a target entropy of a Gaussian with std

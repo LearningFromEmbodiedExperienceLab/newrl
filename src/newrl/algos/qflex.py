@@ -29,6 +29,7 @@ removes the entropy bonus and the temperature update, as in the reference Qflex.
 import copy
 import math
 from dataclasses import dataclass
+from functools import partial
 from typing import override, ClassVar, Literal, TYPE_CHECKING
 
 import torch
@@ -727,6 +728,7 @@ class Qflex(nn.Module):
         if diagnostics and self.prior is not None and online_count < batch.shape[0]:
             metrics.update(prior_advantages(
                 self, batch[online_count:], result["executed_action"][online_count:],
+                partial(aggregate_critics, aggregation=cfg.policy_q_aggregation),
             ))
         return metrics
 

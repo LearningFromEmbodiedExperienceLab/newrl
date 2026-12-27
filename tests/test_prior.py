@@ -81,16 +81,16 @@ class PriorTests(unittest.TestCase):
 
         norm = SimpleNamespace(normalize=lambda x: x)
         cfg = SimpleNamespace(gamma=.5, policy_obs_keys=("obs",), critic_obs_keys=("obs",),
-                              policy_q_aggregation="mean", target_q_aggregation="min")
+                              target_q_aggregation="min")
         agent = SimpleNamespace(cfg=cfg, prior=prior, replay=prior, actor_target=lambda x: (x*0, x*0),
                                 critic=Critic(), critic_target=Critic(), policy_norm=norm, critic_norm=norm,
                                 reward_groups=("current",), _support=lambda: None, _reward_divisor=lambda: 2.)
-        metrics = prior_advantages(agent, batch, batch["action"]+1)
+        metrics = prior_advantages(agent, batch, batch["action"]+1, lambda values: values.mean(-2))
         self.assertNotIn("prior/online_advantage", metrics)
         self.assertEqual(metrics["prior/action_advantage"], 1.)
         # The first segment ends on the reset discontinuity, the second at the archive boundary.
         expected = torch.tensor([3-.75-.25*4, 6-.5-.5*4, 2-.5-.5*8])
         torch.testing.assert_close(metrics["prior/bootstrapped_advantage"], expected.mean())
         batch["return_complete"][1] = True
-        metrics = prior_advantages(agent, batch, batch["action"]+1)
+        metrics = prior_advantages(agent, batch, batch["action"]+1, lambda values: values.mean(-2))
         self.assertEqual(metrics["prior/online_advantage"], 5.5)

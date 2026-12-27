@@ -169,45 +169,6 @@ def clip_to_median_norm(gradient: torch.Tensor, multiple: float) -> torch.Tensor
     return gradient * torch.where(norm > multiple * median, multiple * median / norm, 1.)
 
 
-class _MedianNormClip(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, value: torch.Tensor, multiple: float) -> torch.Tensor:
-        ctx.multiple = multiple
-        return value.view_as(value)
-
-    @staticmethod
-    def backward(ctx, gradient: torch.Tensor) -> tuple[torch.Tensor, None]:
-        return clip_to_median_norm(gradient, ctx.multiple), None
-
-
-def clip_gradient_to_median(value: torch.Tensor, multiple: float) -> torch.Tensor:
-    """Identity whose backward applies ``clip_to_median_norm``. Unlike a tensor hook, it compiles."""
-    return _MedianNormClip.apply(value, multiple)
-
-
-class _AgreementGate(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, value: torch.Tensor, copies: int) -> torch.Tensor:
-        return value.unsqueeze(0).repeat(copies, *(1,) * value.ndim)
-
-    @staticmethod
-    def backward(ctx, gradients: torch.Tensor) -> tuple[torch.Tensor, None]:
-        copies = len(gradients)
-        units = gradients / gradients.norm(dim=-1, keepdim=True).clamp_min(1e-30)
-        # Mean cosine over distinct pairs: |sum of units|^2 holds every ordered pair plus one per copy.
-        cosine = (units.sum(0).square().sum(-1, keepdim=True) - copies) / (copies * (copies - 1))
-        return gradients.sum(0) * cosine.clamp_min(0), None
-
-
-def gate_gradient_by_agreement(value: torch.Tensor, copies: int) -> torch.Tensor:
-    """Return ``[copies, *value.shape]``, one copy per ensemble member.
-
-    Backward sums the members' gradients and scales each row by their mean pairwise
-    cosine similarity, or drops the row when that is negative.
-    """
-    return _AgreementGate.apply(value, copies)
-
-
 def std_ceiling_penalty(std: torch.Tensor, max_std: float) -> torch.Tensor:
     """Quadratic wall on log std above ``max_std``, summed per sample to ``[batch, 1]``.
 

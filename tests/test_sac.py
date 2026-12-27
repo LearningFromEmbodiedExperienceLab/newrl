@@ -13,7 +13,7 @@ from tensordict import TensorDict
 from newrl.algos.sac import Critic, SAC, SACConfig
 from tests.helpers import assert_capture_matches_eager
 from newrl.algos.common.batch import stack_groups
-from newrl.algos.common.modules import gate_gradient_by_agreement
+from newrl.algos.common.actor_loss import ActionRegressionLoss, PathwiseLoss, gate_by_agreement
 from newrl.algos.common.normalization import RewardNormalization
 from newrl.algos.common.support import ValueSupport
 from newrl.core.mdp import RewardBounds, RewardGroup
@@ -506,7 +506,7 @@ class SACCriticTests(unittest.TestCase):
                                     policy_obs_keys=("obs",), critic_obs_keys=("obs",), batch_size=8,
                                     n_steps=1, action_grad_clip=clip), 1, 1, 2, ("a",), 1)
             # Q is linear in the action with a slope set by the observation.
-            learner.critic.forward = lambda obs, action: (
+            learner.critic.forward = lambda obs, action, per_critic: (
                 (obs * action).sum(-1, keepdim=True)[:, None, :, None].expand(-1, 2, 2, 1))
             obs = torch.ones(8, 1)
             obs[0] = outlier
@@ -527,12 +527,8 @@ class SACCriticTests(unittest.TestCase):
         # Rows: parallel, orthogonal, opposed, 60 degrees apart, and no gradient at all.
         first = torch.tensor([[1., 0.], [1., 0.], [1., 0.], [2., 0.], [0., 0.]])
         second = torch.tensor([[3., 0.], [0., 2.], [-2., 0.], [.5, .75 ** .5], [0., 0.]])
-        action = torch.zeros(5, 2, requires_grad=True)
-        copies = gate_gradient_by_agreement(action, 2)
-        self.assertEqual(copies.shape, (2, 5, 2))
-        (copies * torch.stack((first, second))).sum().backward()
         expected = (first + second) * torch.tensor([1., 0., 0., .5, 0.]).unsqueeze(-1)
-        torch.testing.assert_close(action.grad, expected)
+        torch.testing.assert_close(gate_by_agreement(torch.stack((first, second))), expected)
 
         def update(agreement):
             torch.manual_seed(0)
@@ -549,6 +545,68 @@ class SACCriticTests(unittest.TestCase):
         for invalid in ({"num_critics": 1}, {"policy_q_aggregation": "min"}):
             with self.assertRaisesRegex(ValueError, "critic_agreement"):
                 SACConfig(critic_agreement=True, **invalid)
+
+    def test_regression_starts_with_the_pathwise_gradient(self):
+        torch.manual_seed(0)
+        start, slope = torch.randn(6, 3), torch.randn(6, 3)
+        slope[0] = 0
+        shared = dict(soft_bound=1., max_std=1., entropy_scale=1., num_critics=2, aggregation="min", grad_clip=0., agreement=False)
+        pathwise, regression = PathwiseLoss(**shared), ActionRegressionLoss(**shared, target_step=.1)
+
+        def value(action):
+            return (slope * action).sum(-1, keepdim=True).sin()
+
+        def gradient(term, at, feedback):
+            sample = at.clone().requires_grad_()
+            term(sample, feedback).sum().backward()
+            return sample.grad
+
+        def critic_values(action):
+            # Two critics and two heads. The minimum is taken per head, before summing them to value().
+            total = value(action)
+            return torch.stack((torch.cat((total - 1, 5 + 0 * total), -1), torch.cat((total + 9, 1 + 0 * total), -1)), 1)
+        feedback = pathwise.query_critic(start, critic_values)
+        expected = gradient(lambda action, _: -value(action), start, None)
+        for loss in (pathwise, regression):
+            torch.testing.assert_close(gradient(loss.critic_term, start, feedback), expected)
+        torch.testing.assert_close(pathwise.critic_term(start, feedback), -value(start))
+        # Targets lie at the requested RMS distance, and rows without gradient stay put.
+        rms = feedback.gradient[1:].square().mean().sqrt()
+        target = start + .1 * feedback.gradient / rms
+        torch.testing.assert_close(gradient(regression.critic_term, target, feedback), torch.zeros(6, 3), atol=1e-6, rtol=0)
+        torch.testing.assert_close((target - start)[1:].square().mean().sqrt(), torch.tensor(.1))
+        torch.testing.assert_close(target[0], start[0])
+        # Without any gradient the loss vanishes instead of dividing by zero.
+        slope.zero_()
+        flat = regression.critic_term(start + 1, regression.query_critic(start, critic_values))
+        torch.testing.assert_close(flat, torch.zeros(6, 1))
+
+    def test_actor_epochs_reuse_or_refresh_the_critic(self):
+        def update(**overrides):
+            torch.manual_seed(0)
+            cfg = SACConfig(critic="scalar", actor_hidden=(8,), critic_hidden=(8,), muon=False, batch_size=8,
+                            policy_obs_keys=("obs",), critic_obs_keys=("obs",), n_steps=1, **overrides)
+            learner = SAC(cfg, 1, 1, 2, ("a",), 1)
+            calls, forward = [], learner.critic.forward
+            learner.critic.forward = lambda *args, **kwargs: (calls.append(1), forward(*args, **kwargs))[1]
+            batch = TensorDict({"observation": {"obs": torch.randn(8, 1)}, "policy_noise": torch.randn(8, 2)}, [8])
+            metrics = learner._update_actor_batch(batch)
+            return len(calls), metrics, learner.actor.head.bias.detach().clone(), learner.log_alpha.detach().clone()
+        one, fresh, fixed = update(), update(actor_epochs=4), update(actor_epochs=4, actor_target_step=.03)
+        self.assertEqual((one[0], fresh[0], fixed[0]), (1, 4, 1))
+        self.assertNotIn("actor/action_shift", one[1].keys())
+        for repeated in (fresh, fixed):
+            # The temperature and metrics follow the policy before its first step.
+            torch.testing.assert_close(repeated[3], one[3])
+            for key in ("actor/entropy", "actor/grad_norm", "action"):
+                torch.testing.assert_close(repeated[1][key], one[1][key])
+            self.assertGreater(repeated[1]["actor/action_shift"], 0)
+            self.assertFalse(torch.allclose(repeated[2], one[2]))
+        self.assertFalse(torch.allclose(fresh[2], fixed[2]))
+        for invalid, field in (({"actor_epochs": 0}, "actor_epochs"), ({"actor_target_step": .1}, "actor_target_step"),
+                               ({"actor_epochs": 2, "actor_target_step": -1.}, "actor_target_step")):
+            with self.assertRaisesRegex(ValueError, field):
+                SACConfig(**invalid)
 
     def test_group_targets_and_losses(self):
         for kind in ("scalar", "c51", "classification"):
@@ -861,7 +919,7 @@ class SACEnvironmentTests(unittest.TestCase):
         variants.append((dict(critic="c51", muon=True, n_steps=2,
                               actor_architecture="residual", critic_architecture="residual",
                               entropy_strategy="log_proportional", policy_q_source="target",
-                              action_grad_clip=3., critic_agreement=True),
+                              action_grad_clip=3., critic_agreement=True, actor_epochs=3, actor_target_step=.03),
                          2e-5, 3e-5))
         env = StatefulEnvironment(replace(AS2WLocoFlat(), num_envs=2, graph_capture=False))
         for overrides, metric_tol, parameter_tol in variants:
