@@ -9,7 +9,7 @@ from newrl.collision import MujocoCollisionConfig
 from newrl.core.configs import EnvironmentConfig
 from newrl.core.mdp import History, ObservationGroup, RewardGroup
 from newrl.mdp.actions import JointPosition
-from newrl.mdp.episode_ends import HeightTermination, TiltTermination, Timeout
+from newrl.mdp.episode_ends import HeightTermination, IllegalContact, TiltTermination, Timeout
 from newrl.mdp.observations import BodyAngularVelocity, BodyHeight, BodyLinearVelocity, ContactObservation, ProjectedGravity, previous_action
 from newrl.mdp.observations import JointPosition as JointPositionObservation
 from newrl.mdp.observations import JointVelocity as JointVelocityObservation
@@ -150,14 +150,24 @@ def G1JumpTurn270(*, history: int = 1) -> EnvironmentConfig:
     return _g1_jump_turn('G1JumpTurn270', ManeuverGoal(horizon=193, stable_steps=100, rotation_axis=(0., 0., 1.), rotation=3 * pi / 2), history)
 
 
+def _g1_flip(name: str, axis: tuple[float, float, float], history: int) -> EnvironmentConfig:
+    # As for the jump turns: 93 steps for the flip and two seconds of recovery.
+    goal = ManeuverGoal(horizon=193, stable_steps=100, rotation_axis=axis, rotation=2 * pi, heading_tolerance=.35)
+    cfg = _g1_task(name, goal, history)
+    # Flight only means unloaded feet. Ending on any other ground contact rules out
+    # rolling through the rotation, and also ends falls. The body is upside down
+    # midway, so the tilt limit of the jump turns does not apply.
+    cfg.sensors['body_ground'] = ContactSensorConfig('robot', r'(?!(left|right)_ankle_roll_link$).*')
+    cfg.mdp.terminations['body_contact'] = IllegalContact('body_ground')
+    return cfg
+
+
 def G1FrontFlip(*, history: int = 1) -> EnvironmentConfig:
-    goal = ManeuverGoal(horizon=93, rotation_axis=(0., 1., 0.), rotation=2 * pi)
-    return _g1_task('G1FrontFlip', goal, history)
+    return _g1_flip('G1FrontFlip', (0., 1., 0.), history)
 
 
 def G1RightFlip(*, history: int = 1) -> EnvironmentConfig:
-    goal = ManeuverGoal(horizon=93, rotation_axis=(1., 0., 0.), rotation=2 * pi)
-    return _g1_task('G1RightFlip', goal, history)
+    return _g1_flip('G1RightFlip', (1., 0., 0.), history)
 
 
 def _decomposed(factory, suffix, *, history=1, discount=0.99):

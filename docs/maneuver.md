@@ -19,8 +19,9 @@ upright near the target for the specified number of steps. This is a sparse
 outcome reward and does not penalize falls earlier in the episode. Tasks may
 add their own termination and reward terms when appropriate.
 
-Built-in examples are `AS2Maneuver`, `AS2ForwardJump`, `G1Maneuver`, and
-`G1JumpTurn`. For a flip, construct a fresh configuration with a goal, for example
+Built-in tasks are `AS2Maneuver`, `AS2ForwardJump`, `AS2Backflip`,
+`G1Maneuver`, `G1JumpTurn`, `G1JumpTurn90`, `G1JumpTurn270`, `G1FrontFlip` and
+`G1RightFlip`. For another flip, construct a fresh configuration with a goal, for example
 
 ```python
 from math import tau
@@ -41,9 +42,23 @@ training. Use the stationary prior generator in newrl-mpc. For JumpTurn,
 shoot at the nominal half-turn and retain the commanded angle and the first
 qualified touchdown angle in every checkpoint.
 
+## G1 flips
+
+`G1FrontFlip` turns +360 degrees about the pelvis pitch axis and `G1RightFlip`
++360 degrees about its roll axis. Like the jump turns, an episode has 93 steps
+for the maneuver and 100 steps (two seconds) of recovery. Two rules are specific
+to the flips.
+
+- Ground contact by any body other than the feet ends the episode. Flight only
+  means unloaded feet, so without this rule rolling over the ground or pushing
+  off with the hands would count.
+- `ManeuverGoal.heading_tolerance` (0.35 rad) limits the world yaw on every
+  recovery step. The accumulated rotation is measured about another axis and
+  does not constrain the heading.
+
 ## Decomposed reward presets
 
-Append `Sparse` or `Shaped` to any of the four task names. Both variants keep
+Append `Sparse` or `Shaped` to any built-in task name. Both variants keep
 the original terminal success group (`task`, +10) and add five separate SAC
 value heads. Monitor full success with `task` alone. The following weights are
 initial choices for comparing objectives.
@@ -54,7 +69,7 @@ initial choices for comparing objectives.
 | Height | 1 | Qualified flight and reset-relative peak gain at least 6.5 cm | Peak airborne rise above last support before first landing / minimum height, capped at one |
 | Rotation | 2 | Qualified flight and final signed angle within tolerance | After qualified flight, positive part of one minus absolute angle error divided by the larger of target magnitude and tolerance |
 | Touchdown | 2 | First qualified landing within radius | After landing, one divided by one plus squared distance in landing radii |
-| Recovery | 2 | Ten consecutive supported, upright steps near the goal through the horizon | Current consecutive recovery steps / required steps, capped at one |
+| Recovery | 2 | The goal's `stable_steps` consecutive supported, upright steps near the goal through the horizon | Current consecutive recovery steps / required steps, capped at one |
 
 **Sparse** pays zero on every nonterminal transition. Each passing test pays
 its weight once on the last transition. A full success pays 18. Partial credit

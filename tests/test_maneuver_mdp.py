@@ -41,6 +41,42 @@ class ManeuverTest(unittest.TestCase):
                 reward, _ = ManeuverReward(goal, _index=0)(data, state)
                 torch.testing.assert_close(reward[:, 0], torch.tensor([10., 0.]))
 
+    def test_flip_recovery_requires_the_starting_heading(self):
+        from newrl.tasks.maneuver.configs import G1FrontFlip, G1RightFlip
+
+        for factory in (G1FrontFlip, G1RightFlip):
+            goal = factory().mdp.goal
+            state = ManeuverMDP(goal=goal).initial_state(3, 1, torch.device('cpu'))
+            state['maneuver_landed'][:] = state['maneuver_grounded'][:] = True
+            data = physical([0., 0., 0.], [True] * 3)
+            yaw = torch.tensor([.3, -.3, .4])
+            data['robot', 'body_pose_w'][:, 0, 5] = (yaw / 2).sin()
+            data['robot', 'body_pose_w'][:, 0, 6] = (yaw / 2).cos()
+            state.update(_advance(data, state, 'robot', 0, 'feet_ground', goal))
+            self.assertEqual(state['maneuver_stable_steps'][:, 0].tolist(), [1, 1, 0])
+
+    @unittest.skipUnless(torch.cuda.is_available(), 'requires CUDA')
+    def test_flips_end_on_body_contact_but_not_on_feet_or_inversion(self):
+        from newrl.core.env import StatefulEnvironment
+        from newrl.tasks.maneuver.configs import G1FrontFlip
+
+        cfg = G1FrontFlip()
+        cfg.num_envs = 3
+        cfg.graph_capture = cfg.compile_mdp = False
+        env = StatefulEnvironment(cfg)
+        env.reset()
+        sim, memory = env.snapshot()
+        # World 1 is upside down in the air. World 2 lies on its back.
+        for world, height, half_angle in ((1, 1.5, math.pi / 2), (2, .12, -math.pi / 4)):
+            sim['joint_q'][world, 2] = height
+            sim['joint_q'][world, 3:7] = torch.tensor([0., math.sin(half_angle), 0., math.cos(half_angle)])
+        env.reset_to(sim, memory)
+        ended = torch.zeros(3, dtype=torch.bool, device=env.device)
+        for _ in range(4):
+            out = env.step_(TensorDict({'action': torch.zeros(3, env.action_dim, device=env.device)}, [3]))['next']
+            ended |= out['done'][:, 0]
+        self.assertEqual(ended.tolist(), [False, False, True])
+
     def test_backflip_requires_backward_rotation(self):
         from newrl.tasks.maneuver.configs import AS2Backflip
 

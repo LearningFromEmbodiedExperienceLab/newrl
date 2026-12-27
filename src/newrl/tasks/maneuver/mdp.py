@@ -4,7 +4,7 @@ The objective describes task outcomes. It does not depend on a reference
 trajectory, so demonstrations and online rollouts share the same MDP.
 """
 from dataclasses import dataclass, replace
-from math import isfinite, sqrt
+from math import isfinite, pi, sqrt
 from typing import Self, TYPE_CHECKING, override
 
 import torch
@@ -34,6 +34,9 @@ class ManeuverGoal:
     stable_steps: int = 10
     upright_cosine: float = 0.84
     touchdown_heading: bool = False
+    # Largest world yaw during recovery, in radians. Flips turn about another axis,
+    # so their accumulated rotation does not constrain the heading.
+    heading_tolerance: float | None = None
 
     def __post_init__(self):
         if len(self.displacement) != 2 or len(self.rotation_axis) != 3:
@@ -48,6 +51,8 @@ class ManeuverGoal:
             raise ValueError('Horizon, flight and stability durations must be positive')
         if self.min_height < 0 or self.landing_radius <= 0 or self.rotation_tolerance <= 0:
             raise ValueError('Invalid maneuver tolerances')
+        if self.heading_tolerance is not None and not 0 < self.heading_tolerance <= pi:
+            raise ValueError('Heading tolerance must be in (0, pi]')
         if not -1 <= self.upright_cosine <= 1:
             raise ValueError('Invalid upright threshold')
 
@@ -83,6 +88,10 @@ def _advance(physical: TensorDict, state: TensorDict, entity: str, body_index: i
     upright = 1 - 2 * (q[..., 0:1].square() + q[..., 1:2].square())
     target = torch.cat([torch.full_like(displacement[..., :1], value) for value in goal.displacement], -1)
     stable = landed & contact & (upright >= goal.upright_cosine) & ((displacement-target).norm(dim=-1, keepdim=True) <= goal.landing_radius)
+    if goal.heading_tolerance is not None:
+        x, y, z, w = q.split(1, -1)
+        yaw = torch.atan2(2 * (w * z + x * y), 1 - 2 * (y.square() + z.square()))
+        stable = stable & (yaw.abs() <= goal.heading_tolerance)
     if goal.touchdown_heading:
         # Goal independent so relabeling never changes the recovery counter.
         stable = stable & ((rotation - extra['maneuver_touchdown_rotation']).abs() <= goal.rotation_tolerance)
