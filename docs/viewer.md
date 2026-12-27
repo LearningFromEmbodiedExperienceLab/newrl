@@ -56,8 +56,9 @@ newrl eval checkpoint=run:<run-id>:10000 ema=true video=success:1,fail:2
   rendered from recorded body poses. Success means a positive episode sum of the
   `success_group` reward group, `task` by default.
 - `ema=true` acts with the Polyak-averaged actor, in `play` too.
-- `by=<mdp_state field>` reports results in bins of a value drawn at reset, such
-  as a command, and spreads success and failure clips over it.
+- `by=<mdp_state field,...>` reports results in bins of values drawn at reset,
+  such as commands. Several fields form a grid; a vector field uses its first
+  value. Success and failure clips spread over the first field.
   `fields=<field,...>` averages MDP state fields at the end of the episodes.
 - `iterations=2500,10000` scores several saved iterations of `checkpoint=run:<id>`.
 - `log=true` adds the scores and clips to the run's Trackio entry, under `eval/`

@@ -32,7 +32,8 @@ class EvalConfig(PlaybackConfig):
     iterations: str | int | None = None
     # Reward group whose positive episode sum counts as success.
     success_group: str = "task"
-    # MDP state field drawn at reset, such as a command, to report results by.
+    # MDP state fields drawn at reset, such as commands, to report results by.
+    # Comma separated; several fields form a grid. A vector field uses its first value.
     by: str | None = None
     bins: int = 8
     # MDP state fields to average at the end of the episodes, comma separated.
@@ -93,17 +94,16 @@ def select_worlds(
 
 
 def _binned(values: torch.Tensor, bins: int, success, returns, fields: dict | None = None) -> list[dict]:
-    low, high = float(values.min()), float(values.max())
+    """Report each occupied cell of a grid over the columns of ``values`` [worlds, commands]."""
+    low, high = values.amin(0), values.amax(0)
     width = (high - low) / bins
-    index = ((values - low) / width).long().clamp(0, bins - 1) if width > 0 else torch.zeros_like(values).long()
+    index = torch.where(width > 0, (values - low) / width, 0).long().clamp(0, bins - 1)
     rows = []
-    for i in range(bins if width > 0 else 1):
-        selected = index == i
-        count = int(selected.sum())
-        if not count:
-            continue
-        row = {"low": low + i * width, "high": low + (i + 1) * width if width > 0 else high,
-               "worlds": count, "return": float(returns[selected].mean())}
+    for cell in index.unique(dim=0):
+        selected = (index == cell).all(-1)
+        row = {"low": (low + cell * width).tolist(),
+               "high": torch.where(width > 0, low + (cell + 1) * width, high).tolist(),
+               "worlds": int(selected.sum()), "return": float(returns[selected].mean())}
         if success is not None:
             row["success_rate"] = float(success[selected].float().mean())
         if fields:
@@ -116,7 +116,8 @@ def _binned(values: torch.Tensor, bins: int, success, returns, fields: dict | No
 def rollout(env, policy, cfg: EvalConfig):
     """Run the first episode of every world. Return the report and what rendering needs."""
     names = [name for name in (cfg.fields or "").split(",") if name]
-    for name in (*names, *([cfg.by] if cfg.by else [])):
+    by = [name for name in (cfg.by or "").split(",") if name]
+    for name in (*names, *by):
         if name not in env.mdp.replay_fields:
             raise ValueError(f"Unknown MDP state field {name!r}. Available: {', '.join(env.mdp.replay_fields)}")
     torch.manual_seed(cfg.seed)
@@ -124,7 +125,7 @@ def rollout(env, policy, cfg: EvalConfig):
     n, device = env.num_envs, env.device
     alive = torch.ones(n, dtype=torch.bool, device=device)
     length = torch.zeros(n, dtype=torch.long, device=device)
-    command = env.mdp_state[cfg.by][:, 0].float().clone() if cfg.by else None
+    command = torch.stack([env.mdp_state[name][:, 0].float() for name in by], 1) if by else None
     sums, endings, final = {}, {}, {}
     poses, goals = [], []
 
@@ -181,7 +182,7 @@ def rollout(env, policy, cfg: EvalConfig):
     command = None if command is None else command.cpu()
     if command is not None:
         ends = {name: value.cpu() for name, value in final.items()}
-        report["by"] = {"field": cfg.by, "bins": _binned(command, cfg.bins, success, returns, ends)}
+        report["by"] = {"fields": by, "bins": _binned(command, cfg.bins, success, returns, ends)}
     episodes = dict(poses=poses, goals=goals, length=length.cpu(), returns=returns,
                     success=success, command=command)
     return report, episodes
@@ -190,7 +191,9 @@ def rollout(env, policy, cfg: EvalConfig):
 def record(env, cfg: EvalConfig, episodes: dict, renderer, directory: Path) -> list[dict]:
     """Render the selected worlds, each up to the end of its first episode."""
     success, returns, command = episodes["success"], episodes["returns"], episodes["command"]
-    chosen = select_worlds(video_requests(cfg.video), success, returns, command)
+    by = [name for name in (cfg.by or "").split(",") if name]
+    order = None if command is None else command[:, 0]
+    chosen = select_worlds(video_requests(cfg.video), success, returns, order)
     state = env.model.state()
     videos, seen = [], {}
     for kind, world in chosen:
@@ -210,7 +213,7 @@ def record(env, cfg: EvalConfig, episodes: dict, renderer, directory: Path) -> l
         if success is not None:
             entry["success"] = bool(success[world])
         if command is not None:
-            entry[cfg.by] = float(command[world])
+            entry.update(zip(by, command[world].tolist(), strict=True))
         videos.append(entry)
     return videos
 

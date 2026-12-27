@@ -30,8 +30,14 @@ class EvaluateSelectionTests(unittest.TestCase):
             select_worlds([("fail", 1)], None, torch.zeros(3))
 
     def test_bins_report_success_by_value(self):
-        rows = _binned(torch.tensor([0., .1, .9, 1.]), 2, torch.tensor([True, False, True, True]), torch.zeros(4))
+        rows = _binned(torch.tensor([[0.], [.1], [.9], [1.]]), 2, torch.tensor([True, False, True, True]), torch.zeros(4))
         self.assertEqual([(row["worlds"], row["success_rate"]) for row in rows], [(2, .5), (2, 1.)])
+
+    def test_two_commands_form_a_grid(self):
+        values = torch.tensor([[0., 0.], [0., 1.], [1., 0.], [1., 1.], [.9, .9]])
+        rows = _binned(values, 2, torch.tensor([True, False, True, True, False]), torch.zeros(5))
+        self.assertEqual([(row["low"], row["worlds"], row["success_rate"]) for row in rows],
+                         [([0., 0.], 1, 1.), ([0., .5], 1, 0.), ([.5, 0.], 1, 1.), ([.5, .5], 2, .5)])
 
 
 class EvalConfigTests(unittest.TestCase):
