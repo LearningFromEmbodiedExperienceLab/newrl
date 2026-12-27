@@ -542,11 +542,11 @@ action samples do not average them away. Entropy and bound penalties are not cli
 `algo.critic_agreement=true` multiplies each sample's critic gradient by the cosine
 similarity of the critics' gradients (the mean over pairs), and drops it when they
 oppose each other. It requires `algo.policy_q_aggregation=mean`. It applies before
-the clip. With both options, SAC and FlashSAC avoided the late collapses seen on
-`G1JumpTurn` in 10,000-iteration runs with two seeds each.
+the clip. The presets `sac_agree_clip` and `flash_sac_agree_clip` set both options:
 
 ```sh
-newrl train task=G1JumpTurn algo=sac algo.action_grad_clip=3 algo.critic_agreement=true
+newrl train task=G1LocoFlat algo=sac_agree_clip
+newrl train +exp=newrl-algos:jump_turn_flash_sac_agree_clip
 ```
 
 The temperature `alpha` tracks a target entropy of a Gaussian with std
@@ -834,8 +834,6 @@ A few imagined trajectories can produce action gradients many times larger than
 the rest and dominate the actor update. `algo.action_grad_clip=3` caps each
 sample's action gradient at three times the batch median, separately at every
 imagined step and before the parameter gradients are formed. It is off by default.
-On `G1LAFAN1Tracking` it sped up early learning and left the return after 2,000
-updates unchanged.
 
 `algo.actor_target_step=0.03` replaces the single gradient step on the imagined
 return with regression onto gradient-improved actions, as in PODS and NablaPO.

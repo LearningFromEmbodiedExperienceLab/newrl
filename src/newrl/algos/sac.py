@@ -191,6 +191,7 @@ class SACConfig:
 
 
 cs.store(SACConfig.algo_id, SACConfig(), group="algo")
+cs.store("sac_agree_clip", SACConfig(name="sac_agree_clip", action_grad_clip=3.0, critic_agreement=True), group="algo")
 
 
 class Actor(nn.Module):

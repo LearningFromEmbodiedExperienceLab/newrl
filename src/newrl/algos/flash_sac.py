@@ -142,3 +142,6 @@ class FlashSAC(SAC):
 
 
 cs.store(FlashSACConfig.algo_id, FlashSACConfig(), group="algo")
+cs.store("flash_sac_agree_clip", FlashSACConfig(
+    name="flash_sac_agree_clip", action_grad_clip=3.0, critic_agreement=True,
+), group="algo")
