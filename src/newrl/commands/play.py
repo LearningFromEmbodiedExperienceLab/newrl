@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 import torch
 
 from newrl.algos.rollout import EpisodeStats, learner_reset
-from newrl.commands.playback import PlaybackConfig, build_playback
+from newrl.commands.playback import PlaybackConfig, build_playback, use_ema_actor
 from newrl.projects import load_projects
 from newrl.utils.config import main as config_main
 from newrl.utils.status import StatusBoard, playback_rows, quiet_simulator_logs, viewer_url
@@ -147,6 +147,8 @@ def run_playback(cfg: PlayConfig, monitor=None) -> None:
         ):
             settings = viewer.take_settings() if isinstance(cfg.viewer, BrowserViewerConfig) else None
             refreshed = monitor is not None and monitor.refresh(policy)
+            if refreshed and cfg.ema:
+                use_ema_actor(policy)
             if settings is not None or refreshed:
                 if settings is not None:
                     env.configure_playback(settings)

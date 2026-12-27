@@ -48,6 +48,9 @@ uv run newrl play checkpoint=path/to/policy.pt num_envs=1
 
 # Rewind and branch a stochastic rollout in one world
 uv run newrl play-timeline checkpoint=path/to/policy.pt deterministic=false
+
+# Score a run over 512 worlds and record two failed episodes
+uv run newrl eval checkpoint=run:<run-id> video=fail:2
 ```
 
 Namespaced tasks and algorithms automatically select their installed project

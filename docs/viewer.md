@@ -42,6 +42,33 @@ not use. This is the default for `play-timeline`. Playback without a learner
 can skip all observation groups using this option. Set
 `discard_unused_obs=false` to keep simulator camera images available in Viser.
 
+## Score checkpoints and record videos
+
+`newrl eval` runs one episode in each of many worlds and reports success, return,
+endings and per-term reward sums.
+
+```sh
+newrl eval checkpoint=run:<run-id>:10000 ema=true video=success:1,fail:2
+```
+
+- `video` picks episodes to record: `first`, `success`, `fail`, `best` or `worst`
+  with a count, or `world:<index>`. The clips show the episodes that were scored,
+  rendered from recorded body poses. Success means a positive episode sum of the
+  `success_group` reward group, `task` by default.
+- `ema=true` acts with the Polyak-averaged actor, in `play` too.
+- `by=<mdp_state field>` reports results in bins of a value drawn at reset, such
+  as a command, and spreads success and failure clips over it.
+  `fields=<field,...>` averages MDP state fields at the end of the episodes.
+- `iterations=2500,10000` scores several saved iterations of `checkpoint=run:<id>`.
+- `log=true` adds the scores and clips to the run's Trackio entry, under `eval/`
+  or `eval_ema/`.
+
+Results and videos go to `outputs_train/<task>/evaluations/`, or to `output=`.
+Recording renders through EGL without a display.
+`viewer.distance`, `viewer.azimuth`, `viewer.rise`, `viewer.width` and
+`viewer.camera` set the shot, for `newrl play viewer=mp4` as well. A task with
+goal points draws them as orange dots and, by default, holds the camera still.
+
 ## Custom viewer
 
 The Python viewer backends and presets live in `newrl.visualizations`. The

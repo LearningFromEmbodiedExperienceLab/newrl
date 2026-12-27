@@ -298,6 +298,10 @@ class SAC(nn.Module):
         self._critic_update_unlogged.reset()
         self._actor_update.reset()
 
+    def use_ema_actor(self) -> None:
+        """Act with the Polyak-averaged actor, for playback and evaluation."""
+        self.actor.load_state_dict(self.actor_target.state_dict())
+
     @torch.no_grad()
     def act(self, tensordict: TensorDict, *, deterministic: bool = False) -> TensorDict:
         obs = stack_groups(tensordict["observation"], self.cfg.policy_obs_keys)

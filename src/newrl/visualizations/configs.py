@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import atan2, cos, degrees, radians, sin
 from pathlib import Path
 from socket import socket
 from typing import TYPE_CHECKING
@@ -16,6 +15,7 @@ from newrl.utils.config import cs
 
 if TYPE_CHECKING:
     from .browser import BrowserViewer
+    from .recording import Mp4Renderer
     from newrl.core.env import StatefulEnvironment
     from .timeline import Timeline
 
@@ -89,15 +89,18 @@ class _UsdPlaybackViewer(newton.viewer.ViewerUSD):
 class Mp4ViewerConfig:
     """Render playback straight to an mp4, with no display and no client.
 
-    Needs the ``video`` extra for the encoder, and renders through EGL, so this
+    Renders through EGL, so this
     is the viewer for a script, a batch job or an SSH session when the artifact
     has to be a video rather than a scene file. ``path`` takes ``{task}`` and
     ``fps`` defaults to the control rate, so one encoded frame is one control
     step and the video runs at wall-clock speed.
 
-    The camera follows ``follow`` ("body" or "entity/body"), defaulting to the
+    The camera tracks ``follow`` ("body" or "entity/body"), defaulting to the
     MDP's root body, from ``distance`` away and ``rise`` above it at
-    ``azimuth`` degrees. A fixed camera loses a robot that walks several metres.
+    ``azimuth`` degrees. ``camera="follow"`` moves with that body, ``"fixed"``
+    stays where it frames the start and the goal, and ``"auto"`` is fixed for
+    tasks that declare goal points, which are drawn as orange dots. A fixed
+    camera loses a robot that walks several metres.
     """
 
     path: str = "recordings/{task}.mp4"
@@ -108,6 +111,7 @@ class Mp4ViewerConfig:
     distance: float = 3.5
     rise: float = 1.5
     azimuth: float = 135.0
+    camera: str = "auto"
     quality: int = 7
 
     def __post_init__(self) -> None:
@@ -117,86 +121,23 @@ class Mp4ViewerConfig:
             raise ValueError("viewer.fps must be positive")
         if self.distance <= 0:
             raise ValueError("viewer.distance must be positive")
+        if self.camera not in ("auto", "follow", "fixed"):
+            raise ValueError("viewer.camera must be auto, follow or fixed")
         if not 1 <= self.quality <= 10:
             raise ValueError("viewer.quality must be between 1 and 10")
 
-    def build(self, env: StatefulEnvironment) -> "_Mp4PlaybackViewer":
+    def renderer(self, env: StatefulEnvironment) -> "Mp4Renderer":
+        from .recording import Mp4Renderer
+
+        return Mp4Renderer(self, env, fps=round(1.0 / env.control_dt) if self.fps is None else self.fps)
+
+    def build(self, env: StatefulEnvironment) -> "Mp4Renderer":
+        viewer = self.renderer(env)
+        viewer.live = True
         path = Path(self.path.format(task=env.config.name))
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fps = round(1.0 / env.control_dt) if self.fps is None else self.fps
         print(f"Recording to {path}", flush=True)
-        return _Mp4PlaybackViewer(
-            path, self, fps=fps, follow=_follow_body(env, self.follow)
-        )
-
-
-def _follow_body(env: StatefulEnvironment, follow: str | None) -> int | None:
-    """Model body index in world 0 for the camera to track, if any."""
-    entity, _, body = (follow or "").rpartition("/")
-    if not body:
-        body = getattr(env.mdp, "root_body", None)
-        if body is None:
-            return None
-    robot = env.scene.entities[entity or "robot"]
-    (index,), _ = robot.find_bodies(body)
-    return int(robot.body_indices[0][index])
-
-
-class _Mp4PlaybackViewer(newton.viewer.ViewerGL):
-    """Headless ViewerGL that encodes every finished frame into an mp4."""
-
-    def __init__(
-        self, path: Path, cfg: Mp4ViewerConfig, *, fps: int, follow: int | None
-    ) -> None:
-        import pyglet
-
-        # pyglet picks its display backend when it first opens one, so EGL has
-        # to be requested before the window exists or it looks for an X server.
-        pyglet.options["headless"] = True
-        super().__init__(width=cfg.width, height=cfg.height, headless=True)
-        import imageio
-
-        self._writer = imageio.get_writer(
-            str(path), fps=fps, quality=cfg.quality, macro_block_size=None
-        )
-        self._cfg = cfg
-        self._follow = follow
-        self._target: tuple[float, float, float] | None = None
-
-    def begin_frame(self, time: float, *, jump: bool = False) -> None:
-        super().begin_frame(time)
-
-    def log_state(self, state: newton.State) -> None:
-        super().log_state(state)
-        if self._follow is not None:
-            import warp as wp
-
-            self._target = tuple(
-                float(v) for v in wp.to_torch(state.body_q)[self._follow, :3]
-            )
-
-    def end_frame(self) -> None:
-        if self._target is not None:
-            self._aim(self._target)
-        super().end_frame()
-        self._writer.append_data(self.get_frame().numpy())
-
-    def _aim(self, target: tuple[float, float, float]) -> None:
-        import warp as wp
-
-        cfg = self._cfg
-        angle = radians(cfg.azimuth)
-        offset = (-cfg.distance * cos(angle), -cfg.distance * sin(angle), cfg.rise)
-        position = tuple(t + o for t, o in zip(target, offset))
-        self.set_camera(
-            wp.vec3(*position),
-            pitch=-degrees(atan2(cfg.rise, cfg.distance)),
-            yaw=cfg.azimuth,
-        )
-
-    def close(self) -> None:
-        self._writer.close()
-        super().close()
+        viewer.start(path)
+        return viewer
 
 
 @dataclass(frozen=True)

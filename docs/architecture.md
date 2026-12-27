@@ -57,6 +57,7 @@ successor state. The environment never resets itself; the collector does.
 | Parts shared by learners | `algos/common/` |
 | Run and checkpoint lookup, resuming, code versions | `utils/checkpoints.py`, `utils/resume.py`, `utils/code_version.py` |
 | Playback | `commands/play*.py`, `visualizations/` |
+| Scoring checkpoints and recording episodes | `commands/evaluate.py`, `visualizations/recording.py` |
 | Browser viewer frontend (JavaScript) | `viewer/`, built into `visualizations/browser_assets/` |
 
 `PPO`, `PPOShared`, `PPOSymAug`, `GenPO`, `SAC`, `Qflex` and `SuperMimic` are

@@ -24,6 +24,8 @@ class PlaybackConfig:
     timeout: bool = True
     checkpoint: str | None = None
     deterministic: bool = True
+    # Act with the Polyak-averaged actor, for learners that keep one.
+    ema: bool = False
     algo: LearnerConfig | None = field(default=None, metadata={"preset_group": "algo"})
     discard_unused_obs: bool = False
     randomize_hiking_spawns: bool = False
@@ -32,6 +34,13 @@ class PlaybackConfig:
 
     def __post_init__(self) -> None:
         validate_playback_speed(self.speed)
+
+
+def use_ema_actor(policy) -> None:
+    use = getattr(policy, "use_ema_actor", None)
+    if use is None:
+        raise ValueError("ema=true needs a learner that keeps an averaged actor, such as SAC")
+    use()
 
 
 def build_playback(
@@ -105,6 +114,8 @@ def build_playback(
         if weights is not None:
             policy.load_state_dict(weights)
         policy.eval()
+    if cfg.ema:
+        use_ema_actor(policy)
     return env, policy
 
 

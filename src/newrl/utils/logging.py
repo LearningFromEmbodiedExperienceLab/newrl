@@ -32,6 +32,11 @@ class TrackioConfig:
     group: str | None = None
 
 
+def run_name(cfg: TrackioConfig, run_id: str | None) -> str | None:
+    """The Trackio name of the training run with this local ID."""
+    return f"{run_id}-{cfg.name}" if run_id and cfg.name else cfg.name or run_id
+
+
 class RunLogger:
     """One local Trackio run on the primary worker."""
 
@@ -47,7 +52,7 @@ class RunLogger:
         os.environ.setdefault("HF_HUB_OFFLINE", "1")
         import trackio
 
-        name = f"{run_id}-{cfg.name}" if run_id and cfg.name else cfg.name or run_id
+        name = run_name(cfg, run_id)
         self._run = trackio.init(
             project=cfg.project, name=name, group=cfg.group,
             config=config_for_logging(config),

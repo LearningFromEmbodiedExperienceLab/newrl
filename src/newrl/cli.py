@@ -15,6 +15,7 @@ def build_parser() -> argparse.ArgumentParser:
     for name, description, module, schema in (
         ("train", "Train a policy with the built-in on-policy loop", "train", "TrainConfig"),
         ("play", "Play a policy or inspect a task", "play", "PlayConfig"),
+        ("eval", "Score a checkpoint over many worlds and record chosen episodes", "evaluate", "EvalConfig"),
         ("play-attach", "Watch a training run by directory or run ID", "play_attach", "AttachConfig"),
         ("play-timeline", "Play, rewind, and branch a single world", "play_timeline", "TimelinePlayConfig"),
     ):
