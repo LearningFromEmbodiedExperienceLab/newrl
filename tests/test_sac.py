@@ -84,8 +84,29 @@ class SACCriticTests(unittest.TestCase):
         for expected, actual in zip(learner.parameters(), restored.parameters(), strict=True):
             torch.testing.assert_close(expected, actual)
 
+    def test_swiglu_trunk_matches_the_residual_size_and_trains(self):
+        from newrl.algos.common.modules import build_body
+        for width in (384, 512):
+            sizes = [sum(p.numel() for p in build_body(100, (width, width), kind).parameters())
+                     for kind in ("residual", "swiglu")]
+            self.assertAlmostEqual(sizes[1] / sizes[0], 1, delta=.01)
+        cfg = SACConfig(actor_architecture="swiglu", critic_architecture="swiglu", actor_hidden=(8, 8),
+                        critic_hidden=(8, 8), num_atoms=11)
+        agent = SAC(cfg, 3, 4, 2, ("a", "b"), 2)
+        block = agent.critic.nets[0][0].blocks[0]
+        x = torch.randn(7, 8)
+        gate, value = block.up(block.norm(x)).chunk(2, -1)
+        torch.testing.assert_close(block(x), x + block.down(torch.nn.functional.silu(gate) * value))
+        muon_params = {id(p) for group in agent.critic_optimizer.muon.param_groups for p in group["params"]}
+        self.assertIn(id(block.up.weight), muon_params)
+        self.assertNotIn(id(agent.critic.nets[0][0].input.weight), muon_params)
+        obs, action = torch.randn(7, 4), torch.randn(7, 2)
+        agent.critic(obs, action).square().mean().backward()
+        self.assertTrue(all(p.grad is not None and p.grad.isfinite().all() for p in agent.critic.parameters()))
+
     def test_residual_architecture_and_config(self):
         from newrl.algos.common.modules import ResidualMLP
+        self.assertEqual((SACConfig().actor_architecture, SACConfig().critic_architecture), ("residual", "residual"))
         for kind, muon, norm in (("scalar", False, "rms"), ("c51", True, "rms"), ("classification", False, "layer"),
                                  ("c51", False, "layer"), ("scalar", True, "layer"), ("classification", True, "rms")):
             with self.subTest(critic=kind, muon=muon, norm=norm):
@@ -117,8 +138,9 @@ class SACCriticTests(unittest.TestCase):
                 other = SAC(cfg, 3, 4, 2, ("a", "b"), 2)
                 other.load_training_state_dict(agent.training_state_dict())
                 torch.testing.assert_close(agent.critic(obs, action), other.critic(obs, action))
-        with self.assertRaisesRegex(ValueError, "equal"):
-            SACConfig(actor_architecture="residual", actor_hidden=(8, 16))
+        for architecture in ("residual", "swiglu"):
+            with self.assertRaisesRegex(ValueError, "equal"):
+                SACConfig(actor_architecture=architecture, actor_hidden=(8, 16))
         with self.assertRaisesRegex(ValueError, "architecture"):
             SACConfig(critic_architecture="unknown")
         with self.assertRaisesRegex(ValueError, "norm"):
@@ -921,6 +943,8 @@ class SACEnvironmentTests(unittest.TestCase):
                               actor_architecture="residual", critic_architecture="residual",
                               entropy_strategy="log_proportional", policy_q_source="target",
                               action_grad_clip=3., critic_agreement=True, actor_epochs=3, actor_target_step=.03),
+                         2e-5, 3e-5))
+        variants.append((dict(critic="c51", muon=True, actor_architecture="swiglu", critic_architecture="swiglu"),
                          2e-5, 3e-5))
         env = StatefulEnvironment(replace(AS2WLocoFlat(), num_envs=2, graph_capture=False))
         for overrides, metric_tol, parameter_tol in variants:

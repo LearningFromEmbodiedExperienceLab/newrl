@@ -185,7 +185,7 @@ class QflexConfig:
                 raise ValueError("Unknown Qflex network architecture")
             if not hidden or min(hidden) < 1:
                 raise ValueError("Qflex networks require positive hidden widths")
-            if architecture == "residual" and len(set(hidden)) != 1:
+            if architecture != "mlp" and len(set(hidden)) != 1:
                 raise ValueError("Residual Qflex hidden widths must be equal")
         if self.residual_norm not in RESIDUAL_NORMS:
             raise ValueError("Unknown Qflex residual norm")

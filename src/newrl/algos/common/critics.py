@@ -56,7 +56,7 @@ class Critic(nn.Module, ABC):
         ])
         for net in self.nets:
             net[-1].weight._non_muon = True
-            if cfg.critic_architecture == "residual":
+            if cfg.critic_architecture != "mlp":
                 nn.init.orthogonal_(net[-1].weight)
                 nn.init.zeros_(net[-1].bias)
 

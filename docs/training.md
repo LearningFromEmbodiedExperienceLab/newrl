@@ -605,8 +605,8 @@ newrl train task=AS2WLocoFlat algo=qflex
 Qflex is NewRL's SAC with Q-guided exploration added. The critic, Gaussian
 actor, temperature, target networks, n-step replay, reward and observation
 normalization, value logging, Muon, residual networks, capture options and prior
-data are SAC's, with the same defaults and option names. Gaussian samples `a0`
-are improved toward higher Q:
+data are SAC's, with the same option names and defaults, except that Qflex's
+networks default to `mlp`. Gaussian samples `a0` are improved toward higher Q:
 
 1. Take `algo.ascent_steps` (default 10) gradient-ascent steps on the online
    critic's actor objective, giving `a*`.
@@ -656,17 +656,21 @@ The flow-exploration idea is adapted from LNSGroup/Qflex; see
 [its license](../third_party/Qflex-LICENSE) and the
 [port notes](algorithms/qflex.md) for the differences from the reference.
 
-SAC defaults to plain LayerNorm MLPs. Set `algo.actor_architecture=residual`
-and/or `algo.critic_architecture=residual` for AA's SAC-style networks: an
+SAC's actor and critic default to AA's SAC-style residual networks
+(`algo.actor_architecture=residual`, `algo.critic_architecture=residual`): an
 input projection, pre-norm residual blocks with two SiLU linear layers each,
-and a final norm before the output head. `algo.residual_norm` selects `rms`
-(default, AA's RMSNorm) or `layer` (LayerNorm). The shared `ResidualMLP` and
-`build_body` modules in `algos/common/modules.py` also serve Qflex. `actor_hidden` and `critic_hidden`
-select the block width and count: e.g. `[384,384]` means two blocks of width
-384. Each tuple must contain equal widths when its architecture is residual.
-The default actor/critic widths give AA's 384/512 widths and two blocks.
-Muon and CUDA graph capture work with either architecture. The alternatives
-have different parameter counts; compare their training performance separately.
+and a final norm before the output head. `swiglu` replaces each block with PPO's
+SwiGLU block, `x + down(silu(gate) * value)`, whose inner width is two thirds of
+the trunk's so that both blocks have the same size. `mlp` selects plain LayerNorm
+MLPs, which are smaller and faster to update at equal widths.
+
+`actor_hidden` and `critic_hidden` select the block width and count: the default
+actor `[384,384]` means two blocks of width 384, and the critic uses `[512,512]`.
+Each tuple must contain equal widths unless its architecture is `mlp`.
+`algo.residual_norm` selects `rms` (default, AA's RMSNorm) or `layer` (LayerNorm).
+Muon and CUDA graph capture work with every architecture. The shared `ResidualMLP`
+and `build_body` modules in `algos/common/modules.py` also serve Qflex, which
+defaults to `mlp`.
 
 Collect prior data from a checkpoint and mix it into SAC replay with:
 

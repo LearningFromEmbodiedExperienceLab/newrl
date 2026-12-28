@@ -100,8 +100,8 @@ class SACConfig:
     # Initial distance from an adaptive end to the opposite end, or to zero when both adapt.
     support_initial_span: float = 1.0
     sigma_ratio: float = 0.75
-    actor_architecture: BodyArchitecture = "mlp"
-    critic_architecture: BodyArchitecture = "mlp"
+    actor_architecture: BodyArchitecture = "residual"
+    critic_architecture: BodyArchitecture = "residual"
     residual_norm: ResidualNorm = "rms"
     actor_hidden: tuple[int, ...] = (384, 384)
     critic_hidden: tuple[int, ...] = (512, 512)
@@ -160,7 +160,7 @@ class SACConfig:
                 raise ValueError("Unknown SAC network architecture")
             if not hidden or min(hidden) < 1:
                 raise ValueError("SAC networks require positive hidden widths")
-            if architecture == "residual" and len(set(hidden)) != 1:
+            if architecture != "mlp" and len(set(hidden)) != 1:
                 raise ValueError("Residual SAC hidden widths must be equal")
         if self.residual_norm not in RESIDUAL_NORMS:
             raise ValueError("Unknown SAC residual norm")

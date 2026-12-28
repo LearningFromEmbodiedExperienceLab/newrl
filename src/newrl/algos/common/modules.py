@@ -13,9 +13,9 @@ from typing import override, Literal
 import torch
 import torch.nn as nn
 
-BodyArchitecture = Literal["mlp", "residual"]
+BodyArchitecture = Literal["mlp", "residual", "swiglu"]
 ResidualNorm = Literal["rms", "layer"]
-BODY_ARCHITECTURES = ("mlp", "residual")
+BODY_ARCHITECTURES = ("mlp", "residual", "swiglu")
 RESIDUAL_NORMS = ("rms", "layer")
 
 
@@ -100,8 +100,41 @@ class ResidualBlock(nn.Module):
         return values + self.layers(self.norm(values))
 
 
+class BottleneckBlock(nn.Module):
+    """Pre-norm residual block with an inner width and a linear output, optionally gated.
+
+    ``gated`` is SwiGLU: one packed projection gives the SiLU gate and the value it multiplies.
+    """
+
+    def __init__(self, width: int, inner: int, norm: ResidualNorm | None, *, gated: bool,
+                 activation: type[nn.Module] = nn.SiLU) -> None:
+        super().__init__()
+        self.norm = nn.Identity() if norm is None else _norm(norm, width)
+        self.gated = gated
+        self.up = nn.Linear(width, inner * (2 if gated else 1))
+        self.activation = nn.SiLU() if gated else activation()
+        self.down = nn.Linear(inner, width)
+
+    @override
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.up(self.norm(x))
+        if self.gated:
+            gate, value = h.chunk(2, dim=-1)
+            h = self.activation(gate) * value
+        else:
+            h = self.activation(h)
+        return x + self.down(h)
+
+
+def swiglu_inner(width: int) -> int:
+    """Two thirds of ``width``, rounded up to a multiple of 8: the weight count of a ``ResidualBlock``."""
+    return -(-2 * width // 24) * 8
+
+
 class ResidualMLP(nn.Module):
     """Input projection, ``blocks`` residual blocks of equal width, and a final norm.
+
+    Blocks are ``ResidualBlock``, or SwiGLU ``BottleneckBlock`` of about the same size with ``swiglu``.
 
     Block linears are orthogonally initialized with zero bias, as in AA's SAC
     networks. ``orthogonal_input`` applies the same initialization to the input
@@ -110,13 +143,16 @@ class ResidualMLP(nn.Module):
     """
 
     def __init__(self, input_dim: int, width: int, blocks: int, *,
-                 norm: ResidualNorm = "rms", orthogonal_input: bool = True) -> None:
+                 norm: ResidualNorm = "rms", orthogonal_input: bool = True, swiglu: bool = False) -> None:
         super().__init__()
         if min(input_dim, width, blocks) < 1:
             raise ValueError("Residual MLP sizes must be positive")
         self.input = nn.Linear(input_dim, width)
         self.input.weight._non_muon = True
-        self.blocks = nn.Sequential(*(ResidualBlock(width, norm) for _ in range(blocks)))
+        self.blocks = nn.Sequential(*(
+            BottleneckBlock(width, swiglu_inner(width), norm, gated=True) if swiglu else ResidualBlock(width, norm)
+            for _ in range(blocks)
+        ))
         self.norm = _norm(norm, width)
         for module in self.modules() if orthogonal_input else self.blocks.modules():
             if isinstance(module, nn.Linear):
@@ -132,14 +168,14 @@ def build_body(input_dim: int, hidden: tuple[int, ...], architecture: BodyArchit
                residual_norm: ResidualNorm = "rms", orthogonal_input: bool = True) -> nn.Module:
     """Hidden trunk without a head: a SiLU ``MLP`` or a ``ResidualMLP``.
 
-    For ``residual``, ``hidden`` gives one equal width per block, e.g. ``(384, 384)``
-    is two blocks of width 384. ``orthogonal_input`` applies only to ``residual``.
+    For ``residual`` and ``swiglu``, ``hidden`` gives one equal width per block, e.g.
+    ``(384, 384)`` is two blocks of width 384. ``orthogonal_input`` applies only to them.
     """
-    if architecture == "residual":
+    if architecture in ("residual", "swiglu"):
         if len(set(hidden)) != 1:
             raise ValueError("Residual hidden widths must be equal")
         return ResidualMLP(input_dim, hidden[0], len(hidden), norm=residual_norm,
-                           orthogonal_input=orthogonal_input)
+                           orthogonal_input=orthogonal_input, swiglu=architecture == "swiglu")
     if architecture == "mlp":
         return MLP((input_dim, *hidden), activation=nn.SiLU, first_non_muon=True)
     raise ValueError(f"Unknown body architecture {architecture!r}")
@@ -212,28 +248,6 @@ def _bounded_std_raw(min_std: float, max_std: float) -> float:
     return math.log(unit / (1.0 - unit))
 
 
-class _PPOBlock(nn.Module):
-    """Pre-normalized residual update with a single packed gate/value projection."""
-
-    def __init__(self, width: int, cfg: "PPOBackbone", activation: type[nn.Module]):
-        super().__init__()
-        self.norm = nn.Identity() if cfg.norm is None else _norm(cfg.norm, width)
-        self.gated = cfg.kind == "swiglu"
-        self.up = nn.Linear(width, cfg.inner * (2 if self.gated else 1))
-        self.activation = nn.SiLU() if self.gated else activation()
-        self.down = nn.Linear(cfg.inner, width)
-
-    @override
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.up(self.norm(x))
-        if self.gated:
-            gate, value = h.chunk(2, dim=-1)
-            h = self.activation(gate) * value
-        else:
-            h = self.activation(h)
-        return x + self.down(h)
-
-
 @dataclass
 class PPOBackbone:
     """Equal consecutive widths form residual blocks. Width changes use dense projections."""
@@ -252,7 +266,8 @@ class PPOBackbone:
         layers = []
         for i, width in enumerate(hidden):
             if i and width == input_dim:
-                layers.append(_PPOBlock(width, self, activation))
+                layers.append(BottleneckBlock(width, self.inner, self.norm, gated=self.kind == "swiglu",
+                                              activation=activation))
             else:
                 projection = nn.Linear(input_dim, width)
                 if not i:
