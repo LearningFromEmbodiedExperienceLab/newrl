@@ -438,7 +438,8 @@ class Qflex(nn.Module):
             gamma=cfg.gamma,
         )
         rows = torch.arange(batch.shape[0], device=self.device)
-        last = batch[rows, index]
+        # Index only the successor observations; indexing the whole batch copies fields the update never reads.
+        last = batch.select(("next", "observation"))[rows, index]
         obs = self.critic_norm.normalize(stack_groups(batch["observation"][:, 0], cfg.critic_obs_keys))
         policy_next = self.policy_norm.normalize(stack_groups(last["next", "observation"], cfg.policy_obs_keys))
         critic_next = self.critic_norm.normalize(stack_groups(last["next", "observation"], cfg.critic_obs_keys))
