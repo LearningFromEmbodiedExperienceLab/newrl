@@ -13,7 +13,7 @@ from torch import nn
 from newrl.algos.common.actor_loss import ActorLossOutput, CriticFeedback, build_actor_loss, validate_actor_loss
 from newrl.algos.common.batch import group_width, stack_groups
 from newrl.algos.common.capture import CapturedUpdate
-from newrl.algos.common.critics import build_critic
+from newrl.algos.common.critics import CRITICS, build_critic
 from newrl.algos.common.experience import OffPolicyExperience
 from newrl.algos.common.noise import ColoredNoise, ColoredNoiseConfig
 from newrl.algos.common.modules import (
@@ -80,13 +80,14 @@ class SACConfig:
     # Zero differentiates the critic again at every step. A positive value evaluates it once and regresses the sampled
     # actions onto targets this RMS distance along its gradient, in action units.
     actor_target_step: float = 0.0
-    critic: Literal["scalar", "c51", "classification"] = "c51"
+    critic: Literal["scalar", "c51", "classification", "quantile"] = "c51"
     num_critics: int = 2
     # Ensemble reduction for Bellman targets and for the actor objective.
     target_q_aggregation: CriticAggregation = "min"
     policy_q_aggregation: CriticAggregation = "mean"
     # Critic differentiated by the actor loss: the live critic, or its Polyak-averaged target.
     policy_q_source: Literal["online", "target"] = "online"
+    # Categorical atoms, or predicted quantiles, per head. The quantile loss compares all pairs; use about 32 there.
     num_atoms: int = 101
     # Uniform categorical support per head, in raw reward per step (see RewardUnits.divisor).
     # Task heads anchor finite reward-group bounds; other ends track Bellman targets.
@@ -131,7 +132,7 @@ class SACConfig:
             raise ValueError("SAC sizes and update counts must be positive")
         if self.n_steps > self.buffer_steps:
             raise ValueError("n_steps cannot exceed buffer_steps")
-        if self.critic not in ("scalar", "c51", "classification"):
+        if self.critic not in CRITICS:
             raise ValueError("Unknown SAC critic")
         if self.policy_q_source not in ("online", "target"):
             raise ValueError(f"{self.algo_id} policy_q_source must be online or target")
@@ -217,7 +218,7 @@ class SAC(nn.Module):
             normalize_policy_value=cfg.normalize_policy_value, device=device,
         )
         self.return_norm, self.value_norm = self.units.return_norm, self.units.value_norm
-        self.value_support = None if cfg.critic == "scalar" else ValueSupport(
+        self.value_support = None if cfg.critic in ("scalar", "quantile") else ValueSupport(
             self.units.critic_bounds, cfg.num_atoms, margin=cfg.support_margin, quantile=cfg.support_quantile,
             expand_rate=cfg.support_expand_rate, shrink_rate=cfg.support_shrink_rate,
             initial_span=cfg.support_initial_span,

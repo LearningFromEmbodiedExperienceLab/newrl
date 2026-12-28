@@ -3,6 +3,7 @@
 - ``ScalarCritic`` regresses expected values with a squared error.
 - ``ClassificationCritic`` fits HL-Gauss histograms of scalar targets.
 - ``C51Critic`` fits the projected distribution of the Bellman target.
+- ``QuantileCritic`` fits return quantiles and needs no support.
 
 The first two also ``project`` arbitrary scalar targets, such as multi-step
 traces. C51 has no counterpart because it needs a target distribution.
@@ -25,7 +26,7 @@ from .support import clipped_mass
 class CriticConfig(Protocol):
     """Learner config fields that select and parameterize the critic."""
 
-    critic: Literal["scalar", "c51", "classification"]
+    critic: Literal["scalar", "c51", "classification", "quantile"]
     num_critics: int
     target_q_aggregation: CriticAggregation
     num_atoms: int
@@ -207,7 +208,52 @@ class C51Critic(CategoricalCritic):
         return BellmanTarget(target, self.backup(values, reward, discount), clipped_mass(moved, selected, support))
 
 
-CRITICS = {"scalar": ScalarCritic, "classification": ClassificationCritic, "c51": C51Critic}
+class QuantileCritic(Critic):
+    """Predicts ``num_atoms`` return quantiles at fixed midpoint levels (QR-DQN).
+
+    The loss is the plain quantile regression loss. The usual Huber version adds
+    a threshold in value units, which would tie the critic to the reward scale.
+    Quantiles may cross; the expected value is their mean either way.
+    """
+
+    def __init__(self, cfg: CriticConfig, obs_dim: int, action_dim: int, heads: int) -> None:
+        super().__init__(cfg, obs_dim, action_dim, heads, atoms=cfg.num_atoms)
+        self.register_buffer("levels", (torch.arange(self.atoms) + 0.5) / self.atoms, persistent=False)
+
+    @override
+    def values(self, predictions: torch.Tensor, support: torch.Tensor | None) -> torch.Tensor:
+        return predictions.mean(-1)
+
+    @override
+    def target(
+        self, predictions: torch.Tensor, reward: torch.Tensor, discount: torch.Tensor,
+        support: torch.Tensor | None,
+    ) -> BellmanTarget:
+        values = self.values(predictions, support)
+        if self.target_aggregation == "min":
+            # Back up the quantiles of the critic with the smallest mean.
+            indices = values.argmin(dim=-2)
+            selected = predictions.gather(
+                -3, indices.unsqueeze(-2).unsqueeze(-1).expand(-1, 1, -1, self.atoms)
+            ).squeeze(-3)
+        else:
+            # Pooling every critic's quantiles gives their equal-weight mixture.
+            selected = predictions.transpose(-3, -2).flatten(-2)
+        target = reward.unsqueeze(-1) + discount.unsqueeze(-1) * selected
+        return BellmanTarget(target, self.backup(values, reward, discount), None)
+
+    @override
+    def loss(self, predictions: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        # [batch, critics, heads, predicted quantiles, target samples]
+        error = target[:, None, :, None, :] - predictions.unsqueeze(-1)
+        levels = self.levels.unsqueeze(-1)
+        return torch.maximum(levels * error, (levels - 1) * error).mean(-1).sum((-1, -2, -3))
+
+
+CRITICS = {
+    "scalar": ScalarCritic, "classification": ClassificationCritic, "c51": C51Critic,
+    "quantile": QuantileCritic,
+}
 
 
 def build_critic(cfg: CriticConfig, obs_dim: int, action_dim: int, heads: int) -> Critic:

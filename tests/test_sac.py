@@ -108,7 +108,8 @@ class SACCriticTests(unittest.TestCase):
         from newrl.algos.common.modules import ResidualMLP
         self.assertEqual((SACConfig().actor_architecture, SACConfig().critic_architecture), ("residual", "residual"))
         for kind, muon, norm in (("scalar", False, "rms"), ("c51", True, "rms"), ("classification", False, "layer"),
-                                 ("c51", False, "layer"), ("scalar", True, "layer"), ("classification", True, "rms")):
+                                 ("c51", False, "layer"), ("scalar", True, "layer"), ("classification", True, "rms"),
+                                 ("quantile", True, "rms")):
             with self.subTest(critic=kind, muon=muon, norm=norm):
                 cfg = SACConfig(critic=kind, muon=muon, actor_architecture="residual",
                                 critic_architecture="residual", actor_hidden=(8, 8),
@@ -313,7 +314,7 @@ class SACCriticTests(unittest.TestCase):
         torch.testing.assert_close(metrics["critic/prior_value_mean"], value[3:].mean())
 
     def test_unlogged_critic_update_learns_identically(self):
-        for critic in ("scalar", "c51", "classification"):
+        for critic in ("scalar", "c51", "classification", "quantile"):
             with self.subTest(critic=critic):
                 torch.manual_seed(0)
                 cfg = SACConfig(critic=critic, actor_hidden=(8,), critic_hidden=(8,), num_atoms=11,
@@ -477,14 +478,14 @@ class SACCriticTests(unittest.TestCase):
         self.assertEqual(sample["valid"].flatten().tolist(), [True, True, False])
 
     def test_target_aggregation(self):
-        for kind in ("scalar", "classification", "c51"):
+        for kind in ("scalar", "classification", "c51", "quantile"):
             for aggregation in ("min", "mean"):
                 with self.subTest(kind=kind, aggregation=aggregation):
                     cfg = SACConfig(critic=kind, num_atoms=41, critic_hidden=(16,),
                                     actor_hidden=(16,), target_q_aggregation=aggregation)
                     critic = build_critic(cfg, 3, 2, 2)
                     # Per-head supports with different ranges and spacings.
-                    support = None if kind == "scalar" else torch.stack(
+                    support = None if kind in ("scalar", "quantile") else torch.stack(
                         (torch.linspace(-2, 2, 41), torch.linspace(-3, 1, 41)))
                     predictions = critic(torch.randn(7, 3), torch.randn(7, 2))
                     values = critic.values(predictions, support)
@@ -493,11 +494,29 @@ class SACCriticTests(unittest.TestCase):
                     target, scalar, _ = critic.target(predictions, reward, torch.full((7, 1), 0.5), support)
                     expected = reward + 0.5 * reduced
                     torch.testing.assert_close(scalar, expected)
-                    if kind != "scalar":
+                    if kind == "quantile":
+                        target = target.mean(-1)
+                    elif kind != "scalar":
                         target = (target * support).sum(-1)
                     torch.testing.assert_close(target, expected, atol=0.02 if kind == "classification" else 1e-5, rtol=0)
         with self.assertRaisesRegex(ValueError, "aggregation"):
             SACConfig(policy_q_aggregation="max")
+
+    def test_quantile_loss_recovers_the_target_distribution(self):
+        cfg = SACConfig(critic="quantile", num_atoms=8, num_critics=1, critic_hidden=(16,), actor_hidden=(16,))
+        critic = build_critic(cfg, 3, 2, 1)
+        # Values far outside any default support: 25% at -50 and 75% at 300.
+        target = torch.tensor([-50., 300., 300., 300.]).repeat(8).reshape(1, 1, 32)
+        predictions = torch.zeros(1, 1, 1, 8, requires_grad=True)
+        optimizer = torch.optim.Adam([predictions], lr=1.)
+        for _ in range(1500):
+            optimizer.zero_grad()
+            critic.loss(predictions, target).sum().backward()
+            optimizer.step()
+        expected = torch.tensor([-50.] * 2 + [300.] * 6)
+        torch.testing.assert_close(predictions.detach().flatten(), expected, atol=2., rtol=0)
+        torch.testing.assert_close(critic.values(predictions.detach(), None).flatten(),
+                                   torch.tensor([212.5]), atol=2., rtol=0)
 
     def test_actor_aggregation(self):
         for aggregation in ("min", "mean"):

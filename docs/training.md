@@ -395,8 +395,12 @@ All actor and critic groups and the action layout must support reflection.
 Enable this only when reflection preserves dynamics, reward group totals
 and episode endings.
 
-Select online SAC with `algo=sac`. Set `algo.critic=scalar`, `c51`, or
-`classification` to choose the critic loss. SAC maintains an ensemble with
+Select online SAC with `algo=sac`. Set `algo.critic=scalar`, `c51` (default),
+`classification` or `quantile` to choose the critic loss.
+`quantile` predicts `algo.num_atoms` return quantiles with the plain quantile
+loss and needs no value support; its loss compares all pairs, so use about 32.
+
+SAC maintains an ensemble with
 one value head per reward group, plus a final head for the soft entropy bonus.
 Task heads learn their reward groups only. The entropy head earns no reward and
 accumulates the bootstrapped bonus `-alpha * log pi * entropy_scale`. The actor
