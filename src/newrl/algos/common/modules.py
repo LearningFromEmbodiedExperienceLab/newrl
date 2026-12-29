@@ -286,6 +286,15 @@ class PPOBackbone:
         return model
 
 
+def _backbone_features(backbone: nn.Module, observation: torch.Tensor, bf16: bool) -> torch.Tensor:
+    """Run a trunk, optionally in BF16 on CUDA, and return FP32 features for the output layer."""
+    if not (bf16 and observation.is_cuda):
+        return backbone(observation)
+    # Weight casts must not outlive this call: CUDA graph capture replays them.
+    with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+        return backbone(observation).float()
+
+
 class NormalActor(nn.Module):
     """Diagonal Gaussian policy with a state-independent bounded std."""
 
@@ -299,8 +308,10 @@ class NormalActor(nn.Module):
         backbone: PPOBackbone | None = None,
         min_std: float = 1e-2,
         max_std: float = 1.0,
+        bf16: bool = False,
     ) -> None:
         super().__init__()
+        self.bf16 = bf16
         if action_dim < 1:
             raise ValueError("action_dim must be positive")
         if not 0.0 < min_std < max_std:
@@ -322,7 +333,7 @@ class NormalActor(nn.Module):
         return self.min_std + (self.max_std - self.min_std) * unit
 
     def distribution(self, observation: torch.Tensor) -> torch.distributions.Normal:
-        loc = self.mean(self.backbone(observation))
+        loc = self.mean(_backbone_features(self.backbone, observation, self.bf16))
         # The scale is positive by construction. Tensor validation syncs on CUDA.
         return torch.distributions.Normal(loc, self.scale(), validate_args=False)
 
@@ -343,8 +354,10 @@ class Value(nn.Module):
         activation: type[nn.Module] = nn.Mish,
         *,
         backbone: PPOBackbone | None = None,
+        bf16: bool = False,
     ) -> None:
         super().__init__()
+        self.bf16 = bf16
         self.backbone = (backbone or PPOBackbone()).build(input_dim, hidden, activation)
         self.head = nn.Linear(hidden[-1], 1)
         self.head.weight._non_muon = True
@@ -353,4 +366,4 @@ class Value(nn.Module):
 
     @override
     def forward(self, observation: torch.Tensor) -> torch.Tensor:
-        return self.head(self.backbone(observation))
+        return self.head(_backbone_features(self.backbone, observation, self.bf16))

@@ -380,7 +380,12 @@ Select Gaussian PPO with `algo=ppo` or the GenPO++ flow policy with
 `algo=genpo`. GenPO adapts the actor learning rate toward `algo.desired_kl`
 using augmented KL. Set `algo.capture_update=true` to capture each CUDA PPO
 or PPO SymAug minibatch after warmup. GAE, reward and observation statistics,
-and minibatch shuffle stay on the host.
+and minibatch shuffle stay on the host. For `ppo` and `ppo_symaug`,
+`algo.compile_update=true` (default) compiles the forward pass and loss of each
+CUDA minibatch, and `algo.amp=bf16` (default; `none` for FP32) runs the actor and
+critic trunks in BF16 on CUDA. Their output layers, the loss and the parameters
+stay FP32. Collection uses the same precision as the update, so the PPO ratio
+starts at one up to rounding.
 
 For left–right symmetric tasks, set `algo.symmetry_augmentation=true` with
 SAC, Qflex or the project learners SAC-LQL, SAC-HQL and QF3. The default is
@@ -598,7 +603,7 @@ updates after warmup, `algo.compile_update=true` (default) to compile the
 forward/loss kernels inside each update, and `algo.amp=bf16` (default; set
 `none` for FP32 throughout) for BF16 actor/critic matmuls with FP32 losses and
 C51 targets. Replay sampling and prior diagnostics run outside the captured
-graphs. PPO uses `algo.capture_update` for its minibatches.
+graphs. `ppo` and `ppo_symaug` have the same three switches for their minibatches.
 
 Select Q-guided flow exploration with `algo=qflex`:
 

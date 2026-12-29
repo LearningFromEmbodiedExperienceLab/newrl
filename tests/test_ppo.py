@@ -13,7 +13,7 @@ from newrl.algos.common.normalization import EmpiricalNormalization, ReturnNorma
 from newrl.algos.common.optimizer import MuonAdamW
 from newrl.algos.common.policy_evaluation import generalized_advantage
 from newrl.algos.ppo import PPO, PPOConfig
-from tests.helpers import assert_capture_matches_eager
+from tests.helpers import assert_capture_matches_eager, assert_compiled_loss_matches_eager
 from newrl.algos.rollout import EpisodeStats, collect_rollout
 
 
@@ -443,6 +443,31 @@ class PPOCaptureTests(unittest.TestCase):
                 eager.load_state_dict(captured.state_dict())
                 batch = _update_batch(captured)
                 assert_capture_matches_eager(self, captured, eager, {"_update": batch})
+
+    def test_compiled_loss_matches_eager(self):
+        cfg = PPOConfig(capture_update=False, amp="none", actor_hidden=(16, 16), critic_hidden=(16, 16))
+        dims = dict(policy_dim=8, critic_dim=8, action_dim=4, device="cuda")
+        compiled = PPO(cfg, **dims)
+        eager = PPO(replace(cfg, compile_update=False), **dims)
+        eager.load_state_dict(compiled.state_dict())
+        assert_compiled_loss_matches_eager(compiled, eager, _update_batch(compiled))
+
+    def test_bf16_trunks_keep_fp32_outputs_and_a_unit_first_ratio(self):
+        cfg = PPOConfig(policy_obs_keys=("state",), critic_obs_keys=("state",))
+        policy = PPO(cfg, policy_dim=8, critic_dim=8, action_dim=4, device="cuda")
+        dtypes = []
+        hook = policy.actor.backbone.layers[0].register_forward_hook(lambda _, __, out: dtypes.append(out.dtype))
+        batch = _update_batch(policy, 4096)
+        acted = policy.act(TensorDict({"observation": {"state": torch.randn(4096, 8, device="cuda")}}, [4096]))
+        hook.remove()
+        self.assertEqual(dtypes, [torch.bfloat16])
+        self.assertEqual(acted["action"].dtype, torch.float32)
+        self.assertEqual(policy.critic(batch["critic_observation"]).dtype, torch.float32)
+        for key in ("policy_observation", "action", "action_log_prob"):
+            batch[key] = acted[key]
+        _, metrics = policy._loss_fn(batch)
+        self.assertLess(abs(float(metrics["actor/approx_kl"])), 1e-5)
+        self.assertTrue(all(p.dtype == torch.float32 for p in policy.parameters()))
 
     def test_capture_survives_reward_normalization(self):
         cfg = PPOConfig(

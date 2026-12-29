@@ -59,6 +59,16 @@ def assert_capture_matches_eager(
         case.assertIsNotNone(update.graph)
 
 
+def assert_compiled_loss_matches_eager(compiled, eager, batch):
+    """A PPO learner's compiled minibatch loss gives its eager twin's metrics and gradients."""
+    outputs = []
+    for learner in (compiled, eager):
+        loss, metrics = learner._loss_fn(batch)
+        loss.backward()
+        outputs.append((loss.detach(), metrics, [p.grad for p in learner.parameters()]))
+    torch.testing.assert_close(*outputs, atol=1e-5, rtol=1e-4)
+
+
 def assert_sensor_refresh_cycle(case, env, key, inputs, *, update_every=3):
     """A sensor that refreshes every ``update_every`` steps holds its reading between
     refreshes, keeps unselected worlds across a partial reset, and replays identically.

@@ -80,6 +80,10 @@ class PPOSymAugConfig:
     muon: bool = False
     # Capture each CUDA minibatch after warmup.
     capture_update: bool = True
+    # Compile the forward pass and loss of each CUDA minibatch.
+    compile_update: bool = True
+    # Precision of the actor and critic trunks on CUDA: "bf16" or "none". Output layers stay FP32.
+    amp: str | None = "bf16"
     # Per-step reward discount.
     gamma: float = 0.99
     # Generalized advantage estimation trace decay.
@@ -137,6 +141,10 @@ class PPOSymAugConfig:
             raise ValueError(
                 f"Unknown activation {self.activation!r}; expected one of {tuple(_ACTIVATIONS)}"
             )
+        if self.amp is None:
+            self.amp = "none"
+        if self.amp not in ("none", "bf16"):
+            raise ValueError("amp must be 'none' or 'bf16'")
         clip_bounds(self.clip_eps)
         if not isfinite(self.symmetry_coef) or self.symmetry_coef < 0.0:
             raise ValueError("symmetry_coef must be finite and nonnegative")
@@ -209,9 +217,10 @@ class PPOSymAug(nn.Module):
             backbone=cfg.backbone,
             min_std=cfg.min_std,
             max_std=cfg.max_std,
+            bf16=cfg.amp == "bf16",
         )
         self.critic = Value(critic_dim + self.critic_extero.width, cfg.critic_hidden, activation,
-                            backbone=cfg.backbone)
+                            backbone=cfg.backbone, bf16=cfg.amp == "bf16")
         mirrors = dict(extero_mirrors or {})
         if set(mirrors) != set(policy_extero) | set(critic_extero):
             raise ValueError("PPO SymAug needs a width reflection for every spatial group")
@@ -236,6 +245,9 @@ class PPOSymAug(nn.Module):
             actor=(self.actor, self.policy_extero),
             critic=(self.critic, self.critic_extero),
         )
+        self._loss_fn = self._loss
+        if cfg.compile_update and self.device.type == "cuda":
+            self._loss_fn = torch.compile(self._loss, dynamic=False, options={"triton.cudagraphs": False})
         self._update = CapturedUpdate(
             self._update_batch, self, self.optimizer, capture, label="PPO SymAug minibatch",
         )
@@ -396,7 +408,8 @@ class PPOSymAug(nn.Module):
                     metrics[f"{prefix}/stream_ms"] = stream_ms
         return dict(sorted(metrics.items()))
 
-    def _update_batch(self, batch: TensorDict) -> TensorDict:
+    def _loss(self, batch: TensorDict) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Return the minibatch loss and its detached diagnostics."""
         batch = paired_minibatch(batch, self.critic_observation_mirror, self.action_mirror, self.extero_mirrors)
         spatial = batch.get(EXTERO)
         vector = batch[POLICY_OBSERVATION]
@@ -426,6 +439,22 @@ class PPOSymAug(nn.Module):
             - self.cfg.entropy_coef * entropy
             + self.cfg.symmetry_coef * symmetry_loss
         )
+        detached_ratio = ratio.detach()
+        detached_log_ratio = log_ratio.detach()
+        return loss, {
+            "actor/policy_loss": policy_loss.detach(),
+            "actor/policy_gain": (detached_log_ratio * batch["raw_advantage"]).mean(),
+            "actor/symmetry_loss": symmetry_loss.detach(),
+            "actor/entropy": entropy.detach(),
+            "actor/approx_kl": ((detached_ratio - 1.0) - detached_log_ratio).mean(),
+            "actor/clamp_pos": (detached_ratio > 1.0 + upper).float().mean(),
+            "actor/clamp_neg": (detached_ratio < 1.0 - lower).float().mean(),
+            "critic/value_loss": value_loss.detach(),
+            "critic/value_mean": value.mean().detach(),
+        }
+
+    def _update_batch(self, batch: TensorDict) -> TensorDict:
+        loss, metrics = self._loss_fn(batch)
         self.optimizer.zero_grad(set_to_none=True)
         loss.backward()
         average_gradients(self.parameters())
@@ -437,18 +466,8 @@ class PPOSymAug(nn.Module):
             [*self.critic.parameters(), *self.critic_extero.parameters()], self.cfg.max_grad_norm
         )
         self.optimizer.step()
-        detached_ratio = ratio.detach()
-        detached_log_ratio = log_ratio.detach()
         return TensorDict({
-            "actor/policy_loss": policy_loss.detach(),
-            "actor/policy_gain": (detached_log_ratio * batch["raw_advantage"]).mean(),
-            "actor/symmetry_loss": symmetry_loss.detach(),
-            "actor/entropy": entropy.detach(),
+            **metrics,
             "actor/grad_norm": actor_grad,
-            "actor/approx_kl": ((detached_ratio - 1.0) - detached_log_ratio).mean(),
-            "actor/clamp_pos": (detached_ratio > 1.0 + upper).float().mean(),
-            "actor/clamp_neg": (detached_ratio < 1.0 - lower).float().mean(),
-            "critic/value_loss": value_loss.detach(),
-            "critic/value_mean": value.mean().detach(),
             "critic/grad_norm": critic_grad,
         }, batch_size=[])
