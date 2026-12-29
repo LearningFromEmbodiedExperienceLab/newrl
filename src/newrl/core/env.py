@@ -16,7 +16,9 @@ from newrl.core.mdp import MDP, PaymentGuard
 from newrl.core.scene import Scene
 from newrl.solver_adapters import MujocoSimConfig, SteelSim
 from newrl.collision import BoxCollision, MujocoCollisionConfig
-from newrl.utils.nan_guard import NonFiniteError, check_finite, nonfinite_rows
+from newrl.utils.nan_guard import (
+    NonFiniteError, PendingChecks, any_nonfinite, check_finite, floating_leaves, nonfinite_rows, settle,
+)
 from newrl.utils.profiling import RolloutProfiler, StageProfiler
 from newrl.utils.symmetry import SymmetryTransform
 
@@ -54,6 +56,8 @@ class _EnvironmentCore:
         self.config = config
         self.num_envs = config.num_envs
         self.nan_guard = nan_guard
+        # The collector installs this to defer checks; None checks immediately.
+        self.pending_checks: PendingChecks | None = None
         mdp = mdp if mdp is not None else config.mdp
         self.scene = Scene(config, mdp)
         self.model = self.scene.model
@@ -314,7 +318,7 @@ class _EnvironmentCore:
         )
         result = self._transition(physical_state, next_mdp_state, result)
         if self.nan_guard and world_mask is None:
-            check_finite(result, "environment reset")
+            check_finite(result, "environment reset", pending=self.pending_checks)
         return next_mdp_state, result
 
     def _step(self, sim_inputs: TensorDict, mdp_state: TensorDict) -> tuple[TensorDict, TensorDict]:
@@ -342,7 +346,7 @@ class _EnvironmentCore:
                 f"its command fields are {list(fields)}"
             )
         if self.nan_guard:
-            check_finite(command, "environment command input")
+            check_finite(command, "environment command input", pending=self.pending_checks)
         written = mdp_state.copy()
         for name, value in command.items():
             if value.shape != mdp_state[name].shape:
@@ -391,12 +395,23 @@ class _EnvironmentCore:
     def _check_capacity(self) -> None:
         """Reject a physics step in which the solver dropped constraints for lack of capacity."""
         overflow = self._solver.capacity_overflow()
-        if isinstance(self.collision, BoxCollision):
-            pairs_full = wp.to_torch(self.collision.overflow).any()
-            if overflow is not None and not bool(pairs_full | overflow.any()):
-                return
-            if bool(pairs_full):
-                raise SolverCapacityError("Box BVH candidate buffer full. Raise task.collision.pairs_per_world")
+        pairs = wp.to_torch(self.collision.overflow) if isinstance(self.collision, BoxCollision) else None
+        flags = [value for value in (overflow, pairs) if value is not None]
+        if not flags:
+            return
+        if self.pending_checks is not None:
+            # Later physics steps overwrite the solver's buffers.
+            overflow = None if overflow is None else overflow.clone()
+            pairs = None if pairs is None else pairs.clone()
+        settle(
+            torch.stack([value.any() for value in flags]).any(),
+            lambda: self._report_capacity(overflow, pairs),
+            self.pending_checks,
+        )
+
+    def _report_capacity(self, overflow: torch.Tensor | None, pairs: torch.Tensor | None) -> None:
+        if pairs is not None and bool(pairs.any()):
+            raise SolverCapacityError("Box BVH candidate buffer full. Raise task.collision.pairs_per_world")
         if overflow is None or not bool(overflow.any()):
             return
         if isinstance(self._solver, SteelSim):
@@ -413,19 +428,36 @@ class _EnvironmentCore:
 
     def _check_step(self, action: torch.Tensor, transition: TensorDict) -> None:
         """Reject a non-finite action input or any non-finite step output."""
-        found = nonfinite_rows(TensorDict(
+        leaves = floating_leaves(TensorDict(
             {"action": action, "next": transition}, batch_size=[self.num_envs]
         ))
+        if not leaves:
+            return
+        joints = {
+            name: wp.to_torch(getattr(self.state, name)).view(self.num_envs, -1)
+            for name in ("joint_q", "joint_qd")
+        }
+        if self.pending_checks is not None:
+            joints = {name: value.clone() for name, value in joints.items()}
+        settle(any_nonfinite(leaves), lambda: self._report_step(action, leaves, joints), self.pending_checks)
+
+    def _report_step(
+        self, action: torch.Tensor, leaves: dict[str, torch.Tensor], joints: dict[str, torch.Tensor]
+    ) -> None:
+        found = nonfinite_rows(leaves)
         if not found:
             return
+        worlds = torch.cat([rows for rows in found.values() if rows is not None]).unique()
         if "action" in found:
             note = "The action input was non-finite."
         else:
-            worlds = torch.cat([rows for rows in found.values() if rows is not None]).unique()
             magnitude = action[worlds.to(self.device)].abs().amax(-1).tolist()
             note = "Finite actions; max |action| in listed worlds: " + ", ".join(
                 f"{world}: {value:.3g}" for world, value in zip(worlds.tolist()[:8], magnitude[:8])
             )
+        world = int(worlds[0])
+        for name, value in (("action", action), *joints.items()):
+            note += f"\nWorld {world} {name}: [" + ", ".join(f"{x:.3g}" for x in value[world].tolist()) + "]"
         raise NonFiniteError("environment step", found, note)
 
     def _checkpoint_views(self) -> dict[str, torch.Tensor]:
@@ -544,6 +576,8 @@ class StatefulEnvironment(_EnvironmentCore):
         self._reset_graphs: dict[
             int, tuple[torch.cuda.CUDAGraph, torch.Tensor, TensorDict, TensorDict, TensorDict]
         ] = {}
+        # Control steps the collector may run ahead of its checks. Zero checks each step at once.
+        self.guard_delay = 0
         self._payment_guard = (
             PaymentGuard(self.mdp.rewards, self.num_envs, self.device) if nan_guard and self.mdp.rewards else None
         )
@@ -578,7 +612,7 @@ class StatefulEnvironment(_EnvironmentCore):
         memory.copy_(self.mdp_state)
         graph.replay()
         if self.nan_guard:
-            check_finite(result, "environment reset")
+            check_finite(result, "environment reset", pending=self.pending_checks)
         self.mdp_state = state.clone()
         return result.clone()
 
@@ -649,7 +683,7 @@ class StatefulEnvironment(_EnvironmentCore):
             )
             result = self._transition(physical, self.mdp_state, result)
             if self.nan_guard:
-                check_finite(result, "checkpoint reset")
+                check_finite(result, "checkpoint reset", pending=self.pending_checks)
             return result
 
     @torch.no_grad()
@@ -661,7 +695,7 @@ class StatefulEnvironment(_EnvironmentCore):
             self.mdp_state, result = self._step(step_inputs, self.mdp_state)
             if self._payment_guard is not None:
                 with self._profile_stage("reward_guard"):
-                    self._payment_guard.check(result)
+                    self._payment_guard.check(result, pending=self.pending_checks)
             if "next" in step_inputs:
                 successor = step_inputs["next"].copy()
                 successor.update(result)

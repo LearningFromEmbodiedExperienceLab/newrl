@@ -191,9 +191,12 @@ next/
 
 - Non-finite values fail fast. With the NaN guard enabled (the trainer's
   `nan_guard`, on by default), the environment checks its action input and
-  outputs, the collector checks each policy output before stepping or
-  recording it, and the trainer checks metrics and learner state after each
-  update. Never sanitize, mask, or skip non-finite values to keep training going.
+  outputs, the collector checks each policy output, and the trainer checks
+  metrics and learner state after each update. During training the collector
+  defers its checks through `PendingChecks` and settles them before returning,
+  so no update sees a bad value. Tensors handed to a deferred check must not be
+  overwritten afterwards; clone views of live simulator buffers. Never sanitize,
+  mask, or skip non-finite values to keep training going.
 
 ## Scene, terrain, and task
 

@@ -481,6 +481,21 @@ class PPOCaptureTests(unittest.TestCase):
         self.assertIsNotNone(policy._update.graph)
 
 
+class RecordValuesTests(unittest.TestCase):
+    def test_only_reset_worlds_are_reevaluated(self):
+        from newrl.algos.common.batch import NEXT_VALUE, VALUE, record_values
+
+        transition = TensorDict({
+            "observation": {"x": torch.tensor([[1.], [2.], [3.]])},
+            "mdp_state": {"episode_step": torch.tensor([[4], [0], [7]])},
+            "next": {"observation": {"x": torch.tensor([[5.], [6.], [7.]])}},
+            VALUE: torch.tensor([[-1.], [-1.], [-1.]]),
+        }, [3])
+        record_values(transition, lambda observation: 10 * observation["x"])
+        self.assertEqual(transition[VALUE].tolist(), [[-1.], [20.], [-1.]])
+        self.assertEqual(transition[NEXT_VALUE].tolist(), [[50.], [60.], [70.]])
+
+
 class _RecordingPolicy:
     """Write the same fields PPO would, without knowing about the collector."""
 
@@ -510,6 +525,7 @@ class _ScriptedEnvironment:
         self.num_envs = 2
         self.device = torch.device("cpu")
         self.nan_guard = True
+        self.guard_delay = 0
         self._observation = torch.zeros(self.num_envs, 1)
         self._episode_step = torch.zeros(self.num_envs, 1, dtype=torch.long)
 

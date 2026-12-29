@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING
 import torch
 from tensordict import TensorDict
 
+from newrl.utils.nan_guard import PendingChecks, settle
+
 if TYPE_CHECKING:
     from .groups import RewardGroup
 
@@ -148,7 +150,7 @@ class PaymentGuard:
         self.last_step[ids] = -1
 
     @torch.no_grad()
-    def check(self, successor: TensorDict) -> None:
+    def check(self, successor: TensorDict, *, pending: PendingChecks | None = None) -> None:
         """Check one step output; every world must have advanced by one step."""
         reward = torch.cat([successor["reward", group] for group in self.groups], -1)
         step = successor["mdp_state", "episode_step"]
@@ -162,11 +164,16 @@ class PaymentGuard:
         soon = paid & (self.elapsed < self.min_interval)
         self.elapsed = torch.where(paid, 0, self.elapsed)
         self.last_step = torch.where(successor["done"], -1, step)
-        if not bool((amount | often | soon).any()):
-            return
+        settle(
+            (amount | often | soon).any(),
+            lambda: self._report(reward, step, (("amount", amount), ("payment count", often), ("payment interval", soon))),
+            pending,
+        )
+
+    def _report(self, reward: torch.Tensor, step: torch.Tensor, broken: tuple[tuple[str, torch.Tensor], ...]) -> None:
         lines = ["Rewards broke their declared bounds:"]
         for index, name in enumerate(self.names):
-            for kind, flags in (("amount", amount), ("payment count", often), ("payment interval", soon)):
+            for kind, flags in broken:
                 worlds = flags[:, index].nonzero().flatten()
                 if worlds.numel():
                     world = int(worlds[0])

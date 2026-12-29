@@ -181,18 +181,26 @@ and running `git apply <package>.patch`.
 
 ### NaN guard
 
-Training stops with `NonFiniteError` at the first NaN or infinity. The guard
-is on by default and checks three boundaries: every policy output before it is
-stepped or recorded, every environment reset and step (action input and all
-outputs), and the learner metrics, parameters and buffers after each update.
-The error names the offending fields and worlds; for environment failures it
-also reports the largest action magnitude in those worlds. Values are never
-replaced or masked, so a non-finite value cannot enter replay or a rollout.
+Training stops with `NonFiniteError` when a NaN or infinity appears. The guard
+is on by default and checks three boundaries: every policy output, every
+environment reset and step (action input and all outputs), and the learner
+metrics, parameters and buffers after each update. The error names the
+offending fields and worlds. For environment failures it also reports the
+largest action magnitude in those worlds, and the action and joint state of the
+first one. Values are never replaced or masked.
+
+Checks during collection do not wait for the GPU. Each control step leaves one
+flag that is read when it arrives, at most `nan_guard_delay` steps later
+(default 4), and all of them are read before the learner updates. The error
+states which collection step failed and reports the earliest failed check. A
+bad value may reach the simulator or replay storage in those few steps, but
+never an update. `nan_guard_delay=0` checks every boundary immediately, before
+the value goes further. Playback, evaluation and the stateless API always do.
 Prior replay archives are always rejected if they contain non-finite values.
 The environment step also raises `SolverCapacityError` when the solver dropped
 constraints for lack of capacity (Steel's `articulation_constraint_max`).
-Set `nan_guard=false` to disable the checks. Each guarded boundary costs one
-host synchronization.
+Set `nan_guard=false` to disable the checks. An immediate check costs one host
+synchronization.
 
 A learner may implement `reset(carry)`, which fills its own carry fields on an
 environment reset observation. The trainer calls it once after `env.reset()`,
@@ -204,12 +212,11 @@ Fields a learner does not claim are zeroed for reset worlds instead.
 
 With [captured partial resets](simulation.md#captured-partial-resets), the
 collector passes the device `done` mask directly after recording the true
-successor. With the NaN guard enabled, the collector checks for an empty
-mask asynchronously during the record guard. If the result is ready and
-empty it skips reset. Otherwise it replays the graph without waiting for
-an index count. With the guard disabled, even an empty mask goes through
-the graph. Learner reset hooks should compute fresh carry fields without
-mutating learner state.
+successor. Even an empty mask goes through the graph, because skipping it
+would make the host wait. With `nan_guard_delay=0` the host already waits
+in the record guard, so the collector checks for an empty mask at the same
+time and skips the reset if the result is ready. Learner reset hooks should
+compute fresh carry fields without mutating learner state.
 
 `discard_unused_obs` (on by default) builds the task with only the observation
 groups the learner declares: its actor and critic keys, its spatial keys, and

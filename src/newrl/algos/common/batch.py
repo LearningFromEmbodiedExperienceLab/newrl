@@ -135,8 +135,6 @@ def record_values(transition: TensorDict, evaluate: Callable[[TensorDict], torch
         transition[VALUE] = evaluate(transition["observation"])
     else:
         reset = transition["mdp_state", "episode_step"].squeeze(-1) == 0
-        if reset.any():
-            value = transition[VALUE].clone()
-            value[reset] = evaluate(transition["observation"][reset])
-            transition[VALUE] = value
+        # Evaluate every world: selecting the reset ones would make the host wait for their count.
+        transition[VALUE] = torch.where(reset[:, None], evaluate(transition["observation"]), transition[VALUE])
     transition[NEXT_VALUE] = evaluate(transition["next", "observation"])

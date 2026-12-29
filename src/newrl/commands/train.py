@@ -54,6 +54,9 @@ class TrainConfig:
     memory_profile_warmup: int = 2
     discard_unused_obs: bool = True
     nan_guard: bool = True
+    # Control steps collection may run ahead of these checks. Zero waits for each one, for debugging.
+    # Every check still finishes before the next learner update.
+    nan_guard_delay: int = 4
     status: bool = True
 
     def __post_init__(self) -> None:
@@ -68,6 +71,8 @@ class TrainConfig:
             raise ValueError("episode_log_interval must be a positive integer")
         if type(self.preview_interval) is not int or self.preview_interval < 0:
             raise ValueError("preview_interval must be a nonnegative integer")
+        if type(self.nan_guard_delay) is not int or self.nan_guard_delay < 0:
+            raise ValueError("nan_guard_delay must be a nonnegative integer")
         if self.checkpoint_interval < 0:
             raise ValueError("checkpoint_interval must be non-negative")
         if self.memory_profile_iters < 0 or self.memory_profile_warmup < 0:
@@ -220,6 +225,7 @@ def _train(cfg: TrainConfig) -> None:
     if world_size() > 1 and not local_leader:
         dist.barrier()
     env = StatefulEnvironment(task, nan_guard=cfg.nan_guard)
+    env.guard_delay = cfg.nan_guard_delay
     if primary:
         print(env.describe(), flush=True)
     if world_size() > 1 and local_leader:
