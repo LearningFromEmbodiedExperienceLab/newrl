@@ -357,10 +357,13 @@ PPO and PPO SymAug route vector groups (`algo.policy_obs_keys`,
 `algo.critic_obs_keys`) into one normalized vector, as before. Spatial groups
 listed in the ordered `algo.policy_encoders` and `algo.critic_encoders`
 mappings each get independent per-channel normalization. The default CNN
-branches produce 128 features for `extero` (strides 1, 2) and 64 for
-`depth` (strides 2, 2). Choose the architecture per group, for example
+branches produce 128 features for `extero` and 64 for `depth`, both with
+strides 2, 2. Choose the architecture per group, for example
 `algo.policy_encoders.extero=cnn 'algo.policy_encoders.extero.channels=[8,16]'`
-or `algo.critic_encoders.depth.features=128`. A mapping can also select
+or `algo.critic_encoders.depth.features=128`. The first stride reads
+every cell but keeps a coarser grid, which cuts most of the convolution cost. Set
+`'algo.policy_encoders.extero.strides=[1,2]'` (and the same for the critic) to keep full
+resolution in the first layer. A mapping can also select
 another spatial observation by name, such as `algo.policy_encoders.extero_rgb=cnn`.
 PPO and PPO SymAug remain feedforward. Checkpoints must use the mapping schema.
 Project presets can register in both the `policy_encoder` and `critic_encoder`

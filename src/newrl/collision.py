@@ -15,6 +15,7 @@ import warp as wp
 from .box_bvh import BoxCollision
 from .solver_adapters import SteelSimConfig
 from .terrain_collision import CACHE_SKIN, MAX_CACHED_FACES, HybridTerrainCollision
+from .terrain_grid import TerrainGridCollision
 from .utils.config import cs
 
 if TYPE_CHECKING:
@@ -93,7 +94,36 @@ class BoxBVHCollisionConfig:
         return BoxCollision(scene, deterministic, self.pairs_per_world, _matching(scene))
 
 
-CollisionConfig = NewtonCollisionConfig | MujocoCollisionConfig | NewrlCollisionConfig | BoxBVHCollisionConfig
+@dataclass(frozen=True)
+class TerrainGridCollisionConfig:
+    """Newton contacts with a grid lookup of the triangles in one static terrain mesh.
+
+    The scene merges the tiles of a generated terrain into that mesh.
+    """
+
+    # Edge length, in meters, of the ground squares that index the triangles.
+    cell_size: float = 0.25
+    # Contact buffer, pooled over all worlds.
+    contacts_per_world: int = 192
+
+    def __post_init__(self):
+        if not isfinite(self.cell_size) or self.cell_size <= 0:
+            raise ValueError("cell_size must be finite and positive")
+        if type(self.contacts_per_world) is not int or self.contacts_per_world < 1:
+            raise ValueError("contacts_per_world must be a positive integer")
+
+    def build(self, scene: "Scene", *, deterministic: bool) -> TerrainGridCollision:
+        return TerrainGridCollision(
+            scene, deterministic, self.cell_size, self.contacts_per_world, _matching(scene),
+        )
+
+
+CollisionConfig = (
+    NewtonCollisionConfig | MujocoCollisionConfig | NewrlCollisionConfig | BoxBVHCollisionConfig
+    | TerrainGridCollisionConfig
+)
+
+cs.store("terrain_grid", TerrainGridCollisionConfig, group="collision")
 
 cs.store("box_bvh", BoxBVHCollisionConfig, group="collision")
 

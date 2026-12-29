@@ -42,7 +42,8 @@ class TaskFactoryTests(unittest.TestCase):
                     cs.get("task", name + "(history=0)")
 
     def test_flat_and_rough_defaults(self):
-        from newrl.collision import MujocoCollisionConfig, NewrlCollisionConfig
+        from newrl.collision import MujocoCollisionConfig, NewrlCollisionConfig, TerrainGridCollisionConfig
+        from newrl.solver_adapters import MujocoSimConfig, steel_light
         from newrl.terrains import GeneratedTerrainConfig, PlaneTerrainConfig
         for robot in ("Anymal", "A2", "AS2", "AS2W", "G1", "Spot", "M20S"):
             flat = cs.get("task", robot + "LocoFlat")
@@ -50,7 +51,10 @@ class TaskFactoryTests(unittest.TestCase):
             self.assertIsInstance(flat.terrain, PlaneTerrainConfig)
             self.assertNotIn("extero", flat.mdp.observations)
             self.assertIsInstance(rough.terrain, GeneratedTerrainConfig)
-            self.assertIsInstance(rough.collision, MujocoCollisionConfig)
+            # Quadrupeds with point feet use light Steel with the triangle grid.
+            light = robot in ("Anymal", "A2", "AS2", "Spot")
+            self.assertEqual(rough.solver, steel_light() if light else MujocoSimConfig())
+            self.assertIsInstance(rough.collision, TerrainGridCollisionConfig if light else MujocoCollisionConfig)
             self.assertIn("extero", rough.mdp.observations)
             self.assertIn("terrain_scan", rough.sensors)
             self.assertIsInstance(flat.collision, NewrlCollisionConfig if robot in ("AS2W", "M20S") else MujocoCollisionConfig)

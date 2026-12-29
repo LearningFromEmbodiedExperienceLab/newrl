@@ -79,7 +79,7 @@ for group in ("policy_encoder", "critic_encoder"):
 
 def default_encoders() -> dict[str, EncoderConfig]:
     return {
-        "extero": ConvEncoderConfig((16, 32), 128),
+        "extero": ConvEncoderConfig((16, 32), 128, strides=(2, 2)),
         "depth": ConvEncoderConfig((16, 32), 64, strides=(2, 2)),
     }
 

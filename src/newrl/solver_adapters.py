@@ -300,6 +300,37 @@ class SteelSim:
         }
 
 
+def overlap_collision(collision, solver: newton.solvers.SolverSteel, model: newton.Model) -> None:
+    """Run captured collision passes alongside Steel's unconstrained dynamics.
+
+    Contact rows are the first solver stage to read contacts, so only they wait
+    for the collision stream. Eager steps stay sequential. The hook replaces a
+    private stage of Newton 1.9's Steel solver.
+    """
+    device = model.device
+    if not device.is_cuda:
+        raise ValueError("overlap_collision requires a CUDA device")
+    stream = wp.Stream(device)
+    # The solver rewrites body_q in place, so collision reads a copy.
+    poses = model.state()
+    collide, build_rows = collision.collide, solver._stage4_build_rows
+
+    def overlapped(state: newton.State, contacts: newton.Contacts) -> None:
+        if not device.is_capturing:
+            collide(state, contacts)
+            return
+        wp.copy(poses.body_q, state.body_q)
+        with wp.ScopedStream(stream, sync_enter=True, sync_exit=False):
+            collide(poses, contacts)
+
+    def wait_then_build(*args, **kwargs):
+        if device.is_capturing:
+            wp.get_stream(device).wait_stream(stream)
+        return build_rows(*args, **kwargs)
+
+    collision.collide, solver._stage4_build_rows = overlapped, wait_then_build
+
+
 @dataclass
 class MujocoSimConfig:
     jacobian: str = "sparse"
@@ -370,6 +401,9 @@ class SteelSimConfig:
     # Contacts whose gap [m] exceeds this get a normal row only, without friction rows;
     # None gives every contact friction rows.
     contact_friction_gap_max: float | None = None
+    # Detect contacts on a second CUDA stream while the solver computes the
+    # unconstrained motion. The contacts are the same; only the timing changes.
+    overlap_collision: bool = False
 
     def __post_init__(self) -> None:
         for name in ("iterations", "update_mass_matrix_interval", "articulation_constraint_max"):
@@ -380,6 +414,8 @@ class SteelSimConfig:
                 raise ValueError(f"{name} must be a positive integer")
         if self.friction == "patches" and (self.contact_warmstart or self.update_mass_matrix_interval > 1):
             raise ValueError("Persistent patches cannot use options that reset solver history each control step")
+        if self.overlap_collision and (self.contact_warmstart or self.friction == "patches"):
+            raise ValueError("overlap_collision cannot be combined with contact_warmstart or persistent patches")
         if self.friction not in ("point", "patches"):
             raise ValueError("SteelSimConfig.friction must be 'point' or 'patches'")
         if not math.isfinite(self.contact_speculative_scale) or self.contact_speculative_scale < 0:
@@ -413,7 +449,16 @@ class SteelSimConfig:
         )
 
 
+def steel_light() -> SteelSimConfig:
+    """Fewer sweeps and mass-matrix updates than the defaults, for quadruped training throughput."""
+    return SteelSimConfig(
+        iterations=4, update_mass_matrix_interval=2, articulation_constraint_max=512,
+        contact_gap=0.015, contact_friction_gap_max=0.02, overlap_collision=True,
+    )
+
+
 from .utils.config import cs
 
 cs.store("mujoco", MujocoSimConfig, group="solver")
 cs.store("steel", SteelSimConfig, group="solver")
+cs.store("steel_light", steel_light, group="solver", factory=True)

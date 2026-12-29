@@ -45,6 +45,12 @@ uv run python scripts/evaluate_parkour.py "$CKPT" --seed 511 --trials 16
 Set `CKPT` to a saved checkpoint before evaluation. Use `newrl play
 checkpoint="$CKPT"` and select **Task settings** to inspect a course and level.
 
+The recorded results on this page used the MuJoCo solver and height-map CNN strides 1, 2.
+The Parkour, Diverse and Routes tasks of A2, AS2 and Spot now default to the
+[`steel_light` solver](simulation.md), and the CNN to strides 2, 2. To reproduce the older
+setup add `task.solver=mujoco 'algo.policy_encoders.extero.strides=[1,2]'` and the same
+strides for the critic. The evaluation script uses the solver saved with the checkpoint.
+
 ## AS2 baseline
 
 Train a simulation policy from scratch with a 21 × 15 height map, a validity

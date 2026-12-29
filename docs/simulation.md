@@ -58,6 +58,19 @@ queries Steel for the specific cause on failure.
   and gates friction by the separation of the pair. Check policy quality on
   the target task before adopting these settings.
 
+- `overlap_collision=true` detects contacts on a second CUDA stream while the
+  solver computes the unconstrained motion. The trajectory is unchanged. It
+  cannot be combined with `contact_warmstart` or persistent patches.
+
+`task.solver=steel_light` is a preset for legged locomotion throughput: 4 iterations,
+a mass matrix every second substep, 512 constraint rows, `contact_gap=0.015`,
+`contact_friction_gap_max=0.02` and overlapped collision. It needs a collision
+backend other than `mujoco`. It is the default for the rough-terrain, Parkour, Diverse and
+Routes tasks of ANYmal, A2, AS2 and Spot where they exist. Other tasks default to MuJoCo.
+Steel's cost grows quickly with joints and contacts, so the preset does not suit humanoids.
+Use `task.solver=mujoco task.collision=mujoco` to train a quadruped task in MuJoCo, or
+`task.solver=mujoco` alone to keep the task's collision backend.
+
 MuJoCo Warp prints a device warning for every world that reaches the solver or
 linesearch iteration cap. With low caps nearly every world does so each
 substep, and the prints dominate the step time, so `MujocoSimConfig` disables
@@ -715,7 +728,7 @@ Generated terrains default to outer walls. Use `task.terrain.border=apron`
 for a flat border and `task.terrain.border.width=5.0` to set its width.
 `task.terrain.border=wall` selects walls explicitly.
 
-Flat legged and generated rough-terrain tasks default to MuJoCo collision. Hiking and rounded-wheel plane tasks use the NewRL collider.
+Flat legged tasks and the rough tasks of G1 and wheeled robots default to MuJoCo collision. The quadruped rough tasks use `terrain_grid`. Hiking and rounded-wheel plane tasks use the NewRL collider.
 Set `task.collision=newton` for Newton's detector, `task.collision=mujoco`
 for MuJoCo Warp's built-in detector, or `task.collision=newrl` to use the
 custom detector on supported mesh pairs and rounded wheels against infinite planes. The custom mode delegates heightfields,
@@ -726,7 +739,7 @@ wheels converted to meshes) and `task.collision.max_cached_faces` and
 `task.collision.cache_skin` (newrl, the per-query terrain face cache). In
 Python, pass `collision=NewrlCollisionConfig(...)` and so on.
 
-Parkour Routes and Perceptive default to `task.collision=box_bvh`.
+All A2, AS2 and Spot parkour tasks, and AS2W Routes and Perceptive, default to `task.collision=box_bvh`.
 One BVH indexes the shared static terrain boxes across all worlds. Newton
 filters local pairs and computes contacts for the MuJoCo or Steel solver.
 Separate box IDs preserve ground, wall and ceiling contact classification.
@@ -735,6 +748,16 @@ collision group and no pair exclusions. Body variants are unsupported.
 The candidate buffer holds `task.collision.pairs_per_world` (default 256)
 times the world count. A step raises if any substep exceeds this pooled
 capacity. This limit is separate from the solver's constraint budget.
+
+`task.collision=terrain_grid` is for terrain that is a single static triangle mesh.
+It stores the triangles above each `cell_size` square of ground once, and looks
+them up there instead of walking Newton's BVH. Newton still generates the contacts,
+for either solver. The scene merges the tiles of a generated terrain into one mesh.
+Merging replaces boxes and heightfields with their triangles, so contacts can
+differ slightly at seams. The contact buffer holds
+`task.collision.contacts_per_world` (default 192) times the world count, and a
+step raises if a substep exceeds it. Robots or objects with colliding meshes are
+rejected.
 
 ### Contact material (solref, solimp, ke/kd)
 

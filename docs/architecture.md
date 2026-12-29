@@ -52,7 +52,7 @@ successor state. The environment never resets itself; the collector does.
 | Velocity commands, pose noise, spawns | `tasks/locomotion/mdp.py` (`VelocityMDP`) |
 | Robots, terrains, sensors | `assets/robots/`, `terrains/`, `sensors/` |
 | Solver backends (MuJoCo Warp, Steel) | `solver_adapters.py`, `steel.py` |
-| Collision backends | `collision.py`, `terrain_collision.py`, `box_bvh.py` |
+| Collision backends | `collision.py`, `terrain_collision.py`, `terrain_grid.py`, `box_bvh.py` |
 | Learners | `algos/<name>.py`, `algos/supermimic/` |
 | Parts shared by learners | `algos/common/` |
 | Run and checkpoint lookup, resuming, code versions | `utils/checkpoints.py`, `utils/resume.py`, `utils/code_version.py` |
@@ -142,7 +142,7 @@ Good starting points:
 | On-policy learners | `test_ppo`, `test_ppo_shared`, `test_genpo` |
 | SuperMimic | `test_supermimic`, `test_supermimic_learning`, `test_tracking_environment` |
 | Config, checkpoints, resuming | `test_config`, `test_checkpoints`, `test_resume` |
-| Collision and terrain | `test_terrain_collision`, `test_terrain_generation`, `test_box_bvh` |
+| Collision and terrain | `test_terrain_collision`, `test_terrain_generation`, `test_terrain_grid`, `test_box_bvh` |
 
 ## Reading further
 

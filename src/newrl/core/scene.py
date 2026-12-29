@@ -18,7 +18,8 @@ from newrl.core.robots import scalar_joints
 from newrl.sensors import FrameCamera, HeightMap, ContactSensor
 from newrl.core.sensors import Sensor
 from newrl.core.terrain import TERRAIN_CONTACT_DAMPING, TERRAIN_CONTACT_STIFFNESS, Terrain, TerrainConfig
-from newrl.terrains import PlaneTerrainConfig, static_terrain_warp_mesh, warp_mesh
+from newrl.collision import TerrainGridCollisionConfig
+from newrl.terrains import GeneratedTerrainConfig, PlaneTerrainConfig, static_terrain_warp_mesh, warp_mesh
 from newrl.core.mechanisms import Mechanism, apply_mechanisms
 from newrl.utils.math import quat_mul, quat_rotate
 from newrl.utils.symmetry import SymmetryTransform
@@ -338,7 +339,11 @@ class Scene:
         terrain_start = builder.shape_count
         self.terrain = Terrain()
         if isinstance(terrain, TerrainConfig):
-            built = terrain.build(builder)
+            # The triangle grid indexes one mesh, so collide with the generated tiles' merged mesh.
+            merge = isinstance(config.collision, TerrainGridCollisionConfig) and isinstance(terrain, GeneratedTerrainConfig)
+            built = terrain.build(newton.ModelBuilder() if merge else builder)
+            if merge:
+                builder.add_shape_mesh(body=-1, mesh=built.mesh, label="ground_mesh")
             if isinstance(built, Terrain):
                 self.terrain = built
             else:

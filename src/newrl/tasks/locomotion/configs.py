@@ -16,7 +16,9 @@ from newrl.assets.robots import (
     newton_anymal_c,
 )
 from newrl.assets.robots.g1 import g1_action_clamps, g1_action_scales
-from newrl.collision import BoxBVHCollisionConfig, MujocoCollisionConfig, NewrlCollisionConfig
+from newrl.collision import (
+    BoxBVHCollisionConfig, MujocoCollisionConfig, NewrlCollisionConfig, TerrainGridCollisionConfig,
+)
 from newrl.core.configs import EnvironmentConfig
 from newrl.core.mdp import (
     ActionConfig,
@@ -84,7 +86,7 @@ from newrl.sensors import (
     PerspectiveHeightMapConfig,
     SpatialRTCameraConfig,
 )
-from newrl.solver_adapters import MujocoSimConfig
+from newrl.solver_adapters import MujocoSimConfig, steel_light
 from newrl.tasks.cameras import mount_cameras
 from newrl.tasks.locomotion.arm import (
     ArmCommandObservation,
@@ -134,7 +136,7 @@ def _locomotion_task(
     name: str, robot: Callable[[], RobotConfig], *, actions: dict[str, ActionConfig],
     base: str, feet: str, calves: str | None, history: int,
     contact_observation: bool, foot_slip_weight: float | None,
-    rough: bool = False,
+    rough: bool = False, light_steel: bool = False,
     mdp_type: type[LocomotionMDP] = VelocityMDP,
 ) -> EnvironmentConfig:
     if type(history) is not int or history < 1:
@@ -212,7 +214,10 @@ def _locomotion_task(
         )
     return EnvironmentConfig(
         name=name, num_envs=4096, robots={"robot": robot},
-        solver=MujocoSimConfig(), collision=MujocoCollisionConfig(),
+        # The light Steel setup is for quadrupeds with point feet. Its cost grows quickly with
+        # joints and contacts, so humanoids stay on MuJoCo; wheels are untested.
+        solver=steel_light() if light_steel else MujocoSimConfig(),
+        collision=TerrainGridCollisionConfig() if light_steel else MujocoCollisionConfig(),
         terrain=rough_hard() if rough else PlaneTerrainConfig(),
         reset_graph=True,
         mdp=mdp, sensors=sensors,
@@ -231,7 +236,7 @@ def AnymalLocoRough(*, history: int = 1, contact_observation: bool = False, foot
     return _locomotion_task(
         "AnymalLocoRough", newton_anymal_c, actions={"position": JointPosition(scale=0.5)},
         base="base", feet=r"(LF|LH|RF|RH)_FOOT", calves=r"(LF|LH|RF|RH)_SHANK",
-        rough=True, history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight,
+        rough=True, light_steel=True, history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight,
     )
 
 
@@ -280,7 +285,7 @@ def SpotLocoRough(*, history: int = 1, contact_observation: bool = False, foot_s
         "SpotLocoRough", assetx_spot,
         actions={"position": JointPosition(scale=0.5, alpha=0.9)},
         base="base_link", feet=".*_foot", calves=r"(fl|fr|hl|hr)_lleg",
-        rough=True, history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight,
+        rough=True, light_steel=True, history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight,
     )
     _spot_terms(task)
     return task
@@ -490,11 +495,18 @@ def _parkour_robot(robot: Callable[[], RobotConfig]) -> dict:
     )
 
 
+def _box_collision(task: EnvironmentConfig) -> None:
+    """Look up boxes in the shared tree when Newton detects the contacts."""
+    if not isinstance(task.collision, MujocoCollisionConfig):
+        task.collision = BoxBVHCollisionConfig()
+
+
 def _configure_parkour(
     task: EnvironmentConfig, *,
     stall_weight: float = 0.8, foot_positions: bool = False,
 ) -> None:
     task.terrain = ParkourTerrainConfig()
+    _box_collision(task)
     _parkour_terms(task, timeout=450, foot_positions=foot_positions)
     task.mdp.rewards["tracking"] = RewardGroup({
         "course": CourseTracking(BodyLinearVelocity("robot", "base_link"), stall_weight=stall_weight),
@@ -509,7 +521,7 @@ def A2LocoParkour(
 ) -> EnvironmentConfig:
     task = _locomotion_task(
         "A2LocoParkour", **_parkour_robot(assetx_a2), history=history,
-        mdp_type=ParkourMDP,
+        light_steel=True, mdp_type=ParkourMDP,
     )
     _configure_parkour(task, stall_weight=stall_weight, foot_positions=foot_positions)
     return task
@@ -520,7 +532,7 @@ def AS2LocoParkour(
 ) -> EnvironmentConfig:
     task = _locomotion_task(
         "AS2LocoParkour", **_parkour_robot(assetx_as2), history=history,
-        mdp_type=ParkourMDP,
+        light_steel=True, mdp_type=ParkourMDP,
     )
     _configure_parkour(task, stall_weight=stall_weight, foot_positions=foot_positions)
     return task
@@ -531,7 +543,7 @@ def SpotLocoParkour(
 ) -> EnvironmentConfig:
     task = _locomotion_task(
         "SpotLocoParkour", **_parkour_robot(assetx_spot), history=history,
-        mdp_type=ParkourMDP,
+        light_steel=True, mdp_type=ParkourMDP,
     )
     _configure_parkour(task, stall_weight=stall_weight, foot_positions=foot_positions)
     return task
@@ -553,6 +565,7 @@ def _configure_parkour_diverse(
     stall_weight: float = 0.8, overspeed_cap: float = 0.1, foot_positions: bool = False,
 ) -> None:
     task.terrain = ParkourTerrainConfig(length=8.0, width=3.0)
+    _box_collision(task)
     _parkour_terms(task, timeout=750, foot_positions=foot_positions)
     task.mdp.observations["command"] = ObservationGroup({"direction": CourseCommand()})
     task.mdp.rewards["tracking"] = RewardGroup({"direction": DirectionTracking(stall_weight, overspeed_cap)})
@@ -563,7 +576,7 @@ def A2LocoParkourDiverse(
 ) -> EnvironmentConfig:
     task = _locomotion_task(
         "A2LocoParkourDiverse", **_parkour_robot(assetx_a2), history=history,
-        mdp_type=DirectionParkourMDP,
+        light_steel=True, mdp_type=DirectionParkourMDP,
     )
     _configure_parkour_diverse(
         task,
@@ -577,7 +590,7 @@ def AS2LocoParkourDiverse(
 ) -> EnvironmentConfig:
     task = _locomotion_task(
         "AS2LocoParkourDiverse", **_parkour_robot(assetx_as2), history=history,
-        mdp_type=DirectionParkourMDP,
+        light_steel=True, mdp_type=DirectionParkourMDP,
     )
     _configure_parkour_diverse(
         task,
@@ -591,7 +604,7 @@ def SpotLocoParkourDiverse(
 ) -> EnvironmentConfig:
     task = _locomotion_task(
         "SpotLocoParkourDiverse", **_parkour_robot(assetx_spot), history=history,
-        mdp_type=DirectionParkourMDP,
+        light_steel=True, mdp_type=DirectionParkourMDP,
     )
     _configure_parkour_diverse(
         task,
@@ -634,7 +647,7 @@ def A2LocoParkourRoutes(
 ) -> EnvironmentConfig:
     task = _locomotion_task(
         "A2LocoParkourRoutes", **_parkour_robot(assetx_a2), history=history,
-        mdp_type=DirectionParkourMDP,
+        light_steel=True, mdp_type=DirectionParkourMDP,
     )
     _configure_parkour_routes(
         task,
@@ -648,7 +661,7 @@ def AS2LocoParkourRoutes(
 ) -> EnvironmentConfig:
     task = _locomotion_task(
         "AS2LocoParkourRoutes", **_parkour_robot(assetx_as2), history=history,
-        mdp_type=DirectionParkourMDP,
+        light_steel=True, mdp_type=DirectionParkourMDP,
     )
     _configure_parkour_routes(
         task,
@@ -662,7 +675,7 @@ def SpotLocoParkourRoutes(
 ) -> EnvironmentConfig:
     task = _locomotion_task(
         "SpotLocoParkourRoutes", **_parkour_robot(assetx_spot), history=history,
-        mdp_type=DirectionParkourMDP,
+        light_steel=True, mdp_type=DirectionParkourMDP,
     )
     _configure_parkour_routes(
         task,
@@ -873,7 +886,7 @@ def A2LocoRough(*, history: int = 1, contact_observation: bool = False, foot_sli
     return _locomotion_task(
         "A2LocoRough", assetx_a2, actions={"position": JointPosition(scale=0.4)},
         base="base_link", feet=".*_foot", calves=r"(FL|FR|RL|RR)_calf",
-        rough=True, history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight,
+        rough=True, light_steel=True, history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight,
     )
 
 
@@ -889,7 +902,7 @@ def AS2LocoRough(*, history: int = 1, contact_observation: bool = False, foot_sl
     return _locomotion_task(
         "AS2LocoRough", assetx_as2, actions={"position": JointPosition(scale=0.4)},
         base="base_link", feet=".*_foot", calves=r"(FL|FR|RL|RR)_calf",
-        rough=True, history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight,
+        rough=True, light_steel=True, history=history, contact_observation=contact_observation, foot_slip_weight=foot_slip_weight,
     )
 
 

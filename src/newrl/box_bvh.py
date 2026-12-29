@@ -85,6 +85,8 @@ class BoxBroadPhase(BroadPhaseExplicit):
 
 
 class BoxCollision(newton.CollisionPipeline):
+    capacity_message = "Box BVH candidate buffer full. Raise task.collision.pairs_per_world"
+
     def __init__(self, scene, deterministic, pairs_per_world, contact_matching):
         model = scene.model
         broad = BoxBroadPhase(model, scene.terrain_shapes)

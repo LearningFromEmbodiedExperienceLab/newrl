@@ -14,8 +14,8 @@ from tensordict import TensorDict
 from newrl.core.configs import EnvironmentConfig
 from newrl.core.mdp import MDP, PaymentGuard
 from newrl.core.scene import Scene
-from newrl.solver_adapters import MujocoSimConfig, SteelSim
-from newrl.collision import BoxCollision, MujocoCollisionConfig
+from newrl.solver_adapters import MujocoSimConfig, SteelSim, overlap_collision
+from newrl.collision import MujocoCollisionConfig
 from newrl.utils.nan_guard import (
     NonFiniteError, PendingChecks, any_nonfinite, check_finite, floating_leaves, nonfinite_rows, settle,
 )
@@ -96,6 +96,8 @@ class _EnvironmentCore:
         self.observables = self._solver.observables
         self.state = self.model.state()
         self.state_next = self.model.state()
+        if getattr(config.solver, "overlap_collision", False):
+            overlap_collision(self.collision, self.sim, self.model)
         self._physics_graphs = {}
         self._physics_warmed_up = False
         self.control = self.model.control()
@@ -156,8 +158,9 @@ class _EnvironmentCore:
         *,
         profile: bool = False,
     ) -> tuple[newton.State, newton.State]:
-        if isinstance(self.collision, BoxCollision):
-            self.collision.overflow.zero_()
+        overflow = getattr(self.collision, "overflow", None)
+        if overflow is not None:
+            overflow.zero_()
         self._solver.begin_step(state)
         for sensor in self.scene.contact_sensors.values():
             sensor.begin_step()
@@ -395,7 +398,8 @@ class _EnvironmentCore:
     def _check_capacity(self) -> None:
         """Reject a physics step in which the solver dropped constraints for lack of capacity."""
         overflow = self._solver.capacity_overflow()
-        pairs = wp.to_torch(self.collision.overflow) if isinstance(self.collision, BoxCollision) else None
+        pairs = getattr(self.collision, "overflow", None)
+        pairs = None if pairs is None else wp.to_torch(pairs)
         flags = [value for value in (overflow, pairs) if value is not None]
         if not flags:
             return
@@ -411,7 +415,7 @@ class _EnvironmentCore:
 
     def _report_capacity(self, overflow: torch.Tensor | None, pairs: torch.Tensor | None) -> None:
         if pairs is not None and bool(pairs.any()):
-            raise SolverCapacityError("Box BVH candidate buffer full. Raise task.collision.pairs_per_world")
+            raise SolverCapacityError(self.collision.capacity_message)
         if overflow is None or not bool(overflow.any()):
             return
         if isinstance(self._solver, SteelSim):
