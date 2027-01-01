@@ -46,6 +46,7 @@ def use_ema_actor(policy) -> None:
 def build_playback(
     cfg: PlaybackConfig, *, default_worlds: int, num_envs: int | None = None,
     task_visualizations: bool = False, snapshot: dict | None = None,
+    physical_fields: tuple[tuple[str, str], ...] = (),
 ):
     task = cfg.task
     algo = cfg.algo
@@ -103,6 +104,12 @@ def build_playback(
         )
         task = replace(task, output_physical_fields=tuple(dict.fromkeys(
             (*task.output_physical_fields, *contact_fields)
+        )))
+
+    if physical_fields:
+        # The scene allocates sensor state for the outputs it is built with.
+        task = replace(task, output_physical_fields=tuple(dict.fromkeys(
+            (*task.output_physical_fields, *physical_fields)
         )))
 
     if not cfg.timeout:

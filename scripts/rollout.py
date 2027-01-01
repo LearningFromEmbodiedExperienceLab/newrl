@@ -1,6 +1,6 @@
 """Collect policy transitions into a NewRL prior archive."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -17,6 +17,8 @@ class RolloutConfig(PlaybackConfig):
     output: str = "prior.pt"
     steps: int = 1000
     num_envs: int = 4
+    # Extra successor fields, as "entity/field", for relabeling the archive into another task.
+    physical_fields: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.steps < 1 or self.num_envs < 1:
@@ -25,7 +27,8 @@ class RolloutConfig(PlaybackConfig):
 
 @config_main(RolloutConfig)
 def rollout(cfg: RolloutConfig) -> None:
-    env, policy = build_playback(cfg, default_worlds=cfg.num_envs, num_envs=cfg.num_envs)
+    extra = tuple(tuple(name.split("/")) for name in cfg.physical_fields)
+    env, policy = build_playback(cfg, default_worlds=cfg.num_envs, num_envs=cfg.num_envs, physical_fields=extra)
     if policy is None or cfg.checkpoint is None:
         raise ValueError("Prior collection requires a trained policy checkpoint")
 
