@@ -75,6 +75,9 @@ def replay_segment(
         sims.append(sim[worlds].clone().update({name: value.clone() for name, value in added.items()}))
         recorded.append(state[worlds])
     data = source.storage[:length][:, worlds].clone()
+    for step, state in enumerate(recorded):
+        if not torch.equal(state['episode_step'], data['mdp_state', 'episode_step'][step]):
+            raise ValueError(f'Checkpoint {step} was not taken before its step; collect the source again')
 
     env.restore(sims[0].to(device), env.mdp_state)
     physical = env.scene.read(env.state, env.observables)

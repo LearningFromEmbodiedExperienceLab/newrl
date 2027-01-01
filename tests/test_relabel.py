@@ -24,7 +24,9 @@ class RelabelTests(unittest.TestCase):
         for _ in range(8):
             sim, state = env.snapshot()
             checkpoints.append((sim.cpu(), state.select(*env.mdp.replay_fields).cpu()))
-            row = env.step_(TensorDict({'action': action, 'observation': observation}, [2], device=env.device))
+            decision = TensorDict({'action': action, 'observation': observation,
+                                   'mdp_state': state.select('episode_step')}, [2], device=env.device)
+            row = env.step_(decision)
             observation = row['next', 'observation']
             row['next', 'physical_state'] = env.scene.read(env.state, env.observables)
             rows.append(row.clone().cpu())
@@ -49,3 +51,9 @@ class RelabelTests(unittest.TestCase):
         joined = join_segments([replay_segment(self.env, self.source, start, length) for length in (8, 3)])
         self.assertEqual((joined.filled, joined.num_envs, len(joined.checkpoint_rows)), (11, 2, 11))
         torch.testing.assert_close(joined.storage['action'][8:], self.source.storage['action'][:3])
+
+    def test_checkpoints_taken_after_their_step_are_rejected(self):
+        checkpoints = self.source.checkpoint_rows
+        self.source.checkpoint_rows = checkpoints[1:] + checkpoints[-1:]
+        with self.assertRaisesRegex(ValueError, 'before its step'):
+            replay_segment(self.env, self.source, lambda physical, state: state)
