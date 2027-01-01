@@ -41,6 +41,8 @@ def rollout(cfg: RolloutConfig) -> None:
             memory = env.mdp_state
             if "command" in decision:
                 memory = env._write_command(decision["command"], memory)
+            # A prior reset restores the state the row's action was chosen in.
+            sim, checkpoint_memory = env.snapshot()
             successor = env.step_(decision)["next"]
             row = rollout_row(carry, decision, successor, mdp_state=memory)
             if replay is None:
@@ -48,7 +50,6 @@ def rollout(cfg: RolloutConfig) -> None:
                     cfg.steps, env.num_envs, "cpu", compact=compact_observations(env)
                 )
                 replay.build(row)
-            sim, checkpoint_memory = env.snapshot()
             replay.add_checkpoint(sim, checkpoint_memory)
             replay.add(row)
             # Carry the learner's successor fields too, and zero those it does not reset.
