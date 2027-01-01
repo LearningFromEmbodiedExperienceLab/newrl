@@ -53,8 +53,8 @@ successor state. The environment never resets itself; the collector does.
 | Reusable observations, rewards, actions, endings, metrics | `mdp/` |
 | Task presets, task MDPs and task-specific terms | `tasks/<family>/` |
 | Velocity commands, pose noise, spawns | `tasks/locomotion/mdp.py` (`VelocityMDP`) |
-| [Consecutive jumps](jump-stream.md), touchdown handoff and whole-chain evaluation | `tasks/maneuver/stream.py` (`JumpStreamMDP`), `commands/evaluate.py` calls `MDP.episode_success` before resetting worlds |
-| Fixed-slot jump commands and boundary reset sampling | `tasks/maneuver/rhythm.py` (`RhythmMDP`, `TwoFootRhythmMDP` for two-foot landings, `JumpChainMDP` for random lengths with graded payments), `scripts/jump_rhythm_prior.py`. The task's optional `prior_reset_rows` chooses paired simulation/MDP checkpoints, never offline transition samples. |
+| [Consecutive jumps](jump-chain.md): touchdown handoff, graded payments, whole-chain evaluation | `tasks/maneuver/chain.py` (`JumpChainMDP`), `scripts/jump_chain_prior.py`; `commands/evaluate.py` calls `MDP.episode_success` before resetting worlds. The task's optional `prior_reset_rows` picks which checkpoints online resets start from. |
+| Replaying a recorded archive under another task to relabel it | `algos/common/relabel.py` |
 | Robots, terrains, sensors | `assets/robots/`, `terrains/`, `sensors/` |
 | Solver backends (MuJoCo Warp, Steel) | `solver_adapters.py`, `steel.py` |
 | Collision backends | `collision.py`, `terrain_collision.py`, `terrain_grid.py`, `box_bvh.py` |

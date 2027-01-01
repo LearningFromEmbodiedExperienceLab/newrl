@@ -43,21 +43,6 @@ Update it when you move a module or change the training or step path.
 
 ## Research projects
 
-### Off-policy prior safeguards
-
-- Prior resets are essential for RLPD experiments that rely on checkpointed demonstrations. Do not disable `prior_reset_probability` to work around an incompatible archive. Rebuild the prior checkpoints with the current simulator and sensor schema instead.
-- If a training run shows no meaningful learning for a sustained period, terminate it and diagnose the task or reward path. Do not wait for the full schedule by default.
-
-### Visual task validation
-
-When the model is a smart coding model (Astra, Opus or Sonnet, not Terra or
-Haiku), visually examine at least one successful and one failed rollout of
-every newly implemented task before trusting its numerical results. Inspect
-the actual behavior, not only the metrics, and record any behavioral mismatch
-before drawing conclusions. After the task's behavior has been established,
-subsequent experiments may rely on numerical evaluation unless the task or
-policy changes materially.
-
 - Keep project dependencies and package sources in the project repository.
   Resolve them in that project's environment and keep `uv.lock` out of
   version control so machines can use different package indexes.
@@ -66,6 +51,21 @@ policy changes materially.
   namespace, such as `task=foo_project:AnymalLocoFlat`.
 - Projects own custom training and playback scripts. Use NewRL's built-in
   commands when they fit the experiment.
+
+## Off-policy prior safeguards
+
+- Prior resets are essential for RLPD experiments that rely on checkpointed demonstrations. Do not disable `prior_reset_probability` to work around an incompatible archive. Rebuild the prior checkpoints with the current simulator and sensor schema instead.
+- If a training run shows no meaningful learning for a sustained period, terminate it and diagnose the task or reward path. Do not wait for the full schedule by default.
+
+## Visual task validation
+
+When the model is a smart coding model (Astra, Opus or Sonnet, not Terra or
+Haiku), visually examine at least one successful and one failed rollout of
+every newly implemented task before trusting its numerical results. Inspect
+the actual behavior, not only the metrics, and record any behavioral mismatch
+before drawing conclusions. After the task's behavior has been established,
+subsequent experiments may rely on numerical evaluation unless the task or
+policy changes materially.
 
 ## Robot assets and factories
 
