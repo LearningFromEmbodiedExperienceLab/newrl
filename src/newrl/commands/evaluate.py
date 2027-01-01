@@ -307,6 +307,18 @@ def evaluate(cfg: EvalConfig) -> None:
                 run = _trackio_run(checkpoint, path)
                 _log(run, report)
                 run.finish()
+            from newrl.monitor.store import RunStore, utc_now
+            store = RunStore(path.parent)
+            if store.read_run() is not None:
+                prefix = "eval_ema" if actor == "ema" else "eval"
+                store.append_metrics({
+                    "time": utc_now(),
+                    "iteration": checkpoint["iteration"],
+                    "env_frames": checkpoint["env_frames"],
+                    f"{prefix}/return": report["return"],
+                    f"{prefix}/length": report["length"],
+                    **({f"{prefix}/success_rate": report["success_rate"]} if report["success_rate"] is not None else {}),
+                })
     finally:
         if renderer is not None:
             renderer.close()

@@ -18,7 +18,7 @@ each iteration
   learner.collect(env, carry)          algos/rollout.py: collect_rollout
     learner.act → env.step_ → learner.record → reset finished worlds
   learner.train_op()                   the algorithm's own file
-  metrics → Trackio, checkpoint every checkpoint_interval
+  metrics → monitor run files and Trackio, checkpoint every checkpoint_interval
 ```
 
 Off-policy learners collect through `OffPolicyExperience` in
@@ -62,6 +62,7 @@ successor state. The environment never resets itself; the collector does.
 | Parts shared by learners | `algos/common/` |
 | Run and checkpoint lookup, resuming, code versions | `utils/checkpoints.py`, `utils/resume.py`, `utils/code_version.py` |
 | Playback | `commands/play*.py`, `visualizations/` |
+| Experiment monitor and dashboard | `monitor/` |
 | Scoring checkpoints and recording episodes | `commands/evaluate.py`, `visualizations/recording.py` |
 | Browser viewer frontend (JavaScript) | `viewer/`, built into `visualizations/browser_assets/` |
 
@@ -132,6 +133,8 @@ and rewards see the executed one.
   with the commit and uncommitted changes. Refer to them as
   `checkpoint=run:<run id>[:<iteration>]`.
 - `outputs_train/<task>/profiles/`: GPU memory charts.
+- Monitor run files in the checkpoint directory: `run.json`, `metrics.jsonl`,
+  `heartbeat.json`, `notes.json`. See [training](training.md#monitor).
 - Trackio: metrics. See [training](training.md#trackio).
 
 ## Tests

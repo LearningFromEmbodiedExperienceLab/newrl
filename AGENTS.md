@@ -8,6 +8,39 @@ PPO and GenPO++.
 Start with the [code map](docs/architecture.md) to find which file owns what.
 Update it when you move a module or change the training or step path.
 
+## Experiment monitor
+
+Training writes `run.json`, `metrics.jsonl`, `heartbeat.json` and `notes.json`
+beside the checkpoints. Use this local monitor to inspect runs. Trackio still
+logs by default; set `logger.trackio=false` to write only the monitor files.
+`logger.enabled=false` disables both. Label a run with `logger.campaign`,
+`logger.group`, `logger.tags` and `logger.name`.
+
+Start the dashboard on the training host with `uv run newrl monitor serve`.
+It binds `127.0.0.1:8765`. If that dashboard is already running, `serve`
+reports the URL and restarts it. Over SSH, tunnel that one port. **Watch** is
+proxied at `/watch/<run_id>/`.
+
+Query and annotate runs without the UI:
+
+```sh
+uv run newrl monitor list --json
+uv run newrl monitor show abcd1234
+uv run newrl monitor metrics abcd1234 --keys learning/return,eval_ema/success_rate
+uv run newrl monitor storage
+uv run newrl monitor tag abcd1234 seed-3 c51
+uv run newrl monitor note abcd1234 "stopped after 0% eval" --author agent
+uv run newrl monitor campaign jump-v3 --title "Two-foot rhythm" --conclusion "0% at 10k"
+uv run newrl monitor delete abcd1234 --yes
+```
+
+The dashboard reads files that already exist. Evaluation scores and videos
+appear on a run only after `newrl eval` writes
+`outputs_train/<task>/evaluations/<run>/`. Notes, tags and campaigns are
+written only when they are saved in the UI or with `monitor note`, `tag` or
+`campaign`. Do not delete a live or stalled run; stop training first.
+See [training](docs/training.md#monitor) for the dashboard controls.
+
 ## Compatibility
 
 - Do not keep compatibility or legacy code. Update callers and stored formats

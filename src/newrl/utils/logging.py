@@ -1,8 +1,11 @@
-"""Optional Trackio logging for a training run."""
+"""Optional Trackio logging and local monitor files for a training run."""
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
+import warnings
 
+from newrl.monitor.store import RunStore, utc_now
 from newrl.utils.config import config_for_logging
 
 
@@ -27,9 +30,12 @@ _PERFORMANCE_METRICS = {
 @dataclass
 class TrackioConfig:
     enabled: bool = True
+    trackio: bool = True
     project: str = "newrl"
     name: str | None = None
     group: str | None = None
+    campaign: str | None = None
+    tags: tuple[str, ...] = ()
 
 
 def run_name(cfg: TrackioConfig, run_id: str | None) -> str | None:
@@ -38,12 +44,37 @@ def run_name(cfg: TrackioConfig, run_id: str | None) -> str | None:
 
 
 class RunLogger:
-    """One local Trackio run on the primary worker."""
+    """One local monitor run, and optionally a Trackio run, on the primary worker."""
 
-    def __init__(self, cfg: TrackioConfig, config: object, *, run_id: str | None = None) -> None:
+    def __init__(
+        self, cfg: TrackioConfig, config: object, *, run_id: str | None = None, directory: Path | None = None,
+    ) -> None:
         self._run = None
         self.project = cfg.project
+        self._store = None if directory is None or not cfg.enabled else RunStore(directory)
+        self._warned = False
         if not cfg.enabled:
+            return
+        name = run_name(cfg, run_id)
+        logged = config_for_logging(config)
+        if self._store is not None:
+            self._guard(lambda: self._store.create({
+                "run_id": run_id,
+                "name": name,
+                "group": cfg.group,
+                "campaign": cfg.campaign or cfg.group,
+                "tags": list(cfg.tags),
+                "task": logged.get("task") if isinstance(logged, dict) else None,
+                "algo": logged.get("algo") if isinstance(logged, dict) else None,
+                "seed": logged.get("seed") if isinstance(logged, dict) else None,
+                "parent_run": logged.get("parent_run") if isinstance(logged, dict) else None,
+                "code": logged.get("code") if isinstance(logged, dict) else None,
+                "config": logged,
+                "started_at": utc_now(),
+            }))
+            self.heartbeat(pid=os.getpid(), status="running")
+        if not cfg.trackio:
+            self._name = name
             return
         # Trackio looks up the Hugging Face username even for local runs. Where
         # the site is unreachable, that blocks startup until the connection
@@ -52,23 +83,32 @@ class RunLogger:
         os.environ.setdefault("HF_HUB_OFFLINE", "1")
         import trackio
 
-        name = run_name(cfg, run_id)
         self._run = trackio.init(
             project=cfg.project, name=name, group=cfg.group,
-            config=config_for_logging(config),
+            config=logged,
             auto_log_gpu=False, auto_log_cpu=False, capture_console=False,
         )
 
+    def _guard(self, action) -> None:
+        try:
+            action()
+        except Exception as error:
+            if not self._warned:
+                warnings.warn(f"Monitor write failed: {error}", RuntimeWarning, stacklevel=2)
+                self._warned = True
+
     @property
     def name(self) -> str | None:
-        return None if self._run is None else self._run.name
+        if self._run is not None:
+            return self._run.name
+        return getattr(self, "_name", None)
 
     @property
     def path(self) -> str | None:
-        return None if self._run is None else f"{self.project}/{self.name}"
+        return None if self.name is None else f"{self.project}/{self.name}"
 
     def log(self, metrics: dict[str, float], *, iteration: int) -> None:
-        if self._run is None:
+        if self._run is None and self._store is None:
             return
 
         env_frames = metrics["env_frames"]
@@ -98,9 +138,19 @@ class RunLogger:
 
         # A single update can produce multiple episode windows at different
         # frame offsets. Keep each event distinct with Trackio's automatic step.
-        self._run.log(row)
+        if self._run is not None:
+            self._run.log(row)
+        if self._store is not None:
+            self._guard(lambda: self._store.append_metrics({**row, "time": utc_now()}))
 
-    def finish(self) -> None:
+    def heartbeat(self, **fields: object) -> None:
+        if self._store is not None:
+            self._guard(lambda: self._store.write_heartbeat(fields))
+
+    def finish(self, status: str = "finished") -> None:
+        if self._store is not None:
+            self._guard(lambda: self._store.finish(status))
+            self._store = None
         if self._run is not None:
             self._run.finish()
             self._run = None

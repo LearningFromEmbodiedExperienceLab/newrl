@@ -25,6 +25,11 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("target", metavar="TARGET")
         command.add_argument("overrides", nargs=argparse.REMAINDER, metavar="key=value")
         command.set_defaults(config_command=f"newrl.commands.{module}", config_schema=schema)
+    monitor = commands.add_parser("monitor", help="Serve or query the local experiment monitor")
+    monitor.add_argument(
+        "monitor_args", nargs=argparse.REMAINDER,
+        help="serve, list, show, metrics, storage, tag, note, campaign, assign, delete",
+    )
     history = commands.add_parser("history", help="List recently run newrl commands")
     history.add_argument("-n", "--limit", type=int, default=20, help="Number of commands to show (default 20)")
     scene = commands.add_parser("scene", help="Manage versioned procedural interiors")
@@ -87,6 +92,9 @@ def main(argv: list[str] | None = None) -> None:
             import_module(args.config_command).main(args.overrides)
         except ConfigError as error:
             parser.error(str(error))
+    elif args.command == "monitor":
+        from newrl.monitor.cli import main as monitor_main
+        monitor_main(args.monitor_args)
     elif args.command == "history":
         if args.limit < 1:
             parser.error("--limit must be positive")

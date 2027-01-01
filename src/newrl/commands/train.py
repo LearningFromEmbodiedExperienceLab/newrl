@@ -87,6 +87,7 @@ def _task_output_dir(task: str) -> Path:
 
 def _make_logger(
     cfg: TrainConfig, *, run_id: str | None = None, provenance: dict[str, object] | None = None,
+    directory: Path | None = None,
 ) -> RunLogger:
     if not cfg.logger.enabled:
         return RunLogger(cfg.logger, cfg)
@@ -122,7 +123,7 @@ def _make_logger(
         total_num_envs=cfg.task.num_envs * world_size(),
         **(provenance or {}),
     )
-    return RunLogger(logger_cfg, run_config, run_id=run_id)
+    return RunLogger(logger_cfg, run_config, run_id=run_id, directory=directory)
 
 
 def _save_checkpoint(
@@ -195,9 +196,10 @@ def _train(cfg: TrainConfig) -> None:
         cfg = replace(cfg, task=prepare_task(cfg.task))
     if cfg.rollout_profile_interval is None:
         cfg = replace(cfg, rollout_profile_interval=500 if cfg.task.graph_capture else 0)
+    run_dir = _task_output_dir(cfg.task.name) / "checkpoints" / run_name
     checkpoint_dir = (
-        _task_output_dir(cfg.task.name) / "checkpoints" / run_name
-        if cfg.checkpoint_interval or cfg.preview_interval
+        run_dir
+        if cfg.checkpoint_interval or cfg.preview_interval or cfg.logger.enabled
         else None
     )
     torch.manual_seed(cfg.seed)
@@ -245,7 +247,7 @@ def _train(cfg: TrainConfig) -> None:
     if cfg.compile_policy:
         policy.act = torch.compile(policy.act, fullgraph=True)
     carry = learner_reset(policy, env.reset())
-    logger = _make_logger(cfg, run_id=run_id, provenance=provenance) if primary else None
+    logger = _make_logger(cfg, run_id=run_id, provenance=provenance, directory=checkpoint_dir) if primary else None
     if logger is not None and logger.name is not None:
         title = f"{logger.name}-ETA:"
         setproctitle(f"{title}--:--:--")
@@ -358,6 +360,10 @@ def _train(cfg: TrainConfig) -> None:
             hours, remainder = divmod(remaining, 3600)
             minutes, seconds = divmod(remainder, 60)
             eta = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+            if logger is not None:
+                logger.heartbeat(
+                    iteration=completed, env_frames=frames, eta=eta, pid=os.getpid(),
+                )
             setproctitle(f"{title}{eta}")
             size = board.size if board is not None else None
             if board is not None and (size is None or training_end >= next_refresh or completed == cfg.iterations):
@@ -406,6 +412,16 @@ def _train(cfg: TrainConfig) -> None:
                     print(message, flush=True)
                 else:
                     board.event(message)
+    except (KeyboardInterrupt, SystemExit):
+        if logger is not None:
+            logger.finish("stopped")
+            logger = None
+        raise
+    except Exception:
+        if logger is not None:
+            logger.finish("crashed")
+            logger = None
+        raise
     finally:
         if active is not None:
             active.unlink(missing_ok=True)

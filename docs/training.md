@@ -24,10 +24,53 @@ saves print above it. Set `status=false` to restore the full one-line metric
 log and Warp's per-kernel load messages. The same switch applies to `newrl play`
 and `newrl play-timeline`.
 
+### Monitor
+
+Training writes local run files beside the checkpoints:
+`run.json`, `metrics.jsonl`, `heartbeat.json` and `notes.json`. Start the
+dashboard on the training host with `uv run newrl monitor serve`. It binds
+`127.0.0.1:8765` by default. If that dashboard is already running, `serve`
+reports the URL and restarts it so the new process picks up code changes. The fleet table shows live, stalled, finished and
+untracked runs, with a progress bar from the current iteration and the
+configured iteration count. Opening the dashboard shows a progress bar while
+the fleet loads each run and its disk usage. Select runs to plot metrics in sections grouped by
+name prefix, pin a chart to keep it at the top, and use hover highlight.
+Each chart has its own axis limits and linear or log scale, with readable
+ticks and grid lines. `env_frames` and `iteration` can share one chart when
+the selected runs use the same frames per iteration. Selecting `wall_time`
+clears those two axes. `wall_time` is elapsed process time from the first
+logged metric. Opening Plots shows a progress bar while configs, series, and
+charts load. Plots also compares the selected runs' configs and
+defaults to showing only the keys that differ. **Accessibility** sets chart font size, line width,
+contrast, colorblind-safe colors, and the grid. **Watch** starts `newrl play-attach` and opens the viewer
+through the dashboard at `/watch/<run_id>/`, so one SSH tunnel to port 8765 is
+enough. The fleet shows disk used by each run, including its evaluations, and
+the header shows the total run storage and free space. Select runs with the
+row checkboxes, **Select all**, or **Deselect all**. **Delete selected**
+removes the selected finished, stopped, crashed, or untracked runs after
+confirmation. Live runs cannot be deleted.
+
+Agents can query and annotate runs without the UI:
+
+```sh
+uv run newrl monitor list --json
+uv run newrl monitor storage
+uv run newrl monitor show abcd1234
+uv run newrl monitor delete abcd1234 --yes
+uv run newrl monitor tag abcd1234 seed-3 c51
+uv run newrl monitor note abcd1234 "stopped after 0% eval" --author agent
+uv run newrl monitor campaign jump-v3 --title "Two-foot rhythm" --conclusion "0% at 10k"
+```
+
+Use `logger.campaign`, `logger.group`, `logger.tags` and `logger.name` to label
+a run. `logger.group` still defaults to the task name. `logger.campaign`
+defaults to that group. Set `logger.trackio=false` to write only the monitor
+files. `logger.enabled=false` disables both.
+
 ### Trackio
 
-Training logs locally to the `newrl` project by default. Start the dashboard
-on the training host with `uv run trackio show --project newrl`. Trackio uses
+Training also logs locally to the `newrl` Trackio project by default. Start the
+Trackio dashboard on the training host with `uv run trackio show --project newrl`. Trackio uses
 `$HF_HOME/trackio` by default. To change the location, set `TRACKIO_DIR` to the
 same directory for training and the dashboard. Leave `TRACKIO_SPACE_ID` and
 `TRACKIO_SERVER_URL` unset for local logging. NewRL disables Trackio's extra

@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NewRL monitor</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header>
+    <h1>NewRL monitor</h1>
+    <nav>
+      <button data-page="fleet" class="active">Fleet</button>
+      <button data-page="plots">Plots</button>
+      <button data-page="campaigns">Campaigns</button>
+    </nav>
+    <div id="watch-status"></div>
+    <div id="disk-status" class="muted"></div>
+    <button id="accessibility-toggle" type="button">Accessibility</button>
+    <div id="accessibility-panel" hidden>
+      <label>Chart font <select id="a11y-font"><option value="13">Small</option><option value="15" selected>Medium</option><option value="18">Large</option><option value="22">Extra large</option></select></label>
+      <label>Line width <select id="a11y-line"><option value="1.5">Normal</option><option value="2.5" selected>Thick</option><option value="3.5">Extra thick</option></select></label>
+      <label><input id="a11y-contrast" type="checkbox"> High contrast</label>
+      <label><input id="a11y-colorblind" type="checkbox"> Colorblind-safe colors</label>
+      <label><input id="a11y-grid" type="checkbox" checked> Grid</label>
+    </div>
+  </header>
+  <main>
+    <section id="fleet" class="page active">
+      <div id="fleet-progress" hidden>
+        <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span></span></div>
+        <div id="fleet-progress-label" class="muted">Loading fleet…</div>
+      </div>
+      <div class="toolbar">
+        <input id="filter" placeholder="Filter runs, tags, campaign">
+        <select id="status-filter">
+          <option value="">All statuses</option>
+          <option>live</option>
+          <option>stalled</option>
+          <option>finished</option>
+          <option>stopped</option>
+          <option>crashed</option>
+          <option>untracked</option>
+        </select>
+        <button id="select-all">Select all</button>
+        <button id="deselect-all">Deselect all</button>
+        <button id="delete-selected">Delete selected</button>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th><input id="select-all-box" type="checkbox" title="Select all visible runs"></th>
+            <th>Run</th>
+            <th>Status</th>
+            <th>Campaign</th>
+            <th>Task</th>
+            <th>Seed</th>
+            <th>GPU</th>
+            <th>Progress</th>
+            <th>ETA</th>
+            <th>Age</th>
+            <th>Return</th>
+            <th>Eval</th>
+            <th>Disk</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="run-rows"></tbody>
+      </table>
+    </section>
+    <section id="plots" class="page">
+      <div id="plot-progress" hidden>
+        <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span></span></div>
+        <div id="plot-progress-label" class="muted">Loading plots…</div>
+      </div>
+      <div class="toolbar">
+        <span>X</span>
+        <label><input type="checkbox" name="x-axis" value="env_frames" checked> env_frames</label>
+        <label><input type="checkbox" name="x-axis" value="iteration"> iteration</label>
+        <label><input type="checkbox" name="x-axis" value="wall_time"> wall_time</label>
+        <label>Filter metrics <input id="metric-filter" placeholder="learning/return"></label>
+        <label>Smooth <input id="smooth" type="number" min="1" value="1" style="width:4rem"></label>
+        <button id="save-view">Save view</button>
+        <select id="view-list"><option value="">Saved views</option></select>
+      </div>
+      <div class="toolbar">
+        <strong>Config</strong>
+        <label><input id="config-diff-only" type="checkbox" checked> Diff only</label>
+        <input id="config-filter" placeholder="Filter config keys">
+      </div>
+      <div id="config-compare"></div>
+      <div id="plot-legend"></div>
+      <div id="charts"></div>
+      <div id="tooltip" class="muted"></div>
+      <aside id="run-detail"></aside>
+    </section>
+    <section id="campaigns" class="page">
+      <div id="campaign-list"></div>
+    </section>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>
