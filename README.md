@@ -8,11 +8,12 @@ and tools for inspecting, recording, and branching rollouts.
 
 Use Python 3.13, [uv](https://docs.astral.sh/uv/), and a CUDA-capable NVIDIA GPU.
 Clone NewRL and Newton as sibling checkouts, then create the NewRL environment.
-The project points to `../newton` for its editable Newton dependency.
+The project points to `../newton` for its editable Newton dependency and pins
+version 1.9.0, so check out that tag before syncing.
 
 ```sh
 git clone https://github.com/LearningFromEmbodiedExperienceLab/newrl.git
-git clone https://github.com/newton-physics/newton.git
+git clone --branch v1.9.0 https://github.com/newton-physics/newton.git
 cd newrl
 uv sync
 ```
