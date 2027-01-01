@@ -167,11 +167,15 @@ class OffPolicyExperience:
             return env.reset(ids)
         selected = done & (torch.rand_like(done.float()) < self.prior_reset_probability)
         # Reset all completed worlds once, then overwrite the selected subset
-        # with exact prior checkpoints. This preserves non-completed worlds.
+        # with prior checkpoints. This preserves non-completed worlds.
         result = env.reset(ids)
         ids = selected.nonzero(as_tuple=True)[0]
         if ids.numel():
-            sim, mdp = self.prior.sample_checkpoints(ids.numel(), env.device)
+            sim, mdp = self.prior.sample_checkpoints(
+                ids.numel(), env.device, row_sampler=getattr(env.mdp, "prior_reset_rows", None))
+            prepare = getattr(env.mdp, "prepare_prior_reset", None)
+            if prepare is not None:
+                mdp = prepare(mdp, env.mdp_state[ids])
             result = env.reset_to(sim, mdp, env_ids=ids).where(selected, result)
             self.episode_stats.mark_prior(selected)
         return result

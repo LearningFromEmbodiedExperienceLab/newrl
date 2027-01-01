@@ -189,6 +189,10 @@ class MDP:
         """Declare optional components for interactive playback."""
         return ()
 
+    def episode_success(self, group: str, total: torch.Tensor, state: TensorDict) -> torch.Tensor:
+        """Classify evaluation episodes from the selected reward sum and terminal state."""
+        return total > 0
+
     def goal_points(self, mdp_state: TensorDict) -> torch.Tensor | None:
         """World-space points ``[num_envs, num_points, 3]`` marking each world's goal.
 

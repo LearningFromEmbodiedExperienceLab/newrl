@@ -317,7 +317,7 @@ class ReplayBuffer:
         self._checkpoint_table = None
         self.checkpoint_rows.append((sim_state.detach().to("cpu"), mdp_state.detach().to("cpu")))
 
-    def sample_checkpoints(self, count: int, device: torch.device | str) -> tuple[TensorDict, TensorDict]:
+    def sample_checkpoints(self, count: int, device: torch.device | str, *, row_sampler=None) -> tuple[TensorDict, TensorDict]:
         """Sample independent world/time checkpoints for prior-state resets."""
         if len(self.checkpoint_rows) != self.filled:
             raise ValueError("This replay does not contain complete checkpoints")
@@ -331,7 +331,8 @@ class ReplayBuffer:
         # Keep the table on the device that consumes it: gathering rows on the
         # host would copy every field across separately.
         sims, mdps = self._checkpoint_table = tuple(table.to(device) for table in self._checkpoint_table)
-        rows = torch.randint(len(sims), (count,)).to(device)
+        rows = (torch.randint(len(sims), (count,)) if row_sampler is None
+                else row_sampler(count, self.filled, self.num_envs)).to(device)
         return sims[rows], mdps[rows]
 
     def save(self, path: str | Path) -> dict:

@@ -17,17 +17,22 @@ from newrl.mdp.rewards import ActionClip, ActionRate, JointAcc2, JointEnergy1, J
 from newrl.sensors import ContactSensorConfig
 from newrl.solver_adapters import MujocoSimConfig
 from newrl.tasks.maneuver.mdp import ManeuverComponent, ManeuverGoal, ManeuverMDP, ManeuverObservation, ManeuverReward, ManeuverSettle
+from newrl.tasks.maneuver.stream import (
+    ChainObservation, GradedRecoveryReward, GradedTouchdownReward, JumpDeadline, JumpStreamMDP, StreamObservation, StreamReward,
+    TwoFootObservation, TwoFootStreamReward,
+)
+from newrl.tasks.maneuver.rhythm import JumpChainMDP, RhythmDeadline, RhythmMDP, TwoFootRhythmMDP
 from newrl.terrains import PlaneTerrainConfig
 from newrl.utils.config import cs
 
 
-def _maneuver_task(name, *, robot, root, feet, scale, goal, history, clamp=None):
+def _maneuver_task(name, *, robot, root, feet, scale, goal, history, clamp=None, mdp_type=ManeuverMDP):
     if type(history) is not int or history < 1:
         raise ValueError('history must be a positive integer')
     position, velocity = JointPositionObservation('robot'), JointVelocityObservation('robot')
     if history > 1:
         position, velocity = History(position, steps=history), History(velocity, steps=history)
-    mdp = ManeuverMDP(
+    mdp = mdp_type(
         root_body=root, root_xy_noise=0., root_yaw_noise=0.,
         uniform_root_linear_velocity={}, uniform_joint_position={'.*': (-0.001, 0.001)},
         goal=goal, actions={'position': JointPosition(scale=scale, clamp=clamp)},
@@ -94,11 +99,11 @@ def _g1_maneuver_robot():
     return replace(assetx_g1(), position=(0.0, 0.0, 0.7792021824))
 
 
-def _g1_task(name: str, goal: ManeuverGoal, history: int) -> EnvironmentConfig:
+def _g1_task(name: str, goal: ManeuverGoal, history: int, mdp_type=ManeuverMDP) -> EnvironmentConfig:
     task = _maneuver_task(name, robot=_g1_maneuver_robot, root='pelvis',
                           feet='(left|right)_ankle_roll_link', scale=g1_action_scales(),
                           clamp=g1_action_clamps(),
-                          goal=goal, history=history)
+                          goal=goal, history=history, mdp_type=mdp_type)
     # Offsets from NewRL's default joint pose, with small reset perturbations.
     task.mdp.uniform_joint_position = {
         '.*_hip_pitch_joint': (0.211, 0.213),
@@ -113,10 +118,10 @@ def G1Maneuver(*, history: int = 1, goal: ManeuverGoal | None = None) -> Environ
     return _g1_task('G1Maneuver', goal or ManeuverGoal(horizon=92), history)
 
 
-def _g1_jump_turn(name: str, goal: ManeuverGoal, history: int) -> EnvironmentConfig:
+def _g1_jump_turn(name: str, goal: ManeuverGoal, history: int, mdp_type=ManeuverMDP) -> EnvironmentConfig:
     # Horizon 193 is the prior length plus two seconds (100 steps at 50 Hz) of
     # recovery. Fallen worlds end early instead of idling until the horizon.
-    cfg = _g1_task(name, goal, history)
+    cfg = _g1_task(name, goal, history, mdp_type)
     cfg.mdp.terminations.update({
         "fall_height": HeightTermination(BodyHeight("robot", cfg.mdp.root_body), min_height=.2),
         "fall_tilt": TiltTermination("robot", cfg.mdp.root_body),
@@ -186,6 +191,98 @@ def G1Jump(*, history: int = 1) -> EnvironmentConfig:
     return cfg
 
 
+def G1JumpStream(*, history: int = 1, jumps: int | None = None) -> EnvironmentConfig:
+    """Draw a fresh lookahead at each touchdown, or use a fixed number of jumps."""
+    goal = ManeuverGoal(horizon=193, stable_steps=100, rotation_axis=(0., 0., 1.), rotation=pi,
+                        touchdown_heading=True, touchdown_position=True)
+    cfg = _g1_jump_turn('G1JumpStream', goal, history, JumpStreamMDP)
+    mdp = cfg.mdp
+    mdp.jumps = jumps
+    mdp.rotation_range = (0., 2 * pi)
+    mdp.displacement_x_range = (0., 1.2)
+    mdp.observations['command'] = ObservationGroup({'maneuver': StreamObservation(goal, body='pelvis')})
+    mdp.rewards['task'] = RewardGroup({'success': StreamReward(goal, body='pelvis', weight=150.)})
+    mdp.rewards['settle'] = _g1_settle_rewards(goal)
+    mdp.metrics['success'] = StreamReward(goal, body='pelvis', weight=1.)
+    mdp.terminations['horizon'] = JumpDeadline(goal.horizon)
+    cfg.output_mdp_fields = ('jump_index', 'jump_step', 'jump_continue', 'maneuver_touchdown_rotation')
+    return cfg
+
+
+def G1JumpRhythm(*, history: int = 1, jumps: int = 3, slot_steps: int = 100) -> EnvironmentConfig:
+    """Fixed-length intermediate jumps followed by one full recovery slot."""
+    goal = ManeuverGoal(horizon=193, stable_steps=100, min_air_steps=10, min_height=.15,
+                        rotation_axis=(0., 0., 1.), rotation=pi,
+                        touchdown_heading=True, touchdown_position=True)
+    cfg = _g1_jump_turn('G1JumpRhythm', goal, history, RhythmMDP)
+    mdp = cfg.mdp
+    mdp.jumps = jumps
+    mdp.slot_steps = slot_steps
+    mdp.rotation_range = (0., 2 * pi)
+    mdp.displacement_x_range = (0., 1.2)
+    command = StreamObservation(goal, body='pelvis', slot_steps=slot_steps)
+    reward = StreamReward(goal, body='pelvis', weight=150., slot_steps=slot_steps)
+    mdp.observations['command'] = ObservationGroup({'maneuver': command})
+    mdp.rewards['task'] = RewardGroup({'success': reward})
+    mdp.rewards['settle'] = _g1_settle_rewards(goal)
+    mdp.metrics['success'] = replace(reward, weight=1.)
+    mdp.terminations['horizon'] = RhythmDeadline(slot_steps, goal.horizon)
+    cfg.output_mdp_fields = ('jump_index', 'jump_step', 'jump_continue', 'maneuver_touchdown_rotation')
+    return cfg
+
+
+# Centre of each foot's touchdowns across the G1Jump demonstrations, in the
+# commanded landing frame: x along the final heading, y to the left.
+_G1_LANDING_FEET = ((-.03, .13), (.05, -.13))
+
+
+def _g1_two_foot(name: str, mdp_type, history: int, jumps: int | None, slot_steps: int,
+                 observation=TwoFootObservation, takeoff_radius: float | None = None) -> EnvironmentConfig:
+    # The demonstrations rise 10 to 26 cm, so a higher bar leaves few paid examples.
+    goal = ManeuverGoal(horizon=193, stable_steps=100, min_air_steps=10, min_height=.10,
+                        rotation_axis=(0., 0., 1.), rotation=pi,
+                        touchdown_heading=True, touchdown_position=True, foot_gap_steps=2,
+                        takeoff_radius=takeoff_radius)
+    cfg = _g1_jump_turn(name, goal, history, mdp_type)
+    mdp = cfg.mdp
+    mdp.jumps = jumps
+    mdp.slot_steps = slot_steps
+    mdp.rotation_range = (0., 2 * pi)
+    mdp.displacement_x_range = (0., 1.2)
+    cfg.sensors['body_ground'] = ContactSensorConfig('robot', r'(?!(left|right)_ankle_roll_link$).*')
+    mdp.terminations['body_contact'] = IllegalContact('body_ground')
+    command = observation(goal, body='pelvis', slot_steps=slot_steps, foot_offsets=_G1_LANDING_FEET)
+    reward = TwoFootStreamReward(goal, body='pelvis', weight=150., slot_steps=slot_steps,
+                                 foot_offsets=_G1_LANDING_FEET)
+    mdp.observations['command'] = ObservationGroup({'maneuver': command})
+    mdp.rewards['task'] = RewardGroup({'success': reward})
+    mdp.rewards['settle'] = _g1_settle_rewards(goal)
+    mdp.metrics['success'] = replace(reward, weight=1.)
+    mdp.terminations['horizon'] = RhythmDeadline(slot_steps, goal.horizon)
+    cfg.output_mdp_fields = ('jump_index', 'jump_step', 'jump_continue', 'maneuver_touchdown_rotation')
+    return cfg
+
+
+def G1JumpRhythmTwoFoot(*, history: int = 1, jumps: int = 3, slot_steps: int = 100) -> EnvironmentConfig:
+    """Fixed rhythm landing both feet together, each near its own target."""
+    return _g1_two_foot('G1JumpRhythmTwoFoot', TwoFootRhythmMDP, history, jumps, slot_steps)
+
+
+def G1JumpChain(*, history: int = 1, jumps: int | None = None, slot_steps: int = 100) -> EnvironmentConfig:
+    """Two-foot rhythm paid at every touchdown by its accuracy, if the robot did not walk first.
+
+    Each slot continues with ``task.mdp.continuation_probability``, unless ``jumps`` fixes the count.
+    """
+    cfg = _g1_two_foot('G1JumpChain', JumpChainMDP, history, jumps, slot_steps,
+                       ChainObservation, takeoff_radius=.15)
+    options = dict(goal=cfg.mdp.goal, body='pelvis', weight=150., slot_steps=slot_steps, foot_offsets=_G1_LANDING_FEET)
+    cfg.mdp.rewards['task'] = RewardGroup({'touchdown': GradedTouchdownReward(**options),
+                                           'recovery': GradedRecoveryReward(**options)})
+    # The feet have their own targets, and no payment asks where the pelvis is.
+    cfg.mdp.metrics['success'] = replace(cfg.mdp.metrics['success'], body_target=False)
+    return cfg
+
+
 def G1JumpTurn90(*, history: int = 1) -> EnvironmentConfig:
     return _g1_jump_turn('G1JumpTurn90', ManeuverGoal(horizon=193, stable_steps=100, rotation_axis=(0., 0., 1.), rotation=pi / 2), history)
 
@@ -241,5 +338,9 @@ for task in (AS2Maneuver, AS2ForwardJump, AS2Backflip, G1Maneuver, G1JumpTurn, G
     for suffix in ('Sparse', 'Shaped'):
         MANEUVER_TASKS[task.__name__ + suffix] = partial(_decomposed, task, suffix)
 
+MANEUVER_TASKS['G1JumpStream'] = G1JumpStream
+MANEUVER_TASKS['G1JumpRhythm'] = G1JumpRhythm
+MANEUVER_TASKS['G1JumpRhythmTwoFoot'] = G1JumpRhythmTwoFoot
+MANEUVER_TASKS['G1JumpChain'] = G1JumpChain
 for name, factory in MANEUVER_TASKS.items():
     cs.store(name, factory, group='task', factory=True)

@@ -24,6 +24,9 @@ each iteration
 Off-policy learners collect through `OffPolicyExperience` in
 `algos/common/experience.py`, which calls `collect_rollout` and owns the replay.
 A learner with a `warmup` method fills its replay before the first iteration.
+For online starts sampled from prior checkpoints, an optional task method
+`prepare_prior_reset(prior, fresh)` can supply fresh commands before restoration.
+It does not modify the transitions used for offline replay.
 
 One environment step, in `core/env.py`:
 
@@ -50,6 +53,8 @@ successor state. The environment never resets itself; the collector does.
 | Reusable observations, rewards, actions, endings, metrics | `mdp/` |
 | Task presets, task MDPs and task-specific terms | `tasks/<family>/` |
 | Velocity commands, pose noise, spawns | `tasks/locomotion/mdp.py` (`VelocityMDP`) |
+| [Consecutive jumps](jump-stream.md), touchdown handoff and whole-chain evaluation | `tasks/maneuver/stream.py` (`JumpStreamMDP`), `commands/evaluate.py` calls `MDP.episode_success` before resetting worlds |
+| Fixed-slot jump commands and boundary reset sampling | `tasks/maneuver/rhythm.py` (`RhythmMDP`, `TwoFootRhythmMDP` for two-foot landings, `JumpChainMDP` for random lengths with graded payments), `scripts/jump_rhythm_prior.py`. The task's optional `prior_reset_rows` chooses paired simulation/MDP checkpoints, never offline transition samples. |
 | Robots, terrains, sensors | `assets/robots/`, `terrains/`, `sensors/` |
 | Solver backends (MuJoCo Warp, Steel) | `solver_adapters.py`, `steel.py` |
 | Collision backends | `collision.py`, `terrain_collision.py`, `terrain_grid.py`, `box_bvh.py` |

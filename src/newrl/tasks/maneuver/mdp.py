@@ -41,6 +41,10 @@ class ManeuverGoal:
     heading_tolerance: float | None = None
     # Hold the recovery at the touchdown spot instead of at the goal.
     touchdown_position: bool = False
+    # Land only when both feet touch down within this many steps. None accepts any foot.
+    foot_gap_steps: int | None = None
+    # Count a jump only if both feet leave the ground this close to where they last landed.
+    takeoff_radius: float | None = None
 
     def __post_init__(self):
         if len(self.displacement) != 2 or len(self.rotation_axis) != 3:
@@ -71,7 +75,8 @@ def target_position(values, goal: ManeuverGoal, like: torch.Tensor) -> torch.Ten
 def _advance(physical: TensorDict, state: TensorDict, entity: str, body_index: int,
              sensor: str, goal: ManeuverGoal) -> dict[str, torch.Tensor]:
     pose = physical[entity, 'body_pose_w'][..., body_index, :]
-    contact = physical[sensor, 'loaded'].any(-1, keepdim=True)
+    loaded = physical[sensor, 'loaded']
+    contact = loaded.any(-1, keepdim=True)
     # A spawn may begin above the ground. It is not a takeoff until the
     # robot has first made contact with the ground.
     grounded = state['maneuver_grounded'] | contact
@@ -79,11 +84,24 @@ def _advance(physical: TensorDict, state: TensorDict, entity: str, body_index: i
     air_steps = torch.where(air, state['maneuver_air_steps'] + 1, 0)
     max_air = torch.maximum(state['maneuver_max_air'], air_steps)
     takeoff = state['maneuver_takeoff'] | (max_air >= goal.min_air_steps)
-    landed_now = takeoff & contact & ~state['maneuver_landed']
+    extra = {}
+    landing = contact
+    if goal.foot_gap_steps is not None:
+        # Keep each foot's first touch until the next qualified flight, so that
+        # tapping both feet again cannot repair a one-foot landing.
+        now = state['jump_step']
+        first = torch.where(air_steps >= goal.min_air_steps, -1, state['jump_foot_first_step'])
+        first = torch.where(loaded & takeoff & (first < 0), now, first)
+        landing = (loaded.all(-1, keepdim=True) & (first >= 0).all(-1, keepdim=True)
+                   & (now - first.amin(-1, keepdim=True) <= goal.foot_gap_steps))
+        extra['jump_foot_first_step'] = first
+    landed_now = takeoff & landing & ~state['maneuver_landed']
     landed = state['maneuver_landed'] | landed_now
     displacement = pose[..., :2] - state['maneuver_origin'][..., :2]
     touchdown = torch.where(landed_now, displacement, state['maneuver_touchdown'])
     height = torch.maximum(state['maneuver_height'], pose[..., 2:3] - state['maneuver_origin'][..., 2:3])
+    if 'jump_touchdown_yaw' in state.keys():
+        height = torch.where(state['maneuver_landed'], state['maneuver_height'], height)
     q = pose[..., 3:7]
     delta = quat_mul(quat_conjugate(state['maneuver_previous_quat']), q)
     delta = torch.where(delta[..., 3:4] < 0, -delta, delta)
@@ -91,7 +109,6 @@ def _advance(physical: TensorDict, state: TensorDict, entity: str, body_index: i
     component = sum(delta[..., i:i+1] * (value / axis_norm) for i, value in enumerate(goal.rotation_axis))
     increment = 2 * torch.atan2(component, delta[..., 3:4])
     rotation = state['maneuver_rotation'] + increment
-    extra = {}
     if 'maneuver_target_displacement' in state.keys():
         extra['maneuver_target_displacement'] = state['maneuver_target_displacement']
     if 'maneuver_target_rotation' in state.keys():
@@ -124,20 +141,33 @@ def _advance(physical: TensorDict, state: TensorDict, entity: str, body_index: i
             'maneuver_stable_steps': stable_steps}
 
 
+def launched_in_place(state, goal: ManeuverGoal) -> torch.Tensor:
+    """Whether both feet took off near their previous landing, rather than after walking."""
+    if goal.takeoff_radius is None:
+        return torch.ones_like(state['maneuver_landed'])
+    moved = (state['jump_takeoff'] - state['jump_stance']).norm(dim=-1)
+    return (moved <= goal.takeoff_radius).all(-1, keepdim=True)
+
+
 def rotation_error(values, goal: ManeuverGoal) -> torch.Tensor:
     key = 'maneuver_touchdown_rotation' if goal.touchdown_heading else 'maneuver_rotation'
     return (values[key] - values.get('maneuver_target_rotation', goal.rotation)).abs()
 
 
-def maneuver_success(values, goal: ManeuverGoal) -> torch.Tensor:
-    target = target_position(values, goal, values['maneuver_touchdown'])
+def maneuver_recovered(values, goal: ManeuverGoal) -> torch.Tensor:
+    """Success wherever the body touched down."""
     aligned = rotation_error(values, goal) <= goal.rotation_tolerance
     if goal.touchdown_heading:
         aligned = aligned & ((values['maneuver_rotation'] - values['maneuver_target_rotation']).abs() <= goal.rotation_tolerance)
     return (values['maneuver_landed'] & (values['maneuver_height'] >= goal.min_height)
-            & ((values['maneuver_touchdown']-target).norm(dim=-1, keepdim=True) <= goal.landing_radius)
             & aligned
             & (values['maneuver_stable_steps'] >= goal.stable_steps))
+
+
+def maneuver_success(values, goal: ManeuverGoal) -> torch.Tensor:
+    target = target_position(values, goal, values['maneuver_touchdown'])
+    return (maneuver_recovered(values, goal)
+            & ((values['maneuver_touchdown']-target).norm(dim=-1, keepdim=True) <= goal.landing_radius))
 
 
 @dataclass(frozen=True)
@@ -369,7 +399,10 @@ class ManeuverSettle(ManeuverReward):
         if any(self.goal.displacement) or 'maneuver_target_displacement' in state.keys():
             touchdown = state['maneuver_touchdown']
             score = score * _settle_nearness((touchdown - target_position(state, self.goal, touchdown)).norm(dim=-1, keepdim=True))
-        return self.weight * score * state['maneuver_landed']
+        recovery = state['maneuver_landed']
+        if 'jump_continue' in mdp_state.keys():
+            recovery = recovery & ~mdp_state['jump_continue'] & launched_in_place(mdp_state, self.goal)
+        return self.weight * score * recovery
 
 
 def goal_points(goal: ManeuverGoal, state: TensorDict) -> torch.Tensor:

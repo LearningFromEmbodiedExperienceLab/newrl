@@ -30,7 +30,7 @@ class EvalConfig(PlaybackConfig):
     seed: int = 101
     # Saved iterations of checkpoint=run:<id> to score, such as "2500,10000".
     iterations: str | int | None = None
-    # Reward group whose positive episode sum counts as success.
+    # Reward group used by the task's episode success rule.
     success_group: str = "task"
     # MDP state fields drawn at reset, such as commands, to report results by.
     # Comma separated; several fields form a grid. A vector field uses its first value.
@@ -124,6 +124,7 @@ def rollout(env, policy, cfg: EvalConfig):
     carry = learner_reset(policy, env.reset())
     n, device = env.num_envs, env.device
     alive = torch.ones(n, dtype=torch.bool, device=device)
+    success = torch.zeros_like(alive) if cfg.success_group in env.mdp.rewards else None
     length = torch.zeros(n, dtype=torch.long, device=device)
     command = torch.stack([env.mdp_state[name][:, 0].float() for name in by], 1) if by else None
     sums, endings, final = {}, {}, {}
@@ -150,6 +151,10 @@ def rollout(env, policy, cfg: EvalConfig):
             sums[group] += value * alive[:, None]
         length += alive
         ended = done & alive
+        if success is not None:
+            total = sums[cfg.success_group].sum(-1)
+            passed = env.mdp.episode_success(cfg.success_group, total, env.mdp_state)
+            success |= ended & passed
         for kind in ("termination_terms", "truncation_terms"):
             for name, flag in transition.get(kind, {}).items():
                 endings.setdefault(name, torch.zeros(n, dtype=torch.bool, device=device))
@@ -165,7 +170,7 @@ def rollout(env, policy, cfg: EvalConfig):
             carry[ids] = learner_reset(policy, env.reset(ids)).select(*carry.keys())[ids]
 
     returns = sum(value.sum(-1) for value in sums.values()).cpu()
-    success = (sums[cfg.success_group].sum(-1) > 0).cpu() if cfg.success_group in sums else None
+    success = success.cpu() if success is not None else None
     report = {
         "worlds": n, "seed": cfg.seed,
         "success_rate": None if success is None else float(success.float().mean()),
