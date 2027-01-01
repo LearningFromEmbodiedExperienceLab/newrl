@@ -84,6 +84,22 @@ class _SetInertials(Transform):
             body.explicitinertial = True
         return replace(asset, spec=spec)
 
+class _SetJointRange(Transform):
+    """Replace one joint's position limits [rad]."""
+
+    def __init__(self, joint: str, lower: float, upper: float) -> None:
+        self.joint, self.limits = joint, (lower, upper)
+
+    @override
+    def transform(self, asset: MujocoAsset) -> MujocoAsset:
+        spec = asset.spec.copy()
+        joint = spec.joint(self.joint)
+        if joint is None:
+            raise ValueError(f"No joint {self.joint!r} to set limits on")
+        joint.range = self.limits
+        return replace(asset, spec=spec)
+
+
 _SPOT_ARM_JOINTS = {
     "arm_sh0": -1,
     "arm_sh1": 1,
@@ -114,6 +130,8 @@ def _spot_leg_transforms() -> list:
         RemoveSceneSettings(),
         RenameBodies({"body": "base_link"}),
         _SetInertials(_JUDO_INERTIALS),
+        # The menagerie stops this hip 0.05 rad short of the other three and of judo.
+        _SetJointRange("fr_hy", -0.898845, 2.29511),
         *(GeomsToBody([leg.upper()], f"{leg}_foot", mass=0.05) for leg in _SPOT_LEGS),
         ApproximateWithCapsule(
             [[f"{leg}_uleg_collision0"] for leg in _SPOT_LEGS],
